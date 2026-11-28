@@ -17,6 +17,25 @@
  */
 
 const { requireCliDef } = require("./cli-config");
+const { logEvent } = require("./log");
+
+/**
+ * Server-side TTS debug switch (hub dispatch 2026-11-28) — same env var the
+ * summarizer lib uses. When on, TTS libs log additional detail (cache hits,
+ * timing) as structured events; never secrets, never API keys.
+ */
+function ttsDebugEnabled() {
+  const v = String(process.env.BIZAGENT_TTS_DEBUG || "").trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes" || v === "on";
+}
+
+/** Debug-only event; logged only when the switch is on and a hub path exists. */
+function logTtsDebugEvent(hub, event, fields) {
+  if (!hub || typeof hub !== "string" || !ttsDebugEnabled()) return;
+  try {
+    logEvent(hub, { event, ...fields });
+  } catch (_err) { /* logging must never break the speak path */ }
+}
 
 const MAX_TEXT_CHARS = 4000;
 const SYSTEM_PROMPT = [
@@ -131,19 +150,35 @@ const CACHE_MAX = 200;
  * @returns {{ normalized: string, provider: string, model: string, cached: boolean }}
  */
 async function ttsNormalizeSpeechText(config, text) {
+  const hub = config && typeof config.hub === "string" ? config.hub : "";
   const input = String(text || "");
   if (!input.trim()) throw new Error("normalization: empty text");
   if (input.length > MAX_TEXT_CHARS) throw new Error("normalization: text too long");
   const target = resolveLlmTarget(config);
   const cacheKey = `${target.provider}|${target.model}|${input}`;
   const hit = resultCache.get(cacheKey);
-  if (hit) return { ...hit, cached: true };
+  if (hit) {
+    logTtsDebugEvent(hub, "tts_normalize_cache_hit", {
+      provider: target.provider,
+      model: target.model,
+      chars: input.length,
+    });
+    return { ...hit, cached: true };
+  }
 
+  const started = Date.now();
   const content = await chatCompletion(target, SYSTEM_PROMPT, input);
   const cleaned = cleanModelOutput(content);
   if (!plausibleRewrite(input, cleaned)) {
     throw new Error("LLM normalization returned an unusable rewrite");
   }
+  logTtsDebugEvent(hub, "tts_normalize_timing", {
+    provider: target.provider,
+    model: target.model,
+    duration_ms: Date.now() - started,
+    chars_in: input.length,
+    chars_out: cleaned.length,
+  });
   const result = { normalized: cleaned, provider: target.provider, model: target.model };
   if (resultCache.size >= CACHE_MAX) {
     const oldest = resultCache.keys().next().value;

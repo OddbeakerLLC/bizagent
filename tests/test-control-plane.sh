@@ -2991,6 +2991,135 @@ NODE
     fail "tts-summarize lib checks failed"
   fi
 
+  # TTS summarizer observability (hub dispatch 2026-11-28): detection and
+  # successful invocations log info lines; any failure logs a warn line that
+  # is visible WITHOUT debug mode; BIZAGENT_TTS_DEBUG=1 adds extra detail
+  # (timeout, sizes) and can be turned back off. No secrets are logged.
+  grep -q 'BIZAGENT_TTS_DEBUG' "$ROOT/control-plane/lib/tts-summarize.js" \
+    || fail "tts-summarize lib has no BIZAGENT_TTS_DEBUG debug switch"
+  grep -q 'BIZAGENT_TTS_DEBUG' "$ROOT/control-plane/lib/tts-normalize.js" \
+    || fail "tts-normalize lib has no BIZAGENT_TTS_DEBUG debug switch"
+  grep -q 'tts_summarizer_failed' "$ROOT/control-plane/server.js" \
+    || fail "server route does not warn-log summarizer failures"
+  if ! node - "$ROOT" <<'NODE'
+const root = process.argv[2];
+const http = require('http');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const lib = require(`${root}/control-plane/lib/tts-summarize`);
+
+delete process.env.BIZAGENT_TTS_DEBUG;
+const hub = fs.mkdtempSync(path.join(os.tmpdir(), 'tts-log-hub-'));
+const logPath = () => {
+  try { return fs.readFileSync(path.join(hub, 'logs', 'structured.log'), 'utf8'); }
+  catch (_err) { return ''; }
+};
+const events = () => logPath().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+const count = (name) => events().filter((e) => e.event === name).length;
+
+function startMock(handler) {
+  return new Promise((resolve) => {
+    const server = http.createServer(handler);
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+
+(async () => {
+  // Success (debug off): one detect line + one used line, backend recorded,
+  // no debug-only detail.
+  let server = await startMock((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ summary: 'Sentence one. Sentence two.' }));
+    });
+  });
+  process.env.BIZAGENT_TTS_SUMMARIZER_URL = `http://127.0.0.1:${server.address().port}`;
+  let r = await lib.ttsSummarizeForSpeech('Full reply body.', { hub });
+  if (r.summary !== 'Sentence one. Sentence two.') throw new Error(`200 passthrough failed: ${JSON.stringify(r)}`);
+  server.close();
+  let detect = events().filter((e) => e.event === 'tts_summarizer_detect');
+  let used = events().filter((e) => e.event === 'tts_summarizer_used');
+  if (detect.length !== 1 || used.length !== 1) throw new Error(`expected 1 detect + 1 used, got ${detect.length}/${used.length}`);
+  if (detect[0].backend !== process.env.BIZAGENT_TTS_SUMMARIZER_URL) throw new Error('detect line missing backend URL');
+  if (used[0].status !== 'ok' || used[0].chars_out !== 'Sentence one. Sentence two.'.length) throw new Error('used line missing success detail');
+  if ('timeout_ms' in detect[0]) throw new Error('debug detail leaked with the switch off');
+  if (count('tts_summarizer_failed') !== 0) throw new Error('spurious failure line on success');
+
+  // 503 → warn failure line, visible without debug mode.
+  server = await startMock((req, res) => {
+    res.writeHead(503, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ summary: null }));
+  });
+  process.env.BIZAGENT_TTS_SUMMARIZER_URL = `http://127.0.0.1:${server.address().port}`;
+  r = await lib.ttsSummarizeForSpeech('Full reply body.', { hub });
+  if (r.summary !== null) throw new Error('503 must fall back');
+  server.close();
+  let failed = events().filter((e) => e.event === 'tts_summarizer_failed');
+  if (failed.length !== 1) throw new Error(`expected 1 failure line after 503, got ${failed.length}`);
+  if (failed[0].status !== 'warn') throw new Error('failure line must be warn-level');
+  if (!/HTTP 503/.test(failed[0].reason || '')) throw new Error('failure line missing reason');
+  if (failed[0].fallback !== 'inline_summary') throw new Error('failure line missing fallback behavior');
+
+  // Connection refused → warn failure line too.
+  process.env.BIZAGENT_TTS_SUMMARIZER_URL = 'http://127.0.0.1:1';
+  r = await lib.ttsSummarizeForSpeech('Full reply body.', { hub });
+  if (r.summary !== null) throw new Error('unreachable must fall back');
+  failed = events().filter((e) => e.event === 'tts_summarizer_failed');
+  if (failed.length !== 2 || !/unreachable/.test(failed[1].reason || '')) {
+    throw new Error(`expected unreachable failure line, got ${JSON.stringify(failed.map((f) => f.reason))}`);
+  }
+
+  // Debug ON: detect gains timeout detail; empty text logs a debug skip.
+  process.env.BIZAGENT_TTS_DEBUG = '1';
+  server = await startMock((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ summary: 'Sentence one. Sentence two.' }));
+  });
+  process.env.BIZAGENT_TTS_SUMMARIZER_URL = `http://127.0.0.1:${server.address().port}`;
+  r = await lib.ttsSummarizeForSpeech('Full reply body.', { hub });
+  if (r.summary === null) throw new Error('debug-on 200 must still pass through');
+  server.close();
+  detect = events().filter((e) => e.event === 'tts_summarizer_detect');
+  const debugDetect = detect[detect.length - 1];
+  if (typeof debugDetect.timeout_ms !== 'number') {
+    throw new Error('debug switch on did not add timeout detail to detect line');
+  }
+  if (detect.slice(0, -1).some((e) => 'timeout_ms' in e)) {
+    throw new Error('debug detail leaked with the switch off');
+  }
+  r = await lib.ttsSummarizeForSpeech('   ', { hub });
+  if (r.summary !== null) throw new Error('empty text must fall back');
+  if (count('tts_summarizer_debug') !== 1) throw new Error('debug switch on did not log the empty-text skip');
+
+  // Debug OFF again: no further debug events.
+  delete process.env.BIZAGENT_TTS_DEBUG;
+  await lib.ttsSummarizeForSpeech('   ', { hub });
+  if (count('tts_summarizer_debug') !== 1) throw new Error('debug switch off still logged debug events');
+
+  // No hub supplied → no logging, no throw (lib stays usable bare).
+  server = await startMock((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ summary: 'Sentence one. Sentence two.' }));
+  });
+  process.env.BIZAGENT_TTS_SUMMARIZER_URL = `http://127.0.0.1:${server.address().port}`;
+  r = await lib.ttsSummarizeForSpeech('Full reply body.');
+  if (r.summary === null) throw new Error('bare call must still work');
+  server.close();
+  if (count('tts_summarizer_used') !== 2) throw new Error('bare call must not log');
+
+  delete process.env.BIZAGENT_TTS_SUMMARIZER_URL;
+  delete process.env.BIZAGENT_TTS_DEBUG;
+  console.log('ok');
+  process.exit(0);
+})().catch((err) => { console.error(err); process.exit(177); });
+NODE
+  then
+    fail "tts-summarizer logging checks failed"
+  fi
+
   # Client speak path (hub dispatch 2026-11-28): agent-authored ```tts fence /
   # labeled TLDR stay primary and never call the sidecar route; only fence-less
   # hub replies pay the round-trip; any non-200/network failure speaks the

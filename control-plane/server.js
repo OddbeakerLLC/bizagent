@@ -170,7 +170,7 @@ const {
 } = require("./lib/tts-proxy");
 const { sttHealth, sttTranscribe } = require("./lib/stt-proxy");
 const { ttsNormalizeSpeechText } = require("./lib/tts-normalize");
-const { ttsSummarizeForSpeech } = require("./lib/tts-summarize");
+const { ttsSummarizeForSpeech, summarizerUrl } = require("./lib/tts-summarize");
 const { agentMailStatus, routeOutboxes, writeOutboxMessage } = require("./lib/mail");
 const enterpriseClient = require("./lib/enterprise-server-client");
 const { getProfile, setProfile } = require("./lib/profile");
@@ -1646,9 +1646,16 @@ async function handleApi(config, req, res) {
   if (url.pathname === "/api/tts/summarize" && req.method === "POST") {
     try {
       const body = await parseBody(req);
-      const result = await ttsSummarizeForSpeech(body.text);
+      const result = await ttsSummarizeForSpeech(body.text, { hub: config.hub });
       return send(res, 200, result);
     } catch (err) {
+      logEvent(config.hub, {
+        event: "tts_summarizer_failed",
+        status: "warn",
+        backend: summarizerUrl(),
+        reason: err.message || "TTS summarizer unavailable",
+        fallback: "inline_summary",
+      });
       return send(res, 502, {
         error: err.message || "TTS summarizer unavailable",
         summary: null,

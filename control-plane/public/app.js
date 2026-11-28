@@ -2564,6 +2564,7 @@ function speakHubReply(text) {
  * the caller then uses the existing inline fallback unchanged.
  */
 async function fetchHubTtsSummary(text) {
+  const t0 = Date.now();
   try {
     const res = await fetch('/api/tts/summarize', {
       method: 'POST',
@@ -2578,6 +2579,7 @@ async function fetchHubTtsSummary(text) {
     const data = await res.json().catch(() => null);
     const summary = data && typeof data.summary === 'string' ? data.summary.trim() : '';
     if (!summary) logTtsDebug('summarize returned no summary');
+    else logTtsDebug('summarize used', { ms: Date.now() - t0, chars: summary.length });
     return summary || null;
   } catch (err) {
     logTtsDebug('summarize failed', String(err && err.message || err));

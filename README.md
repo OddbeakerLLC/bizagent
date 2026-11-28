@@ -200,6 +200,15 @@ inline fallback in place.
 | `BIZAGENT_SKIP_TTS_SUMMARIZER=1` | Skip the sidecar install entirely |
 | `BIZAGENT_NONINTERACTIVE=1` | No prompts |
 
+Logging: every sidecar invocation logs `tts_summarizer_detect` (info) and
+`tts_summarizer_used` (info, with the backend URL and timing) to
+`logs/structured.log`; any failure (unreachable, HTTP error, bad body, empty
+summary) logs `tts_summarizer_failed` at warn level — visible without any
+debug switch. Set `BIZAGENT_TTS_DEBUG=1` for additional detail (timeouts,
+sizes, normalize cache hits/timing). The browser console has its own TTS
+debug flag (`localStorage['bizagent.tts.debug'] = '1'`) for chunking and
+sentence-splitting detail. No secrets or API keys are logged.
+
 Upgrade: `scripts/upgrade.sh` offers the sidecar when `:9203` is unhealthy
 (`--with-tts-summarizer` / `--no-tts-summarizer`). Manual:
 `scripts/install-tts-summarizer.sh --hub "$PWD"`.
