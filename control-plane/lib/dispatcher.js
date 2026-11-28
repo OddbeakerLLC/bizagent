@@ -916,6 +916,69 @@ function writeProviderQueueState(hub, provider, state) {
   } catch (_err) { /* best-effort */ }
 }
 
+/**
+ * Throttled visibility for queue-gated skips (2026-11-28 freeze review).
+ *
+ * The 2026-11-28 incident: the hub's provider (venice) climbed the failure
+ * ladder to a 900s backoff and the dispatcher silently skipped every hub
+ * launch for ~15 minutes — pending operator mail queued with no dispatch, no
+ * log line, no banner (holds surface; backoffs did not). Log one throttled
+ * event per provider per minute so the state is diagnosable in structured.log.
+ */
+const backoffSkipLoggedAt = new Map(); // provider -> last log ts (ms)
+function noteProviderBackoffSkip(hub, provider, gate, slug) {
+  if (!gate || gate.held) return; // holds already surface via banner + skip counter
+  const now = Date.now();
+  const last = backoffSkipLoggedAt.get(provider) || 0;
+  if (now - last < 60 * 1000) return;
+  backoffSkipLoggedAt.set(provider, now);
+  try {
+    logEvent(hub, {
+      event: 'dispatch_skipped_provider_backoff',
+      slug: slug || '',
+      provider: provider || '',
+      backoff_remaining_secs: Number(gate.backoffRemaining || 0),
+      consecutive: Number(gate.consecutive || 0),
+      t: nowIso(),
+    });
+  } catch (_err) { /* best-effort */ }
+}
+
+/**
+ * Providers currently gating dispatch (held OR in failure backoff) for the
+ * health payload / banner. Expired holds are auto-resumed here, mirroring
+ * listHeldProviderQueues, so stale state never lingers in the UI.
+ */
+function listProviderQueueBackoffs(hub, registry) {
+  const dir = path.join(appDir(hub), 'provider-queue');
+  let entries;
+  try {
+    entries = fs.readdirSync(dir);
+  } catch (_err) {
+    return [];
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const cooldown = holdCooldownSecs(registry || loadRegistry(hub));
+  const out = [];
+  for (const entry of entries) {
+    const match = /^([a-z0-9_-]+)\.json$/.exec(entry);
+    if (!match) continue;
+    const provider = match[1];
+    const s = readProviderQueueState(hub, provider);
+    const heldAt = Number(s.heldAt || 0);
+    const held = !!s.held && !(heldAt && now - heldAt >= cooldown);
+    const backoffRemaining = Math.max(0, Number(s.backoffUntil || 0) - now);
+    if (!held && backoffRemaining <= 0) continue;
+    out.push({
+      provider,
+      held,
+      backoff_remaining_secs: backoffRemaining,
+      consecutive: Number(s.consecutive || 0),
+    });
+  }
+  return out.sort((a, b) => b.backoff_remaining_secs - a.backoff_remaining_secs);
+}
+
 /** Dispatch gate for a provider: { held, backoffRemaining, consecutive }. */
 function providerQueueGate(hub, provider) {
   let s = readProviderQueueState(hub, provider);
@@ -1816,6 +1879,68 @@ function preferWarmDaemon(config) {
   return true;
 }
 
+/**
+ * Hub-daemon auto-restart escalation (2026-11-28 freeze review).
+ *
+ * The warm daemon's socket vanished mid-incident and every hub turn fell back
+ * to a cold spawn — but nothing ever restarted the daemon while the control
+ * plane stayed up (control-plane.sh start returns early when the CP is already
+ * running, so the cron keep-alive never reaches the daemon step). Called from
+ * the periodic recovery sweep: when warm daemon is preferred and no live
+ * daemon is listening on the socket, start one (best-effort, detached) with a
+ * cooldown so a broken install cannot spawn-loop. A daemon whose pid is alive
+ * but whose socket is missing is reported, never killed — the scoped-kill rule
+ * requires stronger evidence than a missing socket file.
+ */
+function ensureHubDaemon(config, io = {}) {
+  const hub = config.hub;
+  if (!preferWarmDaemon(config)) return { restarted: false, reason: 'warm_daemon_disabled' };
+  const stateFile = path.join(appDir(hub), 'hub-daemon-ensure.json');
+  const cooldownSecs = 300;
+  let lastAttempt = 0;
+  try {
+    lastAttempt = Number(JSON.parse(fs.readFileSync(stateFile, 'utf8')).lastAttempt || 0);
+  } catch (_err) { /* no state yet */ }
+  const now = Math.floor(Date.now() / 1000);
+  if (now - lastAttempt < cooldownSecs) return { restarted: false, reason: 'cooldown' };
+
+  const sock = hubDaemonSock(hub);
+  const pidFile = path.join(appDir(hub), 'hub-daemon.pid');
+  let pid = '';
+  try { pid = fs.readFileSync(pidFile, 'utf8').trim(); } catch (_err) { /* absent */ }
+  const alive = !!pid && pidAlive(pid);
+  if (alive && (io.socketPresent ? io.socketPresent(sock) : fs.existsSync(sock))) {
+    return { restarted: false, reason: 'daemon_healthy' };
+  }
+  if (alive) {
+    try {
+      logEvent(hub, { event: 'hub_daemon_socket_missing', status: 'warn', pid: Number(pid), t: nowIso() });
+    } catch (_err) { /* ignore */ }
+    return { restarted: false, reason: 'pid_alive_socket_missing' };
+  }
+  const script = path.join(hub, 'scripts', 'hub-daemon.sh');
+  if (!fs.existsSync(script)) return { restarted: false, reason: 'no_script' };
+  try {
+    writeJsonAtomic(stateFile, { lastAttempt: now });
+    const child = spawn('bash', [script, 'start'], {
+      cwd: hub,
+      env: { ...process.env, BIZAGENT_HUB: hub },
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    try {
+      logEvent(hub, { event: 'hub_daemon_auto_restart', status: 'ok', t: nowIso() });
+    } catch (_err) { /* ignore */ }
+    return { restarted: true };
+  } catch (err) {
+    try {
+      logEvent(hub, { event: 'hub_daemon_auto_restart', status: 'error', message: err.message });
+    } catch (_err2) { /* ignore */ }
+    return { restarted: false, reason: 'spawn_error' };
+  }
+}
+
 function launchHub(config) {
   const { hub, dryRun, hubModel, hubCliName, _cliJson } = config;
   const cliJson = _cliJson || {};
@@ -2309,6 +2434,7 @@ function dispatchPendingAgents(config) {
       if (!hubQueue.open) {
         skippedQueue += 1;
         if (hubQueue.held) noteQueueHoldSkip(config.hub, hubProvider);
+        noteProviderBackoffSkip(config.hub, hubProvider, hubQueue, 'hub');
       } else if (preflight.preflightGate(config.hub, hubProvider, config.hubModel || '').block) {
         skippedPreflight += 1;
       } else if (serialBusy() || hubRunning >= hubSlots) {
@@ -2363,6 +2489,7 @@ function dispatchPendingAgents(config) {
     if (!agentQueue.open) {
       skippedQueue += 1;
       if (agentQueue.held) noteQueueHoldSkip(config.hub, provider);
+      noteProviderBackoffSkip(config.hub, provider, agentQueue, agent.slug);
       continue;
     }
     const launchModel = agent.model || config.agentDefaultModel || '';
@@ -3127,10 +3254,13 @@ module.exports = {
   agentProvider,
   apiMinIntervalMs,
   ensureDispatchPrompt,
+  ensureHubDaemon,
   failureBackoffLadder,
   holdCooldownSecs,
   autoResumeProviderQueue,
   listHeldProviderQueues,
+  listProviderQueueBackoffs,
+  noteProviderBackoffSkip,
   noteQueueHoldSkip,
   maxProviderFailures,
   providerQueueGate,

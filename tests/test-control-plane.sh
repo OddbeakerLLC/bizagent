@@ -3368,8 +3368,13 @@ if (/Keep that file compact\. Compress older turns/i.test(prompt)) {
   process.exit(3);
 }
 // Budget allows slim always-on prompt + compact playbooks/consult rule (~8KB).
-if (Buffer.byteLength(prompt, 'utf8') > 8500) {
-  console.error('always-on hub prompt too large:', Buffer.byteLength(prompt, 'utf8'));
+// The prompt embeds the absolute hub root path, whose length varies with the
+// machine's temp-dir depth — normalize it to a fixed 40-char token before
+// measuring so the budget checks static content, not the environment.
+const HUB_PATH_TOKEN = 'H'.repeat(40);
+const normalizedPrompt = prompt.split(path.resolve(hub)).join(HUB_PATH_TOKEN);
+if (Buffer.byteLength(normalizedPrompt, 'utf8') > 8500) {
+  console.error('always-on hub prompt too large:', Buffer.byteLength(normalizedPrompt, 'utf8'));
   process.exit(4);
 }
 

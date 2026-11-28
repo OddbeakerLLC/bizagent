@@ -4446,6 +4446,12 @@ function bannerDisplayState(h) {
   // Held provider queues (2026-11-14): each shows in the banner with a
   // one-click Resume; a hold also auto-resumes after its cooldown.
   const queueHolds = h && Array.isArray(h.provider_queue_holds) ? h.provider_queue_holds : [];
+  // Provider backoffs (2026-11-28 freeze review): a provider climbing the
+  // failure ladder gates dispatch silently — surface it so "queued, nobody
+  // dispatched" is never invisible again.
+  const queueBackoffs = h && Array.isArray(h.provider_queue_backoffs)
+    ? h.provider_queue_backoffs.filter((b) => b && !b.held && Number(b.backoff_remaining_secs) > 0)
+    : [];
   // Incident-driven resilience cards (2026-11-21): stale locks clearable from
   // the console, quarantined mail after an operator stop, repeat-loop holds.
   const staleLocks = h && Array.isArray(h.stale_locks) ? h.stale_locks : [];
@@ -4453,9 +4459,9 @@ function bannerDisplayState(h) {
   const repeatHolds = h && Array.isArray(h.repeat_loop_holds) ? h.repeat_loop_holds : [];
   const red = safeMode || level === 'critical' || level === 'emergency';
   const yellow = !red && (level === 'warn' || fallback || level === 'unknown' ||
-    visibleErrors.length > 0 || cooldown > 0 || queueHolds.length > 0 ||
+    visibleErrors.length > 0 || cooldown > 0 || queueHolds.length > 0 || queueBackoffs.length > 0 ||
     staleLocks.length > 0 || quarantinedMail.length > 0 || repeatHolds.some((r) => r && r.held && !r.acknowledged));
-  return { level, safeMode, fallback, bad, visibleErrors, cooldown, queueHolds, staleLocks, quarantinedMail, repeatHolds, red, yellow, shown: red || yellow };
+  return { level, safeMode, fallback, bad, visibleErrors, cooldown, queueHolds, queueBackoffs, staleLocks, quarantinedMail, repeatHolds, red, yellow, shown: red || yellow };
 }
 
 let connectionLostShown = false;
@@ -4522,6 +4528,7 @@ function renderHealthBanner(h) {
   const visibleErrors = state.visibleErrors;
   const cooldown = state.cooldown;
   const queueHolds = state.queueHolds || [];
+  const queueBackoffs = state.queueBackoffs || [];
   const staleLocks = state.staleLocks || [];
   const quarantinedMail = state.quarantinedMail || [];
   const repeatHolds = state.repeatHolds || [];
@@ -4531,7 +4538,7 @@ function renderHealthBanner(h) {
   const attention = bannerAttentionItems();
   if (!safeMode) safeModeNoteShown = false; // hub left safe mode — allow the quiet note again
   connectionLostShown = false;
-  if (!red && !yellow && !queueHolds.length && !attention.length) {
+  if (!red && !yellow && !queueHolds.length && !queueBackoffs.length && !attention.length) {
     el.hidden = true;
     el.innerHTML = '';
     syncChatBannerDedupe();
@@ -4547,7 +4554,9 @@ function renderHealthBanner(h) {
         ? 'Paid LLM provider refused; hub turns running on local Ollama (provider_fallback_active)'
         : queueHolds.length
           ? `Provider queue held (${queueHolds.length})`
-          : visibleErrors.length
+          : queueBackoffs.length
+            ? `Provider backing off (${queueBackoffs.length})`
+            : visibleErrors.length
             ? `Recent agent errors (${visibleErrors.length})`
             : staleLocks.length
               ? `Stale agent locks (${staleLocks.length})`
@@ -4573,6 +4582,17 @@ function renderHealthBanner(h) {
       (wait > 0 ? ` · auto-resumes in ${wait}s` : '') +
       `</span>` +
       `<button type="button" class="health-banner-queue-resume" data-provider="${bannerEscape(q.provider)}" title="Clear the hold and re-dispatch this provider's pending mail">Resume</button>` +
+      `</div>`
+    );
+  }).join('');
+  // Provider backoff cards (2026-11-28 freeze review): informational — the
+  // backoff auto-expires, so no Resume button (unlike held queues).
+  const backoffsHtml = queueBackoffs.slice(0, BANNER_ERROR_CARD_CAP).map((b) => {
+    const secs = Number(b.backoff_remaining_secs || 0);
+    return (
+      `<div class="health-banner-error">` +
+      `<strong>${bannerEscape(capProvider(b.provider))} backing off</strong> ` +
+      `<span class="health-banner-detail">${b.consecutive || 0} consecutive failure${(b.consecutive || 0) === 1 ? '' : 's'} · dispatches gated ~${secs}s remaining</span>` +
       `</div>`
     );
   }).join('');
@@ -4660,6 +4680,7 @@ function renderHealthBanner(h) {
     (details ? `<span class="health-banner-detail">${details}</span>` : '') +
     cooldownHtml +
     holdsHtml +
+    backoffsHtml +
     attentionHtml +
     errorsHtml +
     staleLocksHtml +

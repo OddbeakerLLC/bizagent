@@ -77,6 +77,11 @@ function fmtGb(bytes) {
  *   fsReadOnly, hubDirsWritable
  *   clockSkewMs
  *   providerFallbackActive
+ *   startRetryCount10m (control_plane_start_retry events in the last 10 min)
+ *   providerQueueBackoffs: [{ provider, held, backoffRemaining, consecutive }]
+ *   hubDispatchGated: { provider, backoffRemaining, held, consecutive } | null
+ *   hubDaemonSocket: { pidAlive, socketPresent } | null
+ *   healthWriterAgeMs
  */
 function evaluateChecks(s) {
   const checks = [];
@@ -210,6 +215,44 @@ function evaluateChecks(s) {
   // --- Provider fallback flag (informational; banner surfaces it) ---
   if (s.providerFallbackActive) {
     add('provider_fallback', 'warn', 'paid provider refused; hub turns running on local Ollama');
+  }
+
+  // --- Freeze detection (2026-11-28 hub freeze review) ---
+  // EADDRINUSE retry storm: two supervisors (or a restart loop) fighting over
+  // the control-plane port. The 2026-11-28 incident logged 12.5k+ retries
+  // while the storm members each ran startup recovery against the live CP.
+  if (s.startRetryCount10m != null && s.startRetryCount10m > 20) {
+    add('start_retry_storm', 'critical',
+      `${s.startRetryCount10m} control-plane start retries in 10m — two supervisors are fighting over the port`);
+  }
+  // Hub dispatch gated by provider backoff: the 2026-11-28 freeze — the hub's
+  // provider climbed the failure ladder to a 900s backoff and every hub launch
+  // was silently skipped while operator mail queued. Warn (transient by
+  // design) but always visible, unlike the pre-fix silent skip.
+  if (s.hubDispatchGated) {
+    const g = s.hubDispatchGated;
+    add('hub_dispatch_gated', 'warn',
+      `hub turns gated by ${g.provider} provider ${g.held ? 'HELD queue' : `backoff (${Math.round(g.backoffRemaining)}s remaining)`}`);
+  }
+  // Other providers deep in backoff (informational threshold: 10 min).
+  const deepBackoff = (s.providerQueueBackoffs || [])
+    .filter((b) => !s.hubDispatchGated || b.provider !== s.hubDispatchGated.provider)
+    .filter((b) => b.backoffRemaining > 10 * 60 || b.held);
+  if (deepBackoff.length > 0) {
+    add('provider_backoff', 'warn',
+      deepBackoff.map((b) => `${b.provider}${b.held ? ' (HELD)' : ` (${Math.round(b.backoffRemaining)}s)`}`).join(', '));
+  }
+  // Hub daemon pid alive but socket missing — warm turns silently fall back
+  // to cold spawns until the daemon is restarted.
+  if (s.hubDaemonSocket && s.hubDaemonSocket.pidAlive && !s.hubDaemonSocket.socketPresent) {
+    add('hub_daemon_socket', 'warn', 'hub daemon pid alive but socket missing — warm turns fall back to cold spawn');
+  }
+  // No health writer for 10+ minutes: both the in-process tick AND the
+  // out-of-process probe have gone quiet (the 2026-11-28 "health-warn lines
+  // stop abruptly" symptom must escalate, not fade).
+  if (s.healthWriterAgeMs != null && s.healthWriterAgeMs > 10 * 60 * 1000) {
+    add('health_writer_stale', 'critical',
+      `no health writer for ${Math.round(s.healthWriterAgeMs / 60000)}m — in-process tick and probe both quiet`);
   }
 
   const level = worst(checks.map((c) => c.level));
@@ -426,6 +469,100 @@ function providerFallbackActive(hub) {
   }
 }
 
+// --- Freeze-detection samplers (2026-11-28 hub freeze review) ---------------
+
+/**
+ * Count `control_plane_start_retry` events in the recent structured.log tail.
+ * A storm of these means two supervisors (or a restart loop) are fighting over
+ * the control-plane port. Bounded scan: last `maxBytes` of the log only.
+ */
+function startRetryCount(hub, { windowMs = 10 * 60 * 1000, maxBytes = 512 * 1024 } = {}) {
+  try {
+    const file = path.join(hub, 'logs', 'structured.log');
+    const st = fs.statSync(file);
+    const start = Math.max(0, st.size - maxBytes);
+    const buf = Buffer.alloc(st.size - start);
+    const fd = fs.openSync(file, 'r');
+    try {
+      fs.readSync(fd, buf, 0, buf.length, start);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const cutoff = Date.now() - windowMs;
+    let n = 0;
+    for (const line of buf.toString('utf8').split('\n')) {
+      if (!line.includes('control_plane_start_retry')) continue;
+      const m = line.match(/"ts":"([^"]+)"/);
+      const ts = m ? Date.parse(m[1]) : NaN;
+      if (Number.isFinite(ts) && ts >= cutoff) n += 1;
+    }
+    return n;
+  } catch (_err) {
+    return null;
+  }
+}
+
+/**
+ * Per-provider dispatch-gate state read straight from
+ * .bizagent/provider-queue/*.json (mirrors dispatcher's providerQueueGate
+ * without requiring the heavy dispatcher module from the health path).
+ */
+function providerQueueBackoffs(hub, { now } = {}) {
+  const dir = path.join(hub, '.bizagent', 'provider-queue');
+  let entries;
+  try {
+    entries = fs.readdirSync(dir);
+  } catch (_err) {
+    return [];
+  }
+  const at = Math.floor((now || Date.now()) / 1000);
+  const out = [];
+  for (const entry of entries) {
+    const match = /^([a-z0-9_-]+)\.json$/.exec(entry);
+    if (!match) continue;
+    let s;
+    try { s = JSON.parse(fs.readFileSync(path.join(dir, entry), 'utf8')); } catch (_err) { continue; }
+    if (!s || typeof s !== 'object') continue;
+    const backoffRemaining = Math.max(0, Number(s.backoffUntil || 0) - at);
+    const held = !!s.held;
+    if (!held && backoffRemaining <= 0) continue;
+    out.push({
+      provider: match[1],
+      held,
+      backoffRemaining,
+      consecutive: Number(s.consecutive || 0),
+    });
+  }
+  return out;
+}
+
+/** Hub-daemon socket state: { pidAlive, socketPresent } or null when no pidfile. */
+function hubDaemonSocket(hub) {
+  let pid = '';
+  try {
+    pid = fs.readFileSync(path.join(hub, '.bizagent', 'hub-daemon.pid'), 'utf8').trim();
+  } catch (_err) {
+    return null;
+  }
+  const n = Number(pid);
+  let pidAlive = false;
+  if (n && Number.isFinite(n)) {
+    try { process.kill(n, 0); pidAlive = true; } catch (err) { pidAlive = err.code === 'EPERM'; }
+  }
+  let socketPresent = false;
+  try { socketPresent = fs.existsSync(path.join(hub, '.bizagent', 'hub.sock')); } catch (_err) { /* ignore */ }
+  return { pidAlive, socketPresent };
+}
+
+/** Age (ms) of the last health write — detects a health system gone quiet. */
+function healthWriterAgeMs(hub) {
+  try {
+    return Math.max(0, Date.now() - fs.statSync(path.join(hub, 'logs', 'health.json')).mtimeMs);
+  } catch (_err) {
+    return null; // never written yet — do not alarm a fresh install
+  }
+}
+
 /** Gather real samples for the hub. Cheap: statfs + a bounded logs walk. */
 function sample(hub, { now } = {}) {
   const at = now || new Date().toISOString();
@@ -486,6 +623,20 @@ function sample(hub, { now } = {}) {
     hubDirsWritable: write.hubDirsWritable,
     clockSkewMs: clockSkewMs(hub),
     providerFallbackActive: providerFallbackActive(hub),
+    // Freeze-detection samples (2026-11-28 hub freeze review).
+    startRetryCount10m: startRetryCount(hub),
+    providerQueueBackoffs: providerQueueBackoffs(hub),
+    hubDispatchGated: (() => {
+      const resolved = resolveHubProviderDef(hub);
+      const hubProvider = resolved && resolved.name;
+      if (!hubProvider) return null;
+      const gate = providerQueueBackoffs(hub).find((b) => b.provider === hubProvider);
+      return gate
+        ? { provider: gate.provider, backoffRemaining: gate.backoffRemaining, held: gate.held, consecutive: gate.consecutive }
+        : null;
+    })(),
+    hubDaemonSocket: hubDaemonSocket(hub),
+    healthWriterAgeMs: healthWriterAgeMs(hub),
   };
 }
 
@@ -676,7 +827,11 @@ module.exports = {
   THRESHOLDS,
   evaluateChecks,
   heartbeatAgeMs,
+  healthWriterAgeMs,
+  hubDaemonSocket,
+  providerQueueBackoffs,
   providerKeyPresent,
+  startRetryCount,
   maybeAutoExitSafeMode,
   mitigate,
   runHealthCheck,

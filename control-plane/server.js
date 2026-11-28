@@ -101,6 +101,7 @@ const {
   forceClearStaleLock,
   isAgentActive,
   listHeldProviderQueues,
+  listProviderQueueBackoffs,
   listRepeatLoopHolds,
   maxRateLimitCooldownRemaining,
   quarantinedMailSummary,
@@ -700,6 +701,11 @@ async function handleApi(config, req, res) {
       // holds (cooldown elapsed) are auto-resumed inside this call so the
       // banner clears itself.
       provider_queue_holds: listHeldProviderQueues(config.hub, config.registry),
+      // Provider backoffs (2026-11-28 freeze review): a provider climbing the
+      // failure ladder gates dispatch silently — the hub sat ~15 min with
+      // queued operator mail and no signal. Surface backoff state next to the
+      // holds so the banner can show "backing off, Ns remaining".
+      provider_queue_backoffs: listProviderQueueBackoffs(config.hub, config.registry),
       // Incident-driven resilience (2026-11-21): actionable cards data.
       turn_timeout_secs: turnTimeoutSecs(config.registry),
       stale_locks: staleLockList(config.hub),
@@ -2062,6 +2068,10 @@ function runTick(config) {
   tickCount += 1;
   if (tickCount % 10 === 0) {
     try { runRecoverySweep(config, require("./lib/dispatcher")); } catch (_err) { /* ignore */ }
+    // Hub-daemon auto-restart (2026-11-28 freeze review): the warm daemon's
+    // socket used to die silently and every hub turn fell back to a cold
+    // spawn forever. Cooldown-guarded, best-effort.
+    try { require("./lib/dispatcher").ensureHubDaemon(config); } catch (_err) { /* ignore */ }
     try {
       preflight.refreshPreflightCache(config.hub, config._cliJson || {}, config.registry)
         .catch(() => {});
@@ -2485,6 +2495,192 @@ function clearPidFile(hub) {
   }
 }
 
+// --- Scoped EADDRINUSE auto-recovery (2026-11-28 hub freeze review) --------
+//
+// When a control plane cannot bind its port, the port holder is identified
+// and classified BEFORE anything is killed:
+//   • a bizagent control plane for THIS hub whose heartbeat is fresh → the
+//     caller yields (exit 0) so `Restart=on-failure` supervisors stop
+//     crash-looping against the healthy process;
+//   • a bizagent control plane for THIS hub whose heartbeat is stale (the
+//     2026-11-28 wedge: process alive, dispatch loop dead) → takeover: the
+//     stale process is terminated (SIGTERM → SIGKILL) and the bind retried;
+//   • anything else (foreign process, another hub's control plane) → never
+//     touched; the start fails with the operator-facing message.
+// Every remediation action is logged to structured.log.
+
+/** Stale-heartbeat threshold for the takeover decision (seconds). */
+function cpTakeoverStaleMs() {
+  const n = Number(process.env.BIZAGENT_CP_TAKEOVER_STALE_SECS || 180);
+  return Math.max(60, Math.min(3600, Number.isFinite(n) ? n : 180)) * 1000;
+}
+
+function readProcArgs(pid) {
+  try {
+    return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean);
+  } catch (_err) {
+    return [];
+  }
+}
+
+function readProcEnv(pid, name) {
+  try {
+    const text = fs.readFileSync(`/proc/${pid}/environ`, "utf8");
+    const m = text.split("\0").find((kv) => kv.startsWith(`${name}=`));
+    return m ? m.slice(name.length + 1) : "";
+  } catch (_err) {
+    return "";
+  }
+}
+
+/**
+ * Find the pid holding a LISTEN socket on `port` (any local address) via
+ * /proc/net/tcp(6) inode → /proc/<pid>/fd scan. Returns 0 when unknown.
+ */
+function findPortHolderPid(port) {
+  const portHex = `:${Number(port).toString(16).toUpperCase()}`;
+  const inodes = new Set();
+  for (const table of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    let text = "";
+    try { text = fs.readFileSync(table, "utf8"); } catch (_err) { continue; }
+    for (const line of text.split("\n").slice(1)) {
+      const parts = line.trim().split(/\s+/);
+      // local_address rem_address st ... inode
+      if (parts.length < 10 || parts[3] !== "0A") continue;
+      if (!parts[1].toUpperCase().endsWith(portHex)) continue;
+      const inode = Number(parts[9]);
+      if (Number.isFinite(inode) && inode > 0) inodes.add(inode);
+    }
+  }
+  if (inodes.size === 0) return 0;
+  let pids;
+  try { pids = fs.readdirSync("/proc").filter((d) => /^[0-9]+$/.test(d)); } catch (_err) { return 0; }
+  for (const d of pids) {
+    let fds;
+    try { fds = fs.readdirSync(`/proc/${d}/fd`); } catch (_err) { continue; }
+    for (const fd of fds) {
+      let link = "";
+      try { link = fs.readlinkSync(`/proc/${d}/fd/${fd}`); } catch (_err) { continue; }
+      const m = /^socket:\[(\d+)\]$/.exec(link);
+      if (m && inodes.has(Number(m[1]))) return Number(d);
+    }
+  }
+  return 0;
+}
+
+/**
+ * Age (ms) of a process, from /proc/<pid>/stat starttime vs /proc/uptime.
+ * Null when unreadable (non-Linux) — callers must treat null as no evidence.
+ */
+function procStartAgeMs(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    // Field 22 (starttime) sits after the comm field, which may contain spaces.
+    const afterComm = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const startTicks = Number(afterComm[19]); // field 22 → index 19 after state(1)... comm consumed
+    const uptimeSecs = Number(fs.readFileSync("/proc/uptime", "utf8").split(" ")[0]);
+    const hz = 100; // CLK_TCK is 100 on every supported Linux
+    if (!Number.isFinite(startTicks) || !Number.isFinite(uptimeSecs)) return null;
+    return Math.max(0, Math.round((uptimeSecs - startTicks / hz) * 1000));
+  } catch (_err) {
+    return null;
+  }
+}
+
+/**
+ * Identify a port-holder pid. Pure-ish: filesystem reads only, injectable for
+ * tests via the `io` parameter.
+ */
+function portHolderIdentity(pid, hub, io = {}) {
+  const readArgs = io.readArgs || readProcArgs;
+  const readEnv = io.readEnv || readProcEnv;
+  const heartbeatAge = io.heartbeatAgeMs || ((h) => health.heartbeatAgeMs(h));
+  const holderAge = io.holderAgeMs || procStartAgeMs;
+  const args = readArgs(pid);
+  const isBizagentCp = args.some((a) => a.endsWith("bizagent-control-plane.js")) && args.includes("serve");
+  if (!isBizagentCp) return { isBizagentCp: false, hubMatch: false, heartbeatAgeMs: null, holderAgeMs: null };
+  let holderHub = "";
+  const idx = args.indexOf("--hub");
+  if (idx >= 0 && idx + 1 < args.length) holderHub = args[idx + 1];
+  if (!holderHub) holderHub = readEnv(pid, "BIZAGENT_HUB");
+  const hubMatch = !!holderHub && path.resolve(holderHub) === path.resolve(hub);
+  return {
+    isBizagentCp: true,
+    hubMatch,
+    heartbeatAgeMs: hubMatch ? heartbeatAge(hub) : null,
+    // How long the holder process itself has been alive — a just-started
+    // holder cannot be proven stale (its heartbeat file may still be the dead
+    // predecessor's), so the decision core yields on young processes.
+    holderAgeMs: hubMatch ? holderAge(pid) : null,
+  };
+}
+
+/** Pure decision core (exported for tests). */
+function portConflictDecision({ isBizagentCp, hubMatch, heartbeatAgeMs, holderAgeMs, staleMs }) {
+  if (!isBizagentCp) return "foreign";
+  if (!hubMatch) return "foreign_hub";
+  // A holder younger than the stale threshold is never proven stale: the
+  // heartbeat file on disk may still be the dead predecessor's, so killing on
+  // inherited evidence could take out a healthy control plane mid-boot.
+  if (holderAgeMs != null && holderAgeMs < staleMs) return "yield";
+  // No heartbeat evidence → never kill (a just-started holder has not ticked yet).
+  if (heartbeatAgeMs == null) return "yield";
+  return heartbeatAgeMs > staleMs ? "takeover" : "yield";
+}
+
+function killStaleHolder(pid) {
+  try { process.kill(pid, "SIGTERM"); } catch (_err) { return; }
+  // Escalate to SIGKILL if the stale process is still alive shortly after.
+  const t = setTimeout(() => {
+    try {
+      process.kill(pid, 0);
+      process.kill(pid, "SIGKILL");
+    } catch (_err) { /* already gone */ }
+  }, 1500);
+  if (typeof t.unref === "function") t.unref();
+}
+
+/**
+ * Resolve an EADDRINUSE conflict for `config`. Returns
+ * { action: 'takeover'|'yield'|'foreign', pid, heartbeatAgeMs }.
+ * Takeover kills the verified-stale same-hub control plane and logs it.
+ */
+function resolvePortConflict(config, io = {}) {
+  const findPid = io.findPortHolderPid || findPortHolderPid;
+  const identity = io.portHolderIdentity || portHolderIdentity;
+  const decide = io.portConflictDecision || portConflictDecision;
+  const kill = io.killStaleHolder || killStaleHolder;
+  const staleMs = io.staleMs || cpTakeoverStaleMs();
+  const pid = findPid(config.port);
+  if (!pid || pid === process.pid) return { action: "foreign", pid: 0, heartbeatAgeMs: null };
+  const id = identity(pid, config.hub);
+  const action = decide({ ...id, staleMs });
+  if (action === "takeover") {
+    try {
+      logEvent(config.hub, {
+        event: "control_plane_port_takeover",
+        status: "ok",
+        stale_pid: pid,
+        heartbeat_age_ms: Math.round(id.heartbeatAgeMs || 0),
+        holder_age_ms: id.holderAgeMs == null ? null : Math.round(id.holderAgeMs),
+        port: config.port,
+      });
+    } catch (_err) { /* ignore */ }
+    kill(pid);
+  } else if (action === "yield") {
+    try {
+      logEvent(config.hub, {
+        event: "control_plane_start_yielded",
+        status: "ok",
+        holder_pid: pid,
+        heartbeat_age_ms: id.heartbeatAgeMs == null ? null : Math.round(id.heartbeatAgeMs),
+        port: config.port,
+      });
+    } catch (_err) { /* ignore */ }
+  }
+  return { action, pid, heartbeatAgeMs: id.heartbeatAgeMs };
+}
+
 function start(hubInput) {
   const config = loadRuntimeConfig(hubInput);
   const server = createServer(config);
@@ -2497,12 +2693,6 @@ function start(hubInput) {
   // Crash resilience: checkpoint state + log before any exit path (SIGKILL
   // excepted — accepted data loss). unhandledRejection logs and keeps serving.
   registerCrashHandlers(config);
-  // Reconcile state a crashed previous process left behind (pending turns,
-  // unrouted outbox mail, stale locks/pidfiles, interrupted dispatches).
-  // Runs before writePidFile so a stale predecessor pidfile is still visible.
-  runStartupRecovery(config, require("./lib/dispatcher"));
-  // Own the pidfile for the lifetime of this process (systemd, nohup, or bare node).
-  writePidFile(config.hub);
   const clear = () => clearPidFile(config.hub);
   process.once("exit", clear);
   process.once("SIGINT", () => {
@@ -2519,32 +2709,48 @@ function start(hubInput) {
     clear();
     process.exit(143);
   });
-  runTick(config);
-  // Honor settings.dispatch.poll_seconds (default 2; was previously hard-coded).
-  const pollMs = Math.max(1000, Math.min(30000, Number(config.pollSeconds || 2) * 1000));
-  setInterval(() => {
-    refreshRuntimeConfig(config);
+  // Boot sequence (2026-11-28 hub freeze review): recovery, the pidfile, the
+  // dispatch tick loop and the in-process health timer run ONLY after the
+  // server has successfully bound its port. Previously they ran before
+  // listen(), so a process that was about to lose the EADDRINUSE race still
+  // ran startup recovery (clearing the live control plane's locks and
+  // re-queueing its dispatches), wrote the pidfile and refreshed the
+  // heartbeat — mutating live state and spoofing the health signals while a
+  // supervisor crash-looped against the port holder every few seconds.
+  const bootAfterListen = () => {
+    // Reconcile state a crashed previous process left behind (pending turns,
+    // unrouted outbox mail, stale locks/pidfiles, interrupted dispatches).
+    // Runs before writePidFile so a stale predecessor pidfile is still visible.
+    runStartupRecovery(config, require("./lib/dispatcher"));
+    // Own the pidfile for the lifetime of this process (systemd, nohup, or bare node).
+    writePidFile(config.hub);
     runTick(config);
-  }, pollMs);
-  // --- In-process watchdog (survival instinct layer 1, every ~45s). ---
-  // Cheap statfs/os checks + health files + emergency mitigation. The
-  // out-of-process timer (scripts/install-health-timer.sh) covers the case
-  // where this process cannot start at all.
-  const healthTick = () => {
-    try {
-      const report = health.runHealthCheck(config.hub, { mitigate: true });
-      if (report && report.level !== "ok") {
-        console.warn(`${new Date().toISOString()} health: ${report.level} — see logs/health.json`);
-      }
-      // Paid-provider probe while the Ollama fallback flag is active: a
-      // successful probe clears `provider_fallback_active` (banner + health).
-      if (ollamaFallback.isFallbackActive(config.hub)) {
-        ollamaFallback.probePaidProvider(config.hub).catch(() => {});
-      }
-    } catch (_err) { /* never kill the tick loop over health */ }
+    // Honor settings.dispatch.poll_seconds (default 2; was previously hard-coded).
+    const pollMs = Math.max(1000, Math.min(30000, Number(config.pollSeconds || 2) * 1000));
+    setInterval(() => {
+      refreshRuntimeConfig(config);
+      runTick(config);
+    }, pollMs);
+    // --- In-process watchdog (survival instinct layer 1, every ~45s). ---
+    // Cheap statfs/os checks + health files + emergency mitigation. The
+    // out-of-process timer (scripts/install-health-timer.sh) covers the case
+    // where this process cannot start at all.
+    const healthTick = () => {
+      try {
+        const report = health.runHealthCheck(config.hub, { mitigate: true });
+        if (report && report.level !== "ok") {
+          console.warn(`${new Date().toISOString()} health: ${report.level} — see logs/health.json`);
+        }
+        // Paid-provider probe while the Ollama fallback flag is active: a
+        // successful probe clears `provider_fallback_active` (banner + health).
+        if (ollamaFallback.isFallbackActive(config.hub)) {
+          ollamaFallback.probePaidProvider(config.hub).catch(() => {});
+        }
+      } catch (_err) { /* never kill the tick loop over health */ }
+    };
+    healthTick();
+    setInterval(healthTick, 45 * 1000);
   };
-  healthTick();
-  setInterval(healthTick, 45 * 1000);
   // Listen errors (port busy, permissions, ...) previously fell through to the
   // uncaughtException crash handler, which only writes a structured-log event —
   // the console/server log stayed empty and a fresh install looked broken with
@@ -2556,6 +2762,41 @@ function start(hubInput) {
   // /api/observability. The FIRST failure still logs as an error; repeats of
   // the same code within an hour log as `control_plane_start_retry` with
   // status "retry" (never counted as errors).
+  // Scoped EADDRINUSE auto-recovery (2026-11-28 hub freeze review).
+  //
+  // Event taxonomy (2026-11-21 incident review): a keep-alive loop retrying a
+  // busy port logged a full `status:"error"` control_plane_start event every
+  // attempt — ~15.4k false errors in one week drowned the real incidents in
+  // /api/observability. The FIRST failure still logs as an error; repeats of
+  // the same code within an hour log as `control_plane_start_retry` with
+  // status "retry" (never counted as errors).
+  let listenAttempts = 0;
+  const onListening = () => {
+    const scheme = server.tlsActive ? "https" : "http";
+    const bindUrl = `${scheme}://${config.host}:${config.port}`;
+    const openUrl = config.host === '0.0.0.0' ? `${scheme}://localhost:${config.port}` : bindUrl;
+    const logLine = openUrl !== bindUrl
+      ? `bizagent-control-plane listening on ${config.host}:${config.port} poll=${config.pollSeconds}s (open ${openUrl})`
+      : `bizagent-control-plane listening on ${bindUrl} poll=${config.pollSeconds}s`;
+
+    logEvent(config.hub, {
+      event: 'control_plane_start',
+      status: 'ok',
+      host: config.host,
+      port: config.port,
+      poll_seconds: config.pollSeconds,
+      bind_url: bindUrl,
+      tls: Boolean(server.tlsActive)
+    });
+    console.log(`${new Date().toISOString()} ${logLine}`);
+    // State mutation (recovery / pidfile / tick loop / health timer) starts
+    // only once this process actually owns the port.
+    bootAfterListen();
+  };
+  const beginListen = () => {
+    listenAttempts += 1;
+    server.listen(config.port, config.host, onListening);
+  };
   server.on('error', (err) => {
     const detail = (err && (err.stack || err.message)) || String(err);
     const code = (err && err.code) || 'listen_error';
@@ -2595,33 +2836,35 @@ function start(hubInput) {
         });
     } catch (_err) { /* never block the error report on logging */ }
     if (err && err.code === 'EADDRINUSE') {
+      const resolution = resolvePortConflict(config);
+      if (resolution.action === 'takeover') {
+        console.error(`${new Date().toISOString()} bizagent-control-plane: port ${config.host}:${config.port} was held by stale control plane pid ${resolution.pid} (heartbeat ${Math.round((resolution.heartbeatAgeMs || 0) / 1000)}s stale) — terminated it; retrying bind.`);
+        if (listenAttempts <= 3) {
+          setTimeout(beginListen, 1000);
+          return;
+        }
+        console.error('  Retry limit reached — giving up so a supervisor loop cannot spin forever.');
+        process.exit(1);
+      }
+      if (resolution.action === 'yield') {
+        // A healthy control plane for this hub already owns the port (typical
+        // dual-supervisor setup: systemd unit + nohup/cron keep-alive).
+        // Exit 0 so `Restart=on-failure` supervisors stop crash-looping —
+        // exiting 1 here used to produce an endless EADDRINUSE retry storm
+        // whose members each ran startup recovery against the live process.
+        console.error(`${new Date().toISOString()} bizagent-control-plane: port ${config.host}:${config.port} already served by healthy control plane pid ${resolution.pid} — yielding (exit 0).`);
+        process.exit(0);
+      }
       console.error(`${new Date().toISOString()} bizagent-control-plane: cannot listen on ${config.host}:${config.port} — port already in use.`);
       console.error('  Another process (often a control plane from a previous install) is bound to it.');
       console.error('  Fix: stop that process, or change the port — BIZAGENT_PORT env var or registry.json settings.control_plane.port — then start again.');
+      process.exit(1);
     } else {
       console.error(`${new Date().toISOString()} bizagent-control-plane: server error: ${detail}`);
+      process.exit(1);
     }
-    process.exit(1);
   });
-  server.listen(config.port, config.host, () => {
-    const scheme = server.tlsActive ? "https" : "http";
-    const bindUrl = `${scheme}://${config.host}:${config.port}`;
-    const openUrl = config.host === '0.0.0.0' ? `${scheme}://localhost:${config.port}` : bindUrl;
-    const logLine = openUrl !== bindUrl
-      ? `bizagent-control-plane listening on ${config.host}:${config.port} poll=${config.pollSeconds}s (open ${openUrl})`
-      : `bizagent-control-plane listening on ${bindUrl} poll=${config.pollSeconds}s`;
-
-    logEvent(config.hub, {
-      event: 'control_plane_start',
-      status: 'ok',
-      host: config.host,
-      port: config.port,
-      poll_seconds: config.pollSeconds,
-      bind_url: bindUrl,
-      tls: Boolean(server.tlsActive)
-    });
-    console.log(`${new Date().toISOString()} ${logLine}`);
-  });
+  beginListen();
   return server;
 }
 
@@ -2632,8 +2875,13 @@ if (require.main === module) {
 module.exports = {
   conversationIdsFromSafetyResults,
   createServer,
+  findPortHolderPid,
+  portConflictDecision,
+  portHolderIdentity,
+  procStartAgeMs,
   pushConv,
   pushConversationsChangedOnDisk,
+  resolvePortConflict,
   runTick,
   start,
 };

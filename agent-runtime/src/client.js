@@ -82,10 +82,14 @@ function createClient({ apiKey, baseURL, provider }) {
   // maxRetries: 0 — the SDK's built-in retries fire ~0.5s/1s apart and exhaust
   // in ~2s (operator report 2026-10-24: 502 retries "exhaust almost instantly").
   // Transient-error retries with real backoff live in chatCompletion() below.
+  // timeout: explicit hard ceiling per HTTP request (2026-11-28 freeze review —
+  // the SDK default is 10 min and was implicit; a wedged provider connection
+  // must surface as a retryable network error, not an unbounded hang).
   const client = new OpenAI({
     apiKey,
     baseURL,
     maxRetries: 0,
+    timeout: Math.max(1000, Number(process.env.BIZAGENT_AGENT_HTTP_TIMEOUT_MS || 600000)),
   });
   // Remember the provider name for Ollama-specific routing (thinking control).
   try { client.__provider = provider || ''; } catch (_e) { /* non-fatal */ }
