@@ -24,10 +24,11 @@ grep -q 'libraryVisibleTextNodes' "$ROOT/control-plane/public/library.js" || fai
 grep -q 'librarySplitLeadIn' "$ROOT/control-plane/public/library.js" || fail "library Listen missing two-sentence lead-in splitter (seamless first unit)"
 grep -q 'libraryPreloadChunk' "$ROOT/control-plane/public/library.js" || fail "library Listen missing rolling one-ahead preload (synthesize + WAV fetch)"
 grep -q 'buffering' "$ROOT/control-plane/public/library.js" || fail "library Listen missing graceful buffering note when synthesis falls behind playback"
-# AI time normalization (hub dispatch 2026-11-28): ambiguous time-of-day vs
-# elapsed-duration tokens are rewritten by the hub LLM before synthesis.
+# AI spoken-form normalization (hub dispatch 2026-11-28): symbol-heavy prose
+# (decimals, slash pairs, clock times) is rewritten by the hub LLM before
+# synthesis; plain prose skips the LLM via the token pre-filter.
 grep -q '/api/tts/normalize' "$ROOT/control-plane/public/library.js" || fail "library Listen missing AI normalization call (/api/tts/normalize)"
-grep -q 'LIBRARY_TIME_TOKEN_RE' "$ROOT/control-plane/public/library.js" || fail "library Listen missing time-token pre-filter (chunks without times must skip the LLM)"
+grep -q 'LIBRARY_NORMALIZE_TOKEN_RE' "$ROOT/control-plane/public/library.js" || fail "library Listen missing spoken-form pre-filter (plain prose must skip the LLM)"
 grep -q 'normalization unavailable' "$ROOT/control-plane/public/library.js" || fail "library Listen must warn visibly when AI normalization fails (fallback to raw text)"
 if grep -qE "speechSynthesis\.|SpeechSynthesisUtterance|'speechSynthesis' in" "$ROOT/control-plane/public/library.js"; then
   fail "library Listen must not use browser speechSynthesis (built-in voice)"
@@ -854,10 +855,11 @@ if (fs.existsSync(path.join(hub, 'library', 'manifest.json'))) {
 }).catch((err) => { console.error(err); process.exit(67); });
 NODE
 
-# Listen AI time normalization (hub dispatch 2026-11-28): chunks containing
-# clock-time-shaped tokens are rewritten via /api/tts/normalize before
-# synthesis; a normalization failure falls back to the raw text with a visible
-# warning and playback continues.
+# Listen AI spoken-form normalization (hub dispatch 2026-11-28): chunks with
+# digits or symbol-prone tokens (decimals, slash pairs, clock times) are
+# rewritten via /api/tts/normalize before synthesis; plain prose without any
+# digit/symbol token skips the LLM entirely; a normalization failure falls
+# back to the raw text with a visible warning and playback continues.
 node - "$ROOT" <<'NODE' || fail "library Listen AI normalization checks failed"
 const fs = require('fs');
 const path = require('path');
@@ -868,10 +870,12 @@ if (!slice.includes('libraryNormalizeUnit')) {
   process.exit(80);
 }
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-const DOC = 'The meeting is at 11:30 pm today. Please review the schedule beforehand. The clip runs 2:30 in elapsed time.';
+const DOC = 'A 7-billion-parameter model that needs 28 GB at full precision fits in 1.75 GB as ternary. The meeting is at 11:30 pm today. Use and/or input/output forms. Please review the schedule beforehand. The clip runs 2:30 in elapsed time.';
+const PLAIN = 'Please review the schedule beforehand.';
 async function run(normalizeOk) {
   const synthTexts = [];
   const statusCalls = [];
+  const normalizeCalls = [];
   const btn = { hidden: false, disabled: false, textContent: '', title: '' };
   const stubApi = async (p, opts) => {
     if (p === '/api/tts/health') return { available: true, voice: 'af_heart' };
@@ -881,9 +885,16 @@ async function run(normalizeOk) {
       return { audio_url: `https://hub.test/api/tts/audio/${synthTexts.length}.wav` };
     }
     if (p === '/api/tts/normalize') {
-      if (!normalizeOk) throw new Error('LLM down');
       const t = JSON.parse((opts && opts.body) || '{}').text;
-      return { normalized: t.replace(/11:30 pm/, 'eleven thirty P M'), provider: 'venice', model: 'm' };
+      normalizeCalls.push(t);
+      if (!normalizeOk) throw new Error('LLM down');
+      return {
+        normalized: t.replace(/11:30 pm/, 'eleven thirty P M')
+          .replace(/1\.75 GB/g, 'one point seven five gigabytes')
+          .replace(/and\/or/g, 'and or'),
+        provider: 'venice',
+        model: 'm',
+      };
     }
     throw new Error(`unexpected api ${p}`);
   };
@@ -904,18 +915,61 @@ async function run(normalizeOk) {
       (msg) => statusCalls.push(msg));
   mod.setText(DOC);
   await mod.speak();
-  return { synthTexts, statusCalls };
+  return { synthTexts, statusCalls, normalizeCalls };
 }
 (async () => {
-  // Normalized run: the synthesized text carries the rewrite, not the raw token.
+  // Normalized run: the synthesized text carries the rewrites, not the raw tokens.
   const ok = await run(true);
   if (!ok.synthTexts.some((t) => /eleven thirty P M/.test(t))) {
     console.error('normalized time text never synthesized', JSON.stringify(ok.synthTexts));
     process.exit(81);
   }
-  if (ok.synthTexts.some((t) => /11:30 pm/.test(t))) {
-    console.error('raw ambiguous time token still synthesized', JSON.stringify(ok.synthTexts));
+  if (!ok.synthTexts.some((t) => /one point seven five gigabytes/.test(t))) {
+    console.error('decimal chunk never normalized before synthesis', JSON.stringify(ok.synthTexts));
+    process.exit(86);
+  }
+  if (!ok.synthTexts.some((t) => /\band or\b/.test(t))) {
+    console.error('slash-pair chunk never normalized before synthesis', JSON.stringify(ok.synthTexts));
+    process.exit(87);
+  }
+  if (ok.synthTexts.some((t) => /11:30 pm|1\.75 GB|and\/or/.test(t))) {
+    console.error('raw numeric/symbol token still synthesized', JSON.stringify(ok.synthTexts));
     process.exit(82);
+  }
+  // Decimal and slash chunks must reach the LLM.
+  if (!ok.normalizeCalls.some((t) => /1\.75 GB/.test(t)) || !ok.normalizeCalls.some((t) => /and\/or/.test(t))) {
+    console.error('decimal/slash chunks never sent to normalization', JSON.stringify(ok.normalizeCalls));
+    process.exit(88);
+  }
+  // Pre-filter level: plain prose without digits/symbol tokens skips the LLM;
+  // everything the operator listed passes through.
+  const reMatch = slice.match(/const LIBRARY_NORMALIZE_TOKEN_RE = (\/[^;\n]+\/);/);
+  if (!reMatch) {
+    console.error('could not locate LIBRARY_NORMALIZE_TOKEN_RE in library.js');
+    process.exit(91);
+  }
+  // eslint-disable-next-line no-new-func
+  const filterRe = new Function(`return ${reMatch[1]};`)();
+  const mustNormalize = ['1.75 GB', '28 GB', '7-billion-parameter', 'and/or', 'input/output', 'control-plane/lib', '11:30 pm', '2:30'];
+  const mustSkip = [
+    'Please review the schedule beforehand.',
+    'The agenda was sent yesterday and everyone approved it without further comment.',
+  ];
+  for (const s of mustNormalize) {
+    if (!filterRe.test(s)) {
+      console.error(`pre-filter must pass symbol/numeric text through: ${s}`);
+      process.exit(92);
+    }
+  }
+  for (const s of mustSkip) {
+    if (filterRe.test(s)) {
+      console.error(`pre-filter must let plain prose skip the LLM: ${s}`);
+      process.exit(93);
+    }
+  }
+  if (!ok.synthTexts.some((t) => t.includes(PLAIN))) {
+    console.error('plain prose chunk never synthesized', JSON.stringify(ok.synthTexts));
+    process.exit(90);
   }
   // Failure run: raw text is spoken (current behavior) + one visible warning.
   const bad = await run(false);

@@ -2895,6 +2895,68 @@ NODE
     fail "tts-normalize lib checks failed"
   fi
 
+  # Spoken-form generalization (hub dispatch 2026-11-28): the system prompt
+  # must enumerate the spoken-form rule classes (decimals, units, slashes,
+  # paths, clock times vs durations, dates, abbreviations) and keep the
+  # rewrite-only safety wording; the library.js pre-filter must pass every
+  # symbol/numeric class through and let plain prose skip the LLM.
+  if ! node - "$ROOT" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const root = process.argv[2];
+const lib = require(`${root}/control-plane/lib/tts-normalize`);
+const prompt = lib.SYSTEM_PROMPT || '';
+const need = [
+  ['decimal numbers', /1\.75 GB.*one point seven five/s],
+  ['numbers with units', /28 GB.*twenty-eight gigabytes/s],
+  ['compound number words', /7-billion-parameter/s],
+  ['slash-separated tokens', /and\/or.*and or/s],
+  ['paths and identifiers', /control-plane\/lib/s],
+  ['clock times', /11:30 pm.*eleven thirty P M/s],
+  ['elapsed times vs durations', /two minutes thirty seconds/s],
+  ['dates untouched', /Dates are not clock times/s],
+  ['abbreviations', /e\.g\..*for example/s],
+  ['rewrite-only / never summarize', /never summarize/i],
+  ['unchanged when nothing to rewrite', /return it unchanged/i],
+];
+for (const [name, re] of need) {
+  if (!re.test(prompt)) {
+    console.error(`SYSTEM_PROMPT missing rule: ${name}`);
+    process.exit(176);
+  }
+}
+const pageJs = fs.readFileSync(path.join(root, 'control-plane/public/library.js'), 'utf8');
+const reMatch = pageJs.match(/const LIBRARY_NORMALIZE_TOKEN_RE = (\/[^;\n]+\/);/);
+if (!reMatch) {
+  console.error('library.js missing LIBRARY_NORMALIZE_TOKEN_RE pre-filter');
+  process.exit(177);
+}
+// eslint-disable-next-line no-new-func
+const filterRe = new Function(`return ${reMatch[1]};`)();
+const mustNormalize = ['1.75 GB', '28 GB', '7-billion-parameter', 'and/or', 'input/output', 'control-plane/lib', '11:30 pm', '2:30'];
+const mustSkip = ['Please review the schedule beforehand.', 'Plain prose with no digits or symbols at all.'];
+for (const s of mustNormalize) {
+  if (!filterRe.test(s)) {
+    console.error(`pre-filter must pass through: ${s}`);
+    process.exit(178);
+  }
+}
+for (const s of mustSkip) {
+  if (filterRe.test(s)) {
+    console.error(`pre-filter must skip plain prose: ${s}`);
+    process.exit(179);
+  }
+}
+if (pageJs.includes('LIBRARY_TIME_TOKEN_RE')) {
+  console.error('stale LIBRARY_TIME_TOKEN_RE reference left in library.js');
+  process.exit(180);
+}
+console.log('ok');
+NODE
+  then
+    fail "tts-normalize spoken-form rules / pre-filter checks failed"
+  fi
+
   # tts-summarizer sidecar wiring (hub dispatch 2026-11-28): the hub calls the
   # local sidecar (default 127.0.0.1:9203) for a two-sentence spoken summary of
   # fence-less hub replies. The lib NEVER throws — any non-200/timeout/network

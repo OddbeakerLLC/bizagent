@@ -2,13 +2,16 @@
 /**
  * AI-based TTS normalization for Library Listen (hub dispatch 2026-11-28).
  *
- * Regex passes cannot disambiguate time-of-day ("11:30 pm") from elapsed
- * durations ("2:30" of a video) — the reading depends on surrounding sentence
- * context. This layer sends a speech chunk to the hub's configured LLM (the
- * same provider/model the hub agent uses) and returns text with those tokens
- * rewritten into unambiguous spoken words, e.g.:
+ * Regex passes cannot reliably rewrite symbol-heavy prose: decimal numbers
+ * ("1.75 GB"), compound number words ("7-billion-parameter"), slash-separated
+ * tokens ("and/or", "input/output", paths like "control-plane/lib"), or the
+ * time-of-day vs elapsed-duration ambiguity ("11:30 pm" vs "2:30" of a
+ * video) — the reading depends on surrounding sentence context. This layer
+ * sends a speech chunk to the hub's configured LLM (the same provider/model
+ * the hub agent uses) and returns a faithful spoken-form translation, e.g.:
+ *   "1.75 GB"            -> "one point seven five gigabytes"
+ *   "and/or"             -> "and or"
  *   "at 11:30 pm"        -> "at eleven thirty P M"
- *   "09:15" (schedule)   -> "nine fifteen"
  *   "2:30" (elapsed)     -> "two minutes thirty seconds"
  *
  * Fail behavior matches the rest of the Listen stack: any failure throws and
@@ -40,15 +43,22 @@ function logTtsDebugEvent(hub, event, fields) {
 const MAX_TEXT_CHARS = 4000;
 const SYSTEM_PROMPT = [
   "You prepare short text passages to be read aloud by a text-to-speech voice.",
-  "Rewrite ONLY ambiguous time-of-day and elapsed-time tokens into unambiguous spoken words.",
-  "Keep everything else EXACTLY as written — same words, punctuation, capitalization, and line breaks.",
+  "Rewrite the text into its SPOKEN FORM: replace digits, symbols, and ambiguous time tokens with exactly the words a person would say aloud.",
+  "Never summarize, never omit, never add content — the output must be a faithful spoken-form translation of the same words.",
+  "Keep everything else EXACTLY as written — same wording, punctuation, capitalization, and line breaks, except where a rule below changes them.",
   "Rules:",
+  '- Decimal numbers: "1.75 GB" -> "one point seven five gigabytes"; "0.5" -> "zero point five"; "3.14" -> "three point one four".',
+  '- Numbers with units: "28 GB" -> "twenty-eight gigabytes"; "5 kg" -> "five kilograms"; "50%" -> "fifty percent"; "$12" -> "twelve dollars".',
+  '- Compound number words: "7-billion-parameter" -> "seven billion parameter"; "3rd-party" -> "third party".',
+  '- Slash-separated tokens: "and/or" -> "and or"; "input/output" -> "input output"; "24/7" -> "twenty-four seven".',
+  '- Paths and identifiers: "control-plane/lib" -> "control plane slash lib"; "server.js" -> "server dot J S"; "user_id" -> "user underscore i d".',
   '- Clock times: "11:30 pm" -> "eleven thirty P M"; "09:15" in a schedule context -> "nine fifteen"; "14:00" in a schedule context -> "fourteen hundred".',
   '- Elapsed times: "2:30" when it means a duration -> "two minutes thirty seconds"; "1:05:30" -> "one hour five minutes thirty seconds".',
   '- Durations already written as words ("11 hours and 30 minutes", "90 seconds") stay unchanged.',
   '- Dates are not clock times: leave "2026-11-28" or "November 28" unchanged.',
-  "- Use the surrounding sentences to decide whether a token is a time-of-day or a duration.",
-  "- If nothing in the text is ambiguous, return it unchanged.",
+  '- Common abbreviations get their spoken form: "e.g." -> "for example"; "i.e." -> "that is"; "vs." -> "versus"; "etc." -> "et cetera". Leave other abbreviations unchanged.',
+  "- Use the surrounding sentences to decide whether a token is a time-of-day or a duration, and to pick the natural spoken form.",
+  "- If nothing in the text needs rewriting, return it unchanged.",
   "Return ONLY the rewritten text — no explanations, no quotes, no markdown fences.",
 ].join("\n");
 

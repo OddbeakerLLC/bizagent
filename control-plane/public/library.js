@@ -282,20 +282,23 @@ function librarySynthesizeChunk(text) {
 }
 
 /**
- * AI-based normalization (hub dispatch 2026-11-28): regex cannot tell
- * time-of-day ("11:30 pm") from elapsed durations ("2:30" of a video) — the
- * reading depends on sentence context, so ambiguous chunks are rewritten by
- * the hub's configured LLM (POST /api/tts/normalize) before synthesis. Cheap
- * pre-filter: chunks without clock-time-shaped tokens skip the LLM entirely
+ * AI-based spoken-form normalization (hub dispatch 2026-11-28): regex passes
+ * cannot reliably rewrite symbol-heavy prose — decimals ("1.75 GB"), compound
+ * number words ("7-billion-parameter"), slash pairs ("and/or",
+ * "input/output"), paths ("control-plane/lib"), or time-of-day vs elapsed
+ * durations ("11:30 pm" vs "2:30" of a video) — the reading depends on
+ * sentence context, so those chunks are rewritten by the hub's configured LLM
+ * (POST /api/tts/normalize) before synthesis. Cheap pre-filter: chunks with
+ * no digits and no symbol-prone tokens (plain prose) skip the LLM entirely
  * (zero added latency for ordinary prose). Failure falls back to the
  * un-normalized text with a one-time visible warning — never garbled silence.
  */
-const LIBRARY_TIME_TOKEN_RE = /\b\d{1,2}:\d{2}(?::\d{2})?\b|\b\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?)\b/i;
+const LIBRARY_NORMALIZE_TOKEN_RE = /[\d\/&%@#+=<>|\\*~^$[\]{}]/;
 let libraryNormalizeWarned = false;
 
-/** Rewrite ambiguous time tokens in one speech chunk via the hub LLM. */
+/** Rewrite symbol-heavy / numeric text into spoken form via the hub LLM. */
 async function libraryNormalizeUnit(text, token) {
-  if (!LIBRARY_TIME_TOKEN_RE.test(text)) return text;
+  if (!LIBRARY_NORMALIZE_TOKEN_RE.test(text)) return text;
   try {
     const data = await api('/api/tts/normalize', {
       method: 'POST',
@@ -307,7 +310,7 @@ async function libraryNormalizeUnit(text, token) {
   } catch (err) {
     if (token === librarySpeechToken && !libraryNormalizeWarned) {
       libraryNormalizeWarned = true;
-      setLibraryStatus('Listen: AI time normalization unavailable — reading times as written', 'warn');
+      setLibraryStatus('Listen: AI spoken-form normalization unavailable — reading text as written', 'warn');
     }
     return text;
   }
