@@ -170,6 +170,7 @@ const {
 } = require("./lib/tts-proxy");
 const { sttHealth, sttTranscribe } = require("./lib/stt-proxy");
 const { ttsNormalizeSpeechText } = require("./lib/tts-normalize");
+const { ttsSummarizeForSpeech } = require("./lib/tts-summarize");
 const { agentMailStatus, routeOutboxes, writeOutboxMessage } = require("./lib/mail");
 const enterpriseClient = require("./lib/enterprise-server-client");
 const { getProfile, setProfile } = require("./lib/profile");
@@ -1633,6 +1634,24 @@ async function handleApi(config, req, res) {
       return send(res, 502, {
         error: err.message || "TTS normalization unavailable",
         available: false,
+      });
+    }
+  }
+
+  // POST /api/tts/summarize — two-sentence spoken summary via the local
+  // tts-summarizer sidecar (hub dispatch 2026-11-28, default 127.0.0.1:9203).
+  // ttsSummarizeForSpeech never throws: any non-200/timeout/network condition
+  // comes back as { summary: null } so the client falls back to its inline
+  // summary — the speak path is never blocked or degraded by the sidecar.
+  if (url.pathname === "/api/tts/summarize" && req.method === "POST") {
+    try {
+      const body = await parseBody(req);
+      const result = await ttsSummarizeForSpeech(body.text);
+      return send(res, 200, result);
+    } catch (err) {
+      return send(res, 502, {
+        error: err.message || "TTS summarizer unavailable",
+        summary: null,
       });
     }
   }

@@ -1589,6 +1589,43 @@ ensure_oddbeaker_stt() {
   ok "oddbeaker-stt step finished (BIZAGENT_STT_URL in .bizagent/env when set)"
 }
 
+# --- optional tts-summarizer (two-sentence spoken summaries) local service ---
+# Installs/starts the shared sidecar on 127.0.0.1:9203 when possible; configures
+# hub-key credential mode (the sidecar reuses the hub's own API key — no
+# per-summarizer key) and persists BIZAGENT_TTS_SUMMARIZER_URL in .bizagent/env
+# (never clobbers an existing value). Soft-fails so hub install still succeeds —
+# the console falls back to its inline spoken summary without it.
+ensure_tts_summarizer() {
+  if [[ -n "${BIZAGENT_SKIP_TTS_SUMMARIZER:-}" ]]; then
+    ok "skipping tts-summarizer (BIZAGENT_SKIP_TTS_SUMMARIZER)"
+    return 0
+  fi
+  local helper=""
+  if [[ -x "$INSTALL_DIR/scripts/install-tts-summarizer.sh" ]]; then
+    helper="$INSTALL_DIR/scripts/install-tts-summarizer.sh"
+  elif [[ -x "$(dirname "${BASH_SOURCE[0]}")/scripts/install-tts-summarizer.sh" ]]; then
+    helper="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts/install-tts-summarizer.sh"
+  fi
+  if [[ -z "$helper" ]]; then
+    warn "install-tts-summarizer.sh missing — spoken summaries fall back to the inline two-sentence extract"
+    note "Later: place tts-summarizer on the host and run scripts/install-tts-summarizer.sh"
+    return 0
+  fi
+  step "Spoken summaries (tts-summarizer sidecar)"
+  note "Optional local service on 127.0.0.1:9203 (loopback-only; the control plane proxies it)."
+  note "Uses the hub's own API key (hub credential mode) — no separate key to configure."
+  local args=(--hub "$INSTALL_DIR" --yes)
+  if [[ -n "${BIZAGENT_TTS_SUMMARIZER_SOURCE:-}" ]]; then
+    args+=(--source "$BIZAGENT_TTS_SUMMARIZER_SOURCE")
+  fi
+  # Do not fail the whole BizAgent install if the sidecar cannot be built here.
+  if ! bash "$helper" "${args[@]}"; then
+    warn "tts-summarizer install reported failure — hub continues; inline spoken summary remains"
+    return 0
+  fi
+  ok "tts-summarizer step finished (BIZAGENT_TTS_SUMMARIZER_URL in .bizagent/env when set)"
+}
+
 # --- out-of-process health watchdog (survival instinct) ---
 # Installs the systemd user timer (or cron fallback) for scripts/health-probe.sh
 # so the operator does not have to run scripts/install-health-timer.sh by hand.
@@ -1951,6 +1988,7 @@ main() {
   apply_industry_template
   ensure_oddbeaker_tts
   ensure_oddbeaker_stt
+  ensure_tts_summarizer
   ensure_health_timer
 
   handoff

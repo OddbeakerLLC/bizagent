@@ -231,6 +231,115 @@ if curl -fsS --max-time 2 http://127.0.0.1:9202/health 2>/dev/null | grep -q '"s
   rm -rf "$STT_TMP_HUB"
 fi
 
+# tts-summarizer sidecar (two-sentence spoken summaries — mirrors STT/TTS)
+grep -q 'ensure_tts_summarizer' "$ROOT/install.sh" \
+  || fail "install.sh missing ensure_tts_summarizer"
+grep -q 'install-tts-summarizer' "$ROOT/install.sh" \
+  || fail "install.sh does not call install-tts-summarizer"
+[ -x "$ROOT/scripts/install-tts-summarizer.sh" ] \
+  || fail "scripts/install-tts-summarizer.sh missing or not executable"
+bash -n "$ROOT/scripts/install-tts-summarizer.sh" \
+  || fail "install-tts-summarizer.sh bash -n failed"
+grep -q 'BIZAGENT_SKIP_TTS_SUMMARIZER' "$ROOT/install.sh" \
+  || fail "install.sh missing BIZAGENT_SKIP_TTS_SUMMARIZER"
+grep -q 'BIZAGENT_TTS_SUMMARIZER_URL' "$ROOT/.bizagent/env.example" \
+  || fail "env.example missing BIZAGENT_TTS_SUMMARIZER_URL"
+grep -q 'install-tts-summarizer' "$ROOT/README.md" \
+  || fail "README missing install-tts-summarizer docs"
+# Loopback-only by design (the CP proxies it; browser never hits :9203)
+grep -Eq 'DEFAULT_SUMMARIZER_BIND="127\.0\.0\.1"' "$ROOT/scripts/install-tts-summarizer.sh" \
+  || fail "install-tts-summarizer.sh does not default the bind to 127.0.0.1"
+# Hub-key credential mode (operator decision 2026-11-28): no per-summarizer key
+grep -q 'credential_mode' "$ROOT/scripts/install-tts-summarizer.sh" \
+  || fail "install-tts-summarizer.sh does not configure a credential mode"
+grep -Eq '"credential_mode": "hub"' "$ROOT/scripts/install-tts-summarizer.sh" \
+  || fail "install-tts-summarizer.sh does not default the sidecar to hub credential mode"
+grep -q 'EnvironmentFile' "$ROOT/scripts/install-tts-summarizer.sh" \
+  || fail "install-tts-summarizer.sh does not pass the hub environment to the daemon (hub key)"
+# Never clobber an operator-set BIZAGENT_TTS_SUMMARIZER_URL in hub env
+grep -q 'keeping existing BIZAGENT_TTS_SUMMARIZER_URL' "$ROOT/scripts/install-tts-summarizer.sh" \
+  || fail "install-tts-summarizer.sh does not preserve an existing BIZAGENT_TTS_SUMMARIZER_URL"
+grep -q 'BIZAGENT_SKIP_TTS_SUMMARIZER' "$ROOT/scripts/install-tts-summarizer.sh" \
+  || fail "install-tts-summarizer.sh does not honor BIZAGENT_SKIP_TTS_SUMMARIZER"
+# Config derivation comes from the hub's own provider config
+grep -q 'settings.hub_agent' "$ROOT/scripts/install-tts-summarizer.sh" \
+  || fail "install-tts-summarizer.sh does not derive the sidecar target from the hub provider config"
+grep -q 'hub_agent.get' "$ROOT/scripts/install-tts-summarizer.sh" \
+  || fail "install-tts-summarizer.sh config derivation does not read registry settings.hub_agent"
+
+# Functional: config derivation against a scratch hub (registry + cli.json),
+# including the never-overwrite rule and the missing-provider path. The
+# functions are extracted and run directly — no clone/pip/network involved.
+SUMCFG_TMP_HUB="$(mktemp -d)"
+mkdir -p "$SUMCFG_TMP_HUB/.bizagent"
+cat >"$SUMCFG_TMP_HUB/registry.json" <<'JSON'
+{"org":"X","products":[],"settings":{"hub_agent":{"provider":"venice","model":"test-model"}}}
+JSON
+cat >"$SUMCFG_TMP_HUB/cli.json" <<'JSON'
+{"venice":{"label":"Venice","baseURL":"https://api.venice.ai/api/v1/","keyEnv":"VENICE_API_KEY","models":["test-model"]}}
+JSON
+printf 'VENICE_API_KEY=dummy-not-a-real-key\n' >"$SUMCFG_TMP_HUB/.bizagent/env"
+# derive_sidecar_config embeds a python heredoc whose dict literal closes with
+# a column-0 brace — stop only at the function's own closing brace (after PY).
+eval "$(awk '/^derive_sidecar_config\(\)/{f=1} f&&/^PY$/{p=1} f{print} f&&p&&/^}$/{exit}' "$ROOT/scripts/install-tts-summarizer.sh")"
+eval "$(awk '/^hub_key_present\(\)/{f=1} f{print} f&&/^}$/{exit}' "$ROOT/scripts/install-tts-summarizer.sh")"
+have() { command -v "$1" >/dev/null 2>&1; }
+eval "$(awk '/^env_get\(\)/{f=1} f{print} f&&/^}$/{exit}' "$ROOT/scripts/install-tts-summarizer.sh")"
+eval "$(awk '/^env_set\(\)/{f=1} f{print} f&&/^}$/{exit}' "$ROOT/scripts/install-tts-summarizer.sh")"
+eval "$(awk '/^persist_url\(\)/{f=1} f{print} f&&/^}$/{exit}' "$ROOT/scripts/install-tts-summarizer.sh")"
+ok() { :; }   # extracted installer helpers call the presentation fns
+note() { :; }
+HUB="$SUMCFG_TMP_HUB"
+ENV_FILE="$SUMCFG_TMP_HUB/.bizagent/env"
+SUMMARIZER_CONFIG_FILE="$SUMCFG_TMP_HUB/.bizagent/sumcfg.json"
+PORT="9203"
+SUMMARIZER_URL="http://127.0.0.1:9203"
+derive_sidecar_config >/dev/null 2>&1 || fail "derive_sidecar_config failed against a valid hub config"
+[ -f "$SUMMARIZER_CONFIG_FILE" ] || fail "installer did not write the derived sidecar config"
+python3 - "$SUMMARIZER_CONFIG_FILE" <<'PY' || fail "derived sidecar config wrong"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+r = cfg.get("remote") or {}
+assert cfg.get("backend") == "remote", cfg
+assert r.get("credential_mode") == "hub", cfg
+assert r.get("base_url") == "https://api.venice.ai/api/v1", cfg  # trailing slash stripped
+assert r.get("model") == "test-model", cfg
+assert r.get("hub_key_env") == "VENICE_API_KEY", cfg
+assert r.get("provider_hint") == "venice", cfg
+assert cfg.get("host") == "127.0.0.1" and cfg.get("port") == 9203, cfg
+PY
+# Re-derivation must NOT overwrite an existing config (operator edits preserved).
+printf '{"backend":"local"}\n' >"$SUMMARIZER_CONFIG_FILE"
+derive_sidecar_config 2>/dev/null | grep -q EXISTS \
+  || fail "derive_sidecar_config must report EXISTS for an existing config"
+grep -q '"backend":"local"' "$SUMMARIZER_CONFIG_FILE" \
+  || fail "derive_sidecar_config overwrote an existing sidecar config"
+# Hub-key presence check (names only) + URL persistence (no clobber).
+hub_key_present "VENICE_API_KEY" || fail "hub_key_present missed the hub key in .bizagent/env"
+ENV_FILE="$(mktemp)"  # empty env → no key must be found (fallback scan too)
+if hub_key_present "VENICE_API_KEY"; then
+  fail "hub_key_present matched a key the env file does not carry"
+fi
+rm -f "$ENV_FILE"
+ENV_FILE="$SUMCFG_TMP_HUB/.bizagent/env"
+persist_url >/dev/null
+grep -q '^BIZAGENT_TTS_SUMMARIZER_URL=http://127.0.0.1:9203' "$ENV_FILE" \
+  || fail "persist_url did not write BIZAGENT_TTS_SUMMARIZER_URL to hub env"
+printf 'BIZAGENT_TTS_SUMMARIZER_URL=http://10.0.0.5:9203\n' >>"$ENV_FILE"
+persist_url >/dev/null
+[ "$(env_get BIZAGENT_TTS_SUMMARIZER_URL)" = "http://10.0.0.5:9203" ] \
+  || fail "persist_url clobbered an operator-set BIZAGENT_TTS_SUMMARIZER_URL"
+# Missing provider config → derivation reports MISSING, writes nothing.
+rm -f "$SUMMARIZER_CONFIG_FILE"
+rm -f "$SUMCFG_TMP_HUB/cli.json"
+derive_sidecar_config 2>/dev/null | grep -q MISSING \
+  || fail "derive_sidecar_config must report MISSING when the hub provider is not derivable"
+[ -f "$SUMMARIZER_CONFIG_FILE" ] \
+  && fail "derive_sidecar_config wrote a config despite a missing provider"
+rm -rf "$SUMCFG_TMP_HUB"
+
+
+
 # Nesting guard: refuse to install inside an existing hub (nested clone bug —
 # running install.sh from inside a hub with a relative BIZAGENT_DIR created
 # <hub>/bizagent/, a full nested clone).

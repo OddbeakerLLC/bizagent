@@ -2895,6 +2895,217 @@ NODE
     fail "tts-normalize lib checks failed"
   fi
 
+  # tts-summarizer sidecar wiring (hub dispatch 2026-11-28): the hub calls the
+  # local sidecar (default 127.0.0.1:9203) for a two-sentence spoken summary of
+  # fence-less hub replies. The lib NEVER throws — any non-200/timeout/network
+  # condition resolves { summary: null } (the fallback signal) so the client
+  # speak path falls back to its inline summary and is never blocked.
+  grep -q '/api/tts/summarize' "$ROOT/control-plane/server.js" \
+    || fail "server missing /api/tts/summarize route"
+  [ -f "$ROOT/control-plane/lib/tts-summarize.js" ] \
+    || fail "missing control-plane/lib/tts-summarize.js"
+  grep -q 'ttsSummarizeForSpeech' "$ROOT/control-plane/server.js" \
+    || fail "server route not wired to ttsSummarizeForSpeech"
+  grep -q 'BIZAGENT_TTS_SUMMARIZER_URL' "$ROOT/control-plane/lib/tts-summarize.js" \
+    || fail "tts-summarize lib ignores BIZAGENT_TTS_SUMMARIZER_URL"
+  grep -q 'BIZAGENT_TTS_SUMMARIZER_TIMEOUT_MS' "$ROOT/control-plane/lib/tts-summarize.js" \
+    || fail "tts-summarize lib ignores BIZAGENT_TTS_SUMMARIZER_TIMEOUT_MS"
+  grep -q 'AbortSignal.timeout' "$ROOT/control-plane/lib/tts-summarize.js" \
+    || fail "tts-summarize lib has no hard timeout (speak path could hang)"
+  grep -q '/api/tts/summarize' "$ROOT/control-plane/public/app.js" \
+    || fail "client speak path never calls /api/tts/summarize"
+  if ! node - "$ROOT" <<'NODE'
+const root = process.argv[2];
+const http = require('http');
+const lib = require(`${root}/control-plane/lib/tts-summarize`);
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Defaults: sidecar URL + 35 s speak-path timeout (configurable via env).
+delete process.env.BIZAGENT_TTS_SUMMARIZER_URL;
+delete process.env.BIZAGENT_TTS_SUMMARIZER_TIMEOUT_MS;
+if (lib.summarizerUrl() !== 'http://127.0.0.1:9203') throw new Error(`bad default URL: ${lib.summarizerUrl()}`);
+if (lib.summarizerTimeoutMs() !== 35000) throw new Error(`bad default timeout: ${lib.summarizerTimeoutMs()}`);
+
+function startMock(handler) {
+  return new Promise((resolve) => {
+    const server = http.createServer(handler);
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+
+(async () => {
+  // 200 → passthrough: the sidecar's validated two-sentence summary is used.
+  let server = await startMock((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body || '{}');
+      if (!parsed.text) { res.writeHead(400); res.end('{}'); return; }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ summary: 'Sidecar sentence one. Sidecar sentence two.', backend: 'mock', attempts: 1 }));
+    });
+  });
+  process.env.BIZAGENT_TTS_SUMMARIZER_URL = `http://127.0.0.1:${server.address().port}`;
+  let r = await lib.ttsSummarizeForSpeech('Full reply body.');
+  if (r.summary !== 'Sidecar sentence one. Sidecar sentence two.') throw new Error(`200 passthrough failed: ${JSON.stringify(r)}`);
+  server.close();
+
+  // 503 → fallback signal (sidecar validation failed after retry).
+  server = await startMock((req, res) => {
+    res.writeHead(503, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ summary: null, error: 'garbage output', attempts: 2 }));
+  });
+  process.env.BIZAGENT_TTS_SUMMARIZER_URL = `http://127.0.0.1:${server.address().port}`;
+  r = await lib.ttsSummarizeForSpeech('Full reply body.');
+  if (r.summary !== null) throw new Error(`503 must fall back, got ${JSON.stringify(r)}`);
+  server.close();
+
+  // Hanging sidecar → AbortSignal.timeout fires at ~35 s (default). The speak
+  // path must fall back well under the sidecar's own ~60 s worst case.
+  server = await startMock(() => { /* never respond */ });
+  process.env.BIZAGENT_TTS_SUMMARIZER_URL = `http://127.0.0.1:${server.address().port}`;
+  delete process.env.BIZAGENT_TTS_SUMMARIZER_TIMEOUT_MS;
+  const t0 = Date.now();
+  r = await lib.ttsSummarizeForSpeech('Full reply body.');
+  const elapsed = Date.now() - t0;
+  if (r.summary !== null) throw new Error(`hanging sidecar must fall back, got ${JSON.stringify(r)}`);
+  if (elapsed >= 60000) throw new Error(`hanging sidecar fallback too slow: ${elapsed}ms`);
+  if (elapsed < 30000) throw new Error(`fallback fired before the 35 s default timeout: ${elapsed}ms`);
+  server.close();
+
+  // Connection refused → fallback signal, never a throw.
+  process.env.BIZAGENT_TTS_SUMMARIZER_URL = 'http://127.0.0.1:1';
+  r = await lib.ttsSummarizeForSpeech('Full reply body.');
+  if (r.summary !== null) throw new Error(`unreachable sidecar must fall back, got ${JSON.stringify(r)}`);
+
+  // Empty text → fallback signal without a network call.
+  r = await lib.ttsSummarizeForSpeech('   ');
+  if (r.summary !== null) throw new Error('empty text must fall back');
+
+  console.log('ok');
+  delete process.env.BIZAGENT_TTS_SUMMARIZER_URL;
+  process.exit(0);
+})().catch((err) => { console.error(err); process.exit(176); });
+NODE
+  then
+    fail "tts-summarize lib checks failed"
+  fi
+
+  # Client speak path (hub dispatch 2026-11-28): agent-authored ```tts fence /
+  # labeled TLDR stay primary and never call the sidecar route; only fence-less
+  # hub replies pay the round-trip; any non-200/network failure speaks the
+  # existing inline fallback byte-for-byte.
+  if ! node - "$ROOT" <<'NODE'
+const root = process.argv[2];
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(`${root}/control-plane/public/markdown.js`, 'utf8')
+  + '\n' + fs.readFileSync(`${root}/control-plane/public/app.js`, 'utf8');
+const noop = () => {};
+const el = () => ({
+  addEventListener: noop, textContent: '', innerHTML: '', dataset: {}, value: '',
+  style: {}, classList: { toggle: noop, add: noop, remove: noop, contains: () => false },
+  setAttribute: noop, getAttribute: () => null, appendChild: noop, removeChild: noop,
+  querySelector: () => null, querySelectorAll: () => [], title: '', disabled: false,
+  checked: false, focus: noop, click: noop,
+});
+const sandbox = {
+  document: { getElementById: () => el(), querySelector: () => null, querySelectorAll: () => [], createElement: el, addEventListener: noop, body: el(), documentElement: el() },
+  setInterval: () => 0, setTimeout, clearInterval: noop, clearTimeout,
+  localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+  sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+  navigator: { userAgent: 'node-test' },
+  location: { hash: '', href: 'http://localhost/', pathname: '/', search: '' },
+  history: { replaceState: noop, pushState: noop },
+  speechSynthesis: undefined, SpeechSynthesisUtterance: function () {},
+  Audio: function () { this.play = () => Promise.resolve(); this.pause = noop; },
+  URL, Blob: function () {},
+  EventSource: function() { this.onmessage = null; this.onerror = null; this.close = noop; },
+  console, addEventListener: noop, removeEventListener: noop,
+};
+sandbox.window = sandbox; sandbox.self = sandbox; sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(src, sandbox);
+
+// The sandboxed startup auth probe fails asynchronously and calls
+// setAuthenticated(false) → stopTtsSpeech({hard:true}), which would bump the
+// play generation mid-test and cancel the speak under test. Neutralize it.
+sandbox.setAuthenticated = noop;
+
+const state = { summarizeStatus: 200, summarizeBody: { summary: '' }, summarizeCalls: 0, summarizeLastText: '', spoken: [] };
+sandbox.probeTtsServer = async () => {};
+sandbox.speakViaServerTts = async (spoken) => { state.spoken.push(spoken); return true; };
+sandbox.fetch = async (url, opts) => {
+  if (url === '/api/tts/summarize') {
+    state.summarizeCalls += 1;
+    state.summarizeLastText = JSON.parse((opts && opts.body) || '{}').text;
+    if (state.summarizeStatus === 'hang') return new Promise(() => {});
+    return {
+      ok: state.summarizeStatus === 200,
+      status: state.summarizeStatus,
+      json: async () => state.summarizeBody,
+    };
+  }
+  throw new Error(`unexpected fetch ${url}`);
+};
+const tick = () => new Promise((r) => setTimeout(r, 30));
+sandbox.__speak = (text) => sandbox.speakTtsText(text, { summary: true });
+
+const fenced = 'Before prose.\n\n```tts\nFenced summary sentence.\n```\n\nMore prose.';
+const tldr = 'TLDR: Labeled summary sentence.\n\nFull answer follows.';
+const plain = 'The migration tool exports a full state archive. It restores into a new hub root and rebinds paths. Tables and code blocks follow.';
+
+(async () => {
+  sandbox.setTtsEnabled(true);
+
+  // Fence present: spoken verbatim (cleaned), zero sidecar calls.
+  state.summarizeCalls = 0; state.spoken = [];
+  if (sandbox.__speak(fenced) !== true) throw new Error('fenced speak not started');
+  await tick();
+  if (state.summarizeCalls !== 0) throw new Error('fenced reply must not call the sidecar route');
+  if (!/Fenced summary sentence/.test(state.spoken[0] || '')) throw new Error(`fence body not spoken: ${state.spoken[0]}`);
+
+  // Labeled TLDR present: primary, zero sidecar calls.
+  state.summarizeCalls = 0; state.spoken = [];
+  sandbox.__speak(tldr);
+  await tick();
+  if (state.summarizeCalls !== 0) throw new Error('TLDR reply must not call the sidecar route');
+  if (!/Labeled summary sentence/.test(state.spoken[0] || '')) throw new Error(`TLDR not spoken: ${state.spoken[0]}`);
+
+  // Fence-less + sidecar 200: sidecar summary is spoken.
+  state.summarizeStatus = 200;
+  state.summarizeBody = { summary: 'Sidecar sentence one. Sidecar sentence two.' };
+  state.summarizeCalls = 0; state.spoken = [];
+  sandbox.__speak(plain);
+  await tick();
+  if (state.summarizeCalls !== 1) throw new Error('fence-less reply must call the sidecar route once');
+  if (state.spoken[0] !== 'Sidecar sentence one. Sidecar sentence two.') throw new Error(`sidecar summary not spoken: ${state.spoken[0]}`);
+
+  // Fence-less + sidecar 503: inline fallback, byte-for-byte unchanged.
+  state.summarizeStatus = 503;
+  state.summarizeCalls = 0; state.spoken = [];
+  sandbox.__speak(plain);
+  await tick();
+  if (state.summarizeCalls !== 1) throw new Error('503 path must still have called the route');
+  const inline = sandbox.pronounceForSpeech(sandbox.buildSpokenSummary(plain));
+  if (!inline || state.spoken[0] !== inline) throw new Error(`503 fallback differs from inline summary:\n got: ${state.spoken[0]}\nwant: ${inline}`);
+
+  // Fence-less + network failure: same inline fallback.
+  state.summarizeStatus = 'throw';
+  sandbox.fetch = async () => { throw new Error('connection refused'); };
+  state.spoken = [];
+  sandbox.__speak(plain);
+  await tick();
+  if (state.spoken[0] !== inline) throw new Error(`network-failure fallback differs from inline summary: ${state.spoken[0]}`);
+
+  console.log('ok');
+  process.exit(0);
+})().catch((err) => { console.error(err); process.exit(177); });
+NODE
+  then
+    fail "tts-summarizer client speak-path checks failed"
+  fi
+
   # Regression (hub dispatch 2026-11-19): speak-only slash/colon pronunciation —
   # numeric/numeric slashes read as fractions ("3/5" → "3 of 5"), 3+ word
   # chains comma-join ("this/that/other" → "this, that, other"), clock times

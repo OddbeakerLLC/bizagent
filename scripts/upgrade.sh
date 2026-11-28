@@ -19,6 +19,7 @@
 #   scripts/upgrade.sh [--hub PATH] [--source PATH|URL] [--ref REF]
 #                      [--dry-run] [-v|--verbose] [--yes|-y] [--no-restart]
 #                      [--with-tts|--no-tts] [--with-stt|--no-stt]
+#                      [--with-tts-summarizer|--no-tts-summarizer]
 #                      [--no-health-timer]
 #
 # Env:
@@ -27,6 +28,8 @@
 #   BIZAGENT_TTS_*       See scripts/install-oddbeaker-tts.sh
 #   BIZAGENT_SKIP_STT=1  Skip oddbeaker-stt offer/install on upgrade
 #   BIZAGENT_STT_*       See scripts/install-oddbeaker-stt.sh
+#   BIZAGENT_SKIP_TTS_SUMMARIZER=1  Skip tts-summarizer offer/install on upgrade
+#   BIZAGENT_TTS_SUMMARIZER_*  See scripts/install-tts-summarizer.sh
 #   BIZAGENT_SKIP_LLMAPI=1  Skip llmapi env/service ensure on upgrade
 #   BIZAGENT_SKIP_HEALTH_TIMER=1  Skip health probe timer ensure on upgrade
 #   BIZAGENT_SKIP_WSL_AUTOSTART=1  Skip WSL shell-open autostart hook ensure
@@ -48,11 +51,12 @@ YES=0
 NO_RESTART=0
 WITH_TTS=""   # empty=auto (offer if missing), 1=force try, 0=skip
 WITH_STT=""   # empty=auto (offer if missing), 1=force try, 0=skip
+WITH_TTS_SUMMARIZER=""  # empty=auto (offer if missing), 1=force try, 0=skip
 WITH_HEALTH_TIMER=1  # 0=skip via --no-health-timer or BIZAGENT_SKIP_HEALTH_TIMER
 DEFAULT_FRAMEWORK_URL="https://github.com/OddbeakerLLC/bizagent.git"
 
 usage() {
-  sed -n '2,38p' "$0" | sed 's/^# \?//'
+  sed -n '2,40p' "$0" | sed 's/^# \?//'
   exit 2
 }
 
@@ -73,6 +77,8 @@ while [[ $# -gt 0 ]]; do
     --no-tts) WITH_TTS=0; shift ;;
     --with-stt) WITH_STT=1; shift ;;
     --no-stt) WITH_STT=0; shift ;;
+    --with-tts-summarizer) WITH_TTS_SUMMARIZER=1; shift ;;
+    --no-tts-summarizer) WITH_TTS_SUMMARIZER=0; shift ;;
     --no-health-timer) WITH_HEALTH_TIMER=0; shift ;;
     -h|--help) usage ;;
     *)
@@ -416,6 +422,63 @@ ensure_stt_on_upgrade() {
 }
 
 ensure_stt_on_upgrade
+
+# Optional: install the tts-summarizer sidecar when missing (two-sentence
+# spoken summaries for hub replies; the control plane proxies
+# /api/tts/summarize to 127.0.0.1:9203). Best-effort exactly like TTS/STT —
+# when it is down the console falls back to its inline spoken summary.
+ensure_tts_summarizer_on_upgrade() {
+  if [[ -n "${BIZAGENT_SKIP_TTS_SUMMARIZER:-}" || "$WITH_TTS_SUMMARIZER" == "0" ]]; then
+    log "upgrade: skipping tts-summarizer (BIZAGENT_SKIP_TTS_SUMMARIZER or --no-tts-summarizer)"
+    return 0
+  fi
+  local helper="$HUB/scripts/install-tts-summarizer.sh"
+  if [[ ! -x "$helper" ]]; then
+    log "upgrade: install-tts-summarizer.sh not present — skip tts-summarizer"
+    return 0
+  fi
+  local sum_url="$(env_var_or BIZAGENT_TTS_SUMMARIZER_URL "http://127.0.0.1:9203")"
+  sum_url="${sum_url%/}"
+  log "upgrade: tts-summarizer health probe: $sum_url/health"
+  local healthy=0
+  if curl -fsS --max-time 2 "$sum_url/health" >/dev/null 2>&1; then
+    healthy=1
+  fi
+  local url_set=0
+  if [[ -f "$HUB/.bizagent/env" ]] && grep -qE '^(export[[:space:]]+)?BIZAGENT_TTS_SUMMARIZER_URL=' "$HUB/.bizagent/env" 2>/dev/null; then
+    url_set=1
+  fi
+  # Already healthy + URL persisted → nothing to do
+  if [[ "$healthy" -eq 1 && "$url_set" -eq 1 && "$WITH_TTS_SUMMARIZER" != "1" ]]; then
+    log "upgrade: tts-summarizer already healthy; BIZAGENT_TTS_SUMMARIZER_URL preserved"
+    return 0
+  fi
+  # Auto path: only offer/install when missing
+  if [[ "$healthy" -eq 1 && "$WITH_TTS_SUMMARIZER" != "1" ]]; then
+    log "upgrade: tts-summarizer up — ensuring BIZAGENT_TTS_SUMMARIZER_URL in .bizagent/env (no clobber)"
+    bash "$helper" --hub "$HUB" --yes --no-start || true
+    return 0
+  fi
+  local args=(--hub "$HUB")
+  if [[ "$YES" -eq 1 || ! -t 0 ]]; then
+    args+=(--yes)
+  else
+    # Interactive: ask once
+    printf 'tts-summarizer (two-sentence spoken summaries) is not healthy on this host. Install/start it now? [Y/n] '
+    read -r ans || ans="y"
+    ans="${ans:-y}"
+    if [[ "$ans" != "y" && "$ans" != "Y" && "$ans" != "yes" ]]; then
+      log "upgrade: skipped tts-summarizer install"
+      return 0
+    fi
+    args+=(--yes)
+  fi
+  [[ -n "${BIZAGENT_TTS_SUMMARIZER_SOURCE:-}" ]] && args+=(--source "${BIZAGENT_TTS_SUMMARIZER_SOURCE}")
+  log "upgrade: ensuring tts-summarizer (soft-fail)…"
+  bash "$helper" "${args[@]}" || log "upgrade: WARN tts-summarizer step failed — hub upgrade still ok"
+}
+
+ensure_tts_summarizer_on_upgrade
 
 # Major-upgrade migration: bring pre-llmapi installs onto the current layout.
 # The llmapi upgrade added a root-level llmapi.js, BIZAGENT_LLMAPI_URL in

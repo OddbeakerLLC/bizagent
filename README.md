@@ -180,6 +180,30 @@ Soft failure leaves dictation disabled.
 Upgrade: `scripts/upgrade.sh` offers STT when `:9202` is unhealthy
 (`--with-stt` / `--no-stt`). Manual: `scripts/install-oddbeaker-stt.sh --hub "$PWD"`.
 
+**Optional — spoken summaries (tts-summarizer sidecar).** The installer runs
+`scripts/install-tts-summarizer.sh` after cloning: installs the shared sidecar
+on **127.0.0.1:9203** (loopback-only; the control plane proxies
+`/api/tts/summarize` to it) when the host allows. It condenses fence-less hub
+replies into exactly two speech-ready sentences for the TTS speak path;
+agent-authored ` ```tts ` fences / TLDR blocks always win and never pay the
+round-trip. The sidecar runs in **hub credential mode** — it reuses the hub's
+own API key from `.bizagent/env` (no separate key to configure) with the
+remote target derived from the hub's provider config. If the sidecar is down,
+slow, or returns garbage, the console falls back to its inline two-sentence
+summary — spoken output is never blocked or degraded. Soft failure leaves the
+inline fallback in place.
+
+| Install env | Purpose |
+|-------------|---------|
+| `BIZAGENT_TTS_SUMMARIZER_SOURCE` | Local checkout or git URL for tts-summarizer |
+| `BIZAGENT_TTS_SUMMARIZER_URL` | Service base URL (default `http://127.0.0.1:9203`; existing value never overwritten) |
+| `BIZAGENT_SKIP_TTS_SUMMARIZER=1` | Skip the sidecar install entirely |
+| `BIZAGENT_NONINTERACTIVE=1` | No prompts |
+
+Upgrade: `scripts/upgrade.sh` offers the sidecar when `:9203` is unhealthy
+(`--with-tts-summarizer` / `--no-tts-summarizer`). Manual:
+`scripts/install-tts-summarizer.sh --hub "$PWD"`.
+
 **Step 3.** Open the URL shown in your terminal (or `http://localhost:8787`
 if it doesn't appear). Create a login, then chat with PTL to finish onboarding
 (products, projects, prefs). Verify launch readiness anytime with

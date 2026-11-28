@@ -2390,39 +2390,88 @@ function speakViaBrowserTts(spokenText, gen) {
  *   raw=true skips preprocess (confirmation phrases).
  *   summary=true (hub replies) speaks ```tts fence contents when present
  *   (legacy <tts-summary> still accepted), else a leading labeled TLDR
- *   (entire block, label not spoken), else the first two complete
- *   lead sentences — never a mid-sentence clip and never the full
- *   multi-paragraph body. Short single-sentence acks stay one sentence. On
- *   summary failure uses TTS_REPLY_FALLBACK (or silence if even that is empty)
- *   — never dumps the full reply.
+ *   (entire block, label not spoken), else — fence-less replies only — the
+ *   two-sentence summary from the local tts-summarizer sidecar via
+ *   POST /api/tts/summarize (hub dispatch 2026-11-28), falling back to the
+ *   first two complete lead sentences on any failure — never a mid-sentence
+ *   clip and never the full multi-paragraph body. Short single-sentence acks
+ *   stay one sentence. On summary failure uses TTS_REPLY_FALLBACK (or silence
+ *   if even that is empty) — never dumps the full reply.
  * @returns {boolean} true if a speak attempt was started (may finish async)
  */
 function speakTtsText(text, opts) {
   if (!ttsEnabled) return false;
-  let spokenText;
+  let spokenText = null;
+  let pendingSummary = null;
+  let preGen = null;
   if (opts && opts.raw) {
     spokenText = String(text || '').trim();
   } else if (opts && opts.summary) {
+    // Agent-authored markers stay primary and never pay the sidecar round-trip.
+    let marker = null;
     try {
-      spokenText = buildSpokenSummary(text) || TTS_REPLY_FALLBACK;
+      marker = extractTtsSummaryTag(text) || extractLabeledTldr(text);
     } catch (err) {
       logTtsDebug('summary failed', String(err && err.message || err));
-      spokenText = TTS_REPLY_FALLBACK;
+    }
+    if (marker) {
+      spokenText = marker;
+    } else {
+      // Fence-less hub reply: ask the tts-summarizer sidecar for a clean
+      // two-sentence summary. The inline fallback is computed up front and
+      // stays byte-for-byte the pre-sidecar behavior on any failure
+      // (non-200, timeout, network) — the sidecar can never degrade speech.
+      let inline = null;
+      try {
+        inline = buildSpokenSummary(text);
+      } catch (err) {
+        logTtsDebug('summary failed', String(err && err.message || err));
+      }
+      const fallbackText = inline || TTS_REPLY_FALLBACK;
+      // Stop prior speech now (instant Stop semantics); the resolved summary
+      // only speaks if this generation is still current when the call lands.
+      stopTtsSpeech();
+      preGen = ttsPlayGen;
+      pendingSummary = fetchHubTtsSummary(text)
+        .then((summary) => (summary && summary.trim()) || fallbackText)
+        .catch(() => fallbackText);
     }
   } else {
     spokenText = buildSpokenText(text);
   }
+  if (pendingSummary) {
+    pendingSummary
+      .then((resolved) => { speakResolvedTtsText(resolved, opts, preGen); })
+      .catch(() => { speakResolvedTtsText(TTS_REPLY_FALLBACK, opts, preGen); });
+    return true;
+  }
+  return speakResolvedTtsText(spokenText, opts, preGen);
+}
+
+/**
+ * Shared tail of the speak pipeline: pronounce → generation check →
+ * server/browser synthesis. preGen is set only for the async sidecar-summary
+ * path, where prior speech was already stopped before the fetch began.
+ */
+function speakResolvedTtsText(spokenText, opts, preGen) {
+  if (!ttsEnabled) return false;
   // Pronounce domains/decimals for speech engines; skip raw confirmations.
   if (spokenText && !(opts && opts.raw)) {
     spokenText = pronounceForSpeech(spokenText);
   }
   if (!spokenText) return false;
 
-  // Bump gen + stop prior audio/utterance.
-  stopTtsSpeech();
-  const gen = ttsPlayGen;
-  // Disable can race the lines above; never start a new speak when already off.
-  if (!ttsEnabled || !ttsPlayStillActive(gen)) return false;
+  let gen;
+  if (preGen != null) {
+    gen = preGen;
+    if (!ttsPlayStillActive(gen)) return false;
+  } else {
+    // Bump gen + stop prior audio/utterance.
+    stopTtsSpeech();
+    gen = ttsPlayGen;
+    // Disable can race the lines above; never start a new speak when already off.
+    if (!ttsEnabled || !ttsPlayStillActive(gen)) return false;
+  }
   logTtsDebug('speakTtsText', { raw: !!(opts && opts.raw), chars: spokenText.length });
 
   // Always try server unless a recent probe proved it down (sticky-false expires).
@@ -2505,6 +2554,35 @@ function speakHubReply(text) {
   // TLDR (entire block), else first two complete lead sentences.
   logTtsDebug('speakHubReply', { chars: String(text || '').length, mode: 'summary' });
   speakTtsText(text, { summary: true });
+}
+
+/**
+ * Two-sentence spoken summary from the local tts-summarizer sidecar via the
+ * control-plane proxy (hub dispatch 2026-11-28). Used ONLY for fence-less hub
+ * replies — an agent-authored ```tts fence / labeled TLDR always wins and
+ * never pays the round-trip. Resolves null on ANY non-200 / network failure;
+ * the caller then uses the existing inline fallback unchanged.
+ */
+async function fetchHubTtsSummary(text) {
+  try {
+    const res = await fetch('/api/tts/summarize', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: String(text || '') }),
+    });
+    if (!res.ok) {
+      logTtsDebug('summarize HTTP ' + res.status);
+      return null;
+    }
+    const data = await res.json().catch(() => null);
+    const summary = data && typeof data.summary === 'string' ? data.summary.trim() : '';
+    if (!summary) logTtsDebug('summarize returned no summary');
+    return summary || null;
+  } catch (err) {
+    logTtsDebug('summarize failed', String(err && err.message || err));
+    return null;
+  }
 }
 
 /**
