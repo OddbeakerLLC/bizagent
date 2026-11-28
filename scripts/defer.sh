@@ -62,7 +62,18 @@ SUBJECT=""
 BODY=""
 BODY_FILE=""
 DEFER_ID=""
-CID=""
+# Default conversation threading: when scheduled from inside an agent/hub turn,
+# the dispatcher exports BIZAGENT_CONVERSATION_ID (the chat that owns this
+# turn). The wake mail then carries that conversation_id so the follow-up --
+# and any escalation it triggers -- lands back in the originating chat instead
+# of the pinned-General fallback (2026-11-28 misroute). Explicit
+# --conversation-id still wins; values that fail the id format are dropped.
+CID="${BIZAGENT_CONVERSATION_ID:-}"
+CID_RE="^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9-]+-[a-f0-9]{6}\$"
+if [ -n "$CID" ] && ! printf '%s' "$CID" | grep -Eq "$CID_RE"; then
+  log "defer: ignoring malformed BIZAGENT_CONVERSATION_ID '${CID}'"
+  CID=""
+fi
 ONCE_KEY=""
 CANCEL_ID=""
 LIST_TO=""

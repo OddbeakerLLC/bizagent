@@ -38,6 +38,16 @@ scripts/defer.sh --list [--to <slug>]
 scripts/defer.sh --reconcile
 ```
 
+**Conversation threading (automatic):** when a wake is scheduled from inside an
+agent or hub turn, the dispatcher exports `BIZAGENT_CONVERSATION_ID` (the chat
+that owns the turn — the hub's current chat, or the chat that dispatched the
+agent's pending work). `defer.sh` stamps that id on the wake mail unless
+`--conversation-id` overrides it, so the follow-up — and any escalation it
+triggers — routes back to the originating conversation instead of the
+pinned-General fallback. Malformed env values are ignored (logged to
+`logs/defer.log`). Scheduling from outside a turn (operator shell, cron)
+keeps the old behavior: no `conversation_id` unless one is passed explicitly.
+
 **Duration grammar:** `Nm` / `Nmin`, `Nh` / `Nhr`, `Nd`, or integer seconds.
 
 | Limit | Default |

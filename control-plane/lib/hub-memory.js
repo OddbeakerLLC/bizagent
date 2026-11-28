@@ -188,7 +188,7 @@ function deriveHubRuntimePrompt(hub) {
     '',
     '`scripts/write-message.sh --to <slug> --from hub --subject "…" --body "…"`',
     'Interims only for unbounded delays (brief then full, same `conversation_id`).',
-    'Deferred wake: `scripts/defer.sh --to <slug|hub> --in 15m --body "…"` → `kind: defer-wake`.',
+    'Deferred wake: `scripts/defer.sh --to <slug|hub> --in 15m --body "…"` → `kind: defer-wake`; wakes inherit this chat\'s conversation_id (override with `--conversation-id`) so follow-ups return here, not General.',
     '',
     '## Form requests (sensitive info — chat bypass)',
     '',

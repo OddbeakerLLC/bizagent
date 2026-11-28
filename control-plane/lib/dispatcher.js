@@ -1745,12 +1745,24 @@ function launchAgent(config, slug, model = '', cliName = '') {
     'exit "$code"',
   ].join('\n');
 
+  // Conversation context for in-turn tools (defer.sh): the chat that
+  // dispatched this slug's outstanding work — same origin the resolver uses
+  // for the agent's completion mail. Empty when no fresh pending work.
+  const agentConversationId = getPendingAgentWorkConversationId(hub, slug) || '';
+
   const child = spawn('bash', ['-c', script, '_', hub, slug, cliSettings.cli, cliSettings.promptFlag, cliSettings.extraArgs, promptFile, agentLog, agentStderr], {
     detached: true,
     stdio: 'ignore',
     // BIZAGENT_HUB / BIZAGENT_AGENT_SLUG so hire_helper can attribute pool slots
     // (and agent-runtime can load settings.mcp from registry.json).
-    env: { ...process.env, BIZAGENT_HUB: hub, BIZAGENT_AGENT_SLUG: slug },
+    // BIZAGENT_CONVERSATION_ID lets defer.sh thread wake mail back to the
+    // dispatching chat (same origin rule as agent→hub completion mail).
+    env: {
+      ...process.env,
+      BIZAGENT_HUB: hub,
+      BIZAGENT_AGENT_SLUG: slug,
+      BIZAGENT_CONVERSATION_ID: agentConversationId,
+    },
   });
 
   child.on('exit', (code) => {
@@ -2129,7 +2141,15 @@ function launchHubCold(config, ctx) {
     stdio: 'ignore',
     // BIZAGENT_HUB / BIZAGENT_AGENT_SLUG so hire_helper can attribute pool slots
     // (and agent-runtime can load settings.mcp from registry.json).
-    env: { ...process.env, BIZAGENT_HUB: hub, BIZAGENT_AGENT_SLUG: 'hub' },
+    // BIZAGENT_CONVERSATION_ID lets in-turn tools (defer.sh) thread follow-up
+    // mail back to this chat instead of the pinned-General fallback
+    // (2026-11-28 defer-wake escalation misrouted to General).
+    env: {
+      ...process.env,
+      BIZAGENT_HUB: hub,
+      BIZAGENT_AGENT_SLUG: 'hub',
+      BIZAGENT_CONVERSATION_ID: conversationId || '',
+    },
   });
 
   child.on('exit', (code) => {

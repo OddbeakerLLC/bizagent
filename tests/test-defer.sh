@@ -19,6 +19,8 @@ grep -q 'reconciling deferred wakes' "$ROOT/scripts/nightly.sh" \
   || fail "nightly.sh missing defer reconcile"
 grep -q 'Always refresh from template' "$ROOT/control-plane/lib/dispatcher.js" \
   || fail "dispatcher.js does not always refresh .dispatch.md"
+grep -q 'BIZAGENT_CONVERSATION_ID' "$ROOT/control-plane/lib/dispatcher.js" \
+  || fail "dispatcher.js does not export BIZAGENT_CONVERSATION_ID to agent/hub turns"
 [ -f "$ROOT/docs/DEFERRED-WAKE.md" ] || fail "docs/DEFERRED-WAKE.md missing"
 
 TMP="$(mktemp -d)"
@@ -94,6 +96,46 @@ for f in "$TMP/agents/alpha/inbox"/*.md; do
 done
 [ "$found" -eq 1 ] || fail "no defer-wake mail delivered to alpha inbox"
 [ ! -f "$TMP/.bizagent/defer/pending/${ID3}.json" ] || fail "pending remains after fire"
+
+# Conversation threading: env-inherited cid, explicit override, malformed ignored
+VALID_CID="2026-11-28-marketing-c3f516"
+out4="$(BIZAGENT_CONVERSATION_ID="$VALID_CID" bash "$TMP/scripts/defer.sh" --hub "$TMP" \
+  --to alpha --from alpha --in 5m \
+  --subject "wake: threaded" \
+  --body "thread me" 2>&1)" || fail "schedule4 failed: $out4"
+ID4="$(echo "$out4" | sed -n 's/.*scheduled id=\([^ ]*\).*/\1/p')"
+meta4="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('conversation_id') or '')" "$TMP/.bizagent/defer/pending/${ID4}.json")"
+[ "$meta4" = "$VALID_CID" ] || fail "env cid not inherited (got '$meta4')"
+
+out5="$(BIZAGENT_CONVERSATION_ID="$VALID_CID" bash "$TMP/scripts/defer.sh" --hub "$TMP" \
+  --to alpha --from alpha --in 5m \
+  --conversation-id "2026-11-28-override-deadbe" \
+  --subject "wake: override" \
+  --body "override me" 2>&1)" || fail "schedule5 failed: $out5"
+ID5="$(echo "$out5" | sed -n 's/.*scheduled id=\([^ ]*\).*/\1/p')"
+meta5="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('conversation_id') or '')" "$TMP/.bizagent/defer/pending/${ID5}.json")"
+[ "$meta5" = "2026-11-28-override-deadbe" ] || fail "explicit --conversation-id did not override env (got '$meta5')"
+
+out6="$(BIZAGENT_CONVERSATION_ID="not-a-valid-cid" bash "$TMP/scripts/defer.sh" --hub "$TMP" \
+  --to alpha --from alpha --in 5m \
+  --subject "wake: malformed" \
+  --body "malformed env" 2>&1)" || fail "schedule6 failed: $out6"
+ID6="$(echo "$out6" | sed -n 's/.*scheduled id=\([^ ]*\).*/\1/p')"
+meta6="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('conversation_id') or '')" "$TMP/.bizagent/defer/pending/${ID6}.json")"
+[ -z "$meta6" ] || fail "malformed env cid not dropped (got '$meta6')"
+
+# Fired wake mail carries the conversation_id frontmatter
+bash "$TMP/scripts/lib/defer-fire.sh" "$ID4" --hub "$TMP" >/dev/null 2>&1 \
+  || fail "defer-fire (threaded) failed"
+threaded=0
+for f in "$TMP/agents/alpha/inbox"/*.md; do
+  [ -f "$f" ] || continue
+  if grep -q "conversation_id: $VALID_CID" "$f" && grep -q 'thread me' "$f"; then
+    threaded=1
+    break
+  fi
+done
+[ "$threaded" -eq 1 ] || fail "fired wake mail missing conversation_id frontmatter"
 
 # unknown recipient rejected
 if bash "$TMP/scripts/defer.sh" --hub "$TMP" \
