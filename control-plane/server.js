@@ -169,6 +169,7 @@ const {
   rewriteAudioUrl,
 } = require("./lib/tts-proxy");
 const { sttHealth, sttTranscribe } = require("./lib/stt-proxy");
+const { ttsNormalizeSpeechText } = require("./lib/tts-normalize");
 const { agentMailStatus, routeOutboxes, writeOutboxMessage } = require("./lib/mail");
 const enterpriseClient = require("./lib/enterprise-server-client");
 const { getProfile, setProfile } = require("./lib/profile");
@@ -1614,6 +1615,23 @@ async function handleApi(config, req, res) {
           : 502;
       return send(res, status, {
         error: err.message || "TTS unavailable",
+        available: false,
+      });
+    }
+  }
+
+  // POST /api/tts/normalize — AI-based speech normalization (hub dispatch
+  // 2026-11-28): rewrites ambiguous time-of-day vs elapsed-duration tokens
+  // into unambiguous spoken words using the hub's configured LLM. The client
+  // falls back to the un-normalized text on any failure (visible warning).
+  if (url.pathname === "/api/tts/normalize" && req.method === "POST") {
+    try {
+      const body = await parseBody(req);
+      const result = await ttsNormalizeSpeechText(config, body.text);
+      return send(res, 200, result);
+    } catch (err) {
+      return send(res, 502, {
+        error: err.message || "TTS normalization unavailable",
         available: false,
       });
     }

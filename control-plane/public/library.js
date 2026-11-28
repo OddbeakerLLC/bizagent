@@ -282,6 +282,38 @@ function librarySynthesizeChunk(text) {
 }
 
 /**
+ * AI-based normalization (hub dispatch 2026-11-28): regex cannot tell
+ * time-of-day ("11:30 pm") from elapsed durations ("2:30" of a video) — the
+ * reading depends on sentence context, so ambiguous chunks are rewritten by
+ * the hub's configured LLM (POST /api/tts/normalize) before synthesis. Cheap
+ * pre-filter: chunks without clock-time-shaped tokens skip the LLM entirely
+ * (zero added latency for ordinary prose). Failure falls back to the
+ * un-normalized text with a one-time visible warning — never garbled silence.
+ */
+const LIBRARY_TIME_TOKEN_RE = /\b\d{1,2}:\d{2}(?::\d{2})?\b|\b\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?)\b/i;
+let libraryNormalizeWarned = false;
+
+/** Rewrite ambiguous time tokens in one speech chunk via the hub LLM. */
+async function libraryNormalizeUnit(text, token) {
+  if (!LIBRARY_TIME_TOKEN_RE.test(text)) return text;
+  try {
+    const data = await api('/api/tts/normalize', {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    });
+    const out = data && typeof data.normalized === 'string' ? data.normalized : '';
+    if (!out.trim()) throw new Error('empty normalization');
+    return out;
+  } catch (err) {
+    if (token === librarySpeechToken && !libraryNormalizeWarned) {
+      libraryNormalizeWarned = true;
+      setLibraryStatus('Listen: AI time normalization unavailable — reading times as written', 'warn');
+    }
+    return text;
+  }
+}
+
+/**
  * Fully preload one speech chunk while the previous one plays: synthesize it
  * AND fetch its WAV into a ready-to-play Blob, so when the current clip ends
  * the next one starts with zero load wait (hub dispatch 2026-11-25 — the
@@ -436,8 +468,12 @@ async function speakLibraryDocument() {
     // the old load-then-play behavior — rather than stuttering or skipping.
     let index = 0;
     let pendingSettled = true;
+    libraryNormalizeWarned = false;
     const preloadNext = (unitText) => {
-      const p = libraryPreloadChunk(unitText, token);
+      // Normalize (LLM) before synthesis, inside the same one-ahead preload —
+      // the rewrite happens while the previous clip plays, like the audio.
+      const p = libraryNormalizeUnit(unitText, token)
+        .then((normalized) => libraryPreloadChunk(normalized, token));
       pendingSettled = false;
       p.then(() => { pendingSettled = true; }, () => { pendingSettled = true; });
       return p;

@@ -1,0 +1,159 @@
+'use strict';
+/**
+ * AI-based TTS normalization for Library Listen (hub dispatch 2026-11-28).
+ *
+ * Regex passes cannot disambiguate time-of-day ("11:30 pm") from elapsed
+ * durations ("2:30" of a video) — the reading depends on surrounding sentence
+ * context. This layer sends a speech chunk to the hub's configured LLM (the
+ * same provider/model the hub agent uses) and returns text with those tokens
+ * rewritten into unambiguous spoken words, e.g.:
+ *   "at 11:30 pm"        -> "at eleven thirty P M"
+ *   "09:15" (schedule)   -> "nine fifteen"
+ *   "2:30" (elapsed)     -> "two minutes thirty seconds"
+ *
+ * Fail behavior matches the rest of the Listen stack: any failure throws and
+ * the caller (library.js) falls back to the un-normalized text with a visible
+ * warning instead of silently garbling or blocking playback.
+ */
+
+const { requireCliDef } = require("./cli-config");
+
+const MAX_TEXT_CHARS = 4000;
+const SYSTEM_PROMPT = [
+  "You prepare short text passages to be read aloud by a text-to-speech voice.",
+  "Rewrite ONLY ambiguous time-of-day and elapsed-time tokens into unambiguous spoken words.",
+  "Keep everything else EXACTLY as written — same words, punctuation, capitalization, and line breaks.",
+  "Rules:",
+  '- Clock times: "11:30 pm" -> "eleven thirty P M"; "09:15" in a schedule context -> "nine fifteen"; "14:00" in a schedule context -> "fourteen hundred".',
+  '- Elapsed times: "2:30" when it means a duration -> "two minutes thirty seconds"; "1:05:30" -> "one hour five minutes thirty seconds".',
+  '- Durations already written as words ("11 hours and 30 minutes", "90 seconds") stay unchanged.',
+  '- Dates are not clock times: leave "2026-11-28" or "November 28" unchanged.',
+  "- Use the surrounding sentences to decide whether a token is a time-of-day or a duration.",
+  "- If nothing in the text is ambiguous, return it unchanged.",
+  "Return ONLY the rewritten text — no explanations, no quotes, no markdown fences.",
+].join("\n");
+
+function normalizeTimeoutMs() {
+  return Math.max(1000, Number(process.env.BIZAGENT_TTS_NORMALIZE_TIMEOUT_MS || 20000));
+}
+
+/** LLM target for one-shot normalization: llmapi mode first, else direct provider. */
+function resolveLlmTarget(config) {
+  const llmapiBase = String(
+    process.env.BIZAGENT_LLMAPI_URL || process.env.LLMAPI_URL || "",
+  ).trim().replace(/\/+$/, "");
+  const provider = String((config && config.hubProvider) || "").trim();
+  const model = String(
+    process.env.BIZAGENT_TTS_NORMALIZE_MODEL ||
+      (config && config.hubModel) ||
+      "",
+  ).trim();
+  if (!model) throw new Error("no model configured for TTS normalization (settings.hub_agent.model)");
+
+  if (llmapiBase) {
+    const token = process.env.BIZAGENT_LLMAPI_TOKEN || process.env.LLMAPI_TOKEN || "";
+    return { mode: "llmapi", base: llmapiBase, token, provider, model };
+  }
+
+  const { key, def } = requireCliDef(config && config._cliJson, provider);
+  const baseURL = String(def.baseURL || def.baseUrl || "").trim().replace(/\/+$/, "");
+  if (!baseURL) throw new Error(`provider ${key} has no baseURL in cli.json`);
+  const apiKey = def.keyEnv ? String(process.env[def.keyEnv] || "") : "";
+  if (!apiKey && !def.optionalKey) {
+    throw new Error(`no API key for provider ${key} (${def.keyEnv})`);
+  }
+  return { mode: "direct", base: baseURL, token: apiKey, provider: key, model };
+}
+
+async function chatCompletion(target, system, user) {
+  const headers = { "Content-Type": "application/json" };
+  if (target.token) headers.Authorization = `Bearer ${target.token}`;
+  const body = {
+    model: target.model,
+    messages: [
+      { role: "system", content: system },
+      { role: "user", content: user },
+    ],
+    temperature: 0,
+    stream: false,
+  };
+  if (target.mode === "llmapi") body.provider = target.provider;
+  let res;
+  try {
+    res = await fetch(`${target.base}/chat/completions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(normalizeTimeoutMs()),
+    });
+  } catch (err) {
+    throw new Error(`LLM unreachable for TTS normalization: ${(err && err.message) || err}`);
+  }
+  const raw = await res.text();
+  let parsed = null;
+  try { parsed = raw ? JSON.parse(raw) : null; } catch (_err) { /* non-JSON body */ }
+  if (!res.ok) {
+    const msg = (parsed && parsed.error && parsed.error.message) || `HTTP ${res.status}`;
+    throw new Error(`LLM normalization failed: ${msg}`);
+  }
+  const content =
+    parsed && parsed.choices && parsed.choices[0] && parsed.choices[0].message
+      ? parsed.choices[0].message.content
+      : "";
+  return String(content || "");
+}
+
+/** Strip markdown fences / wrapping quotes a model may add despite instructions. */
+function cleanModelOutput(out) {
+  let s = String(out || "").trim();
+  s = s.replace(/^```[a-zA-Z]*\n?/, "").replace(/```\s*$/, "");
+  s = s.trim();
+  if (s.length >= 2 && ((s[0] === '"' && s.endsWith('"')) || (s[0] === "\u201c" && s.endsWith("\u201d")))) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+/** Guard against a hallucinated rewrite: empty, or wildly longer than the input. */
+function plausibleRewrite(input, output) {
+  if (!output.trim()) return false;
+  const limit = Math.max(input.length * 3 + 120, 400);
+  return output.length <= limit;
+}
+
+// Small result cache: re-listening to the same document must not re-pay the
+// LLM round-trip per chunk. Keyed by provider|model|text, capped, FIFO evict.
+const resultCache = new Map();
+const CACHE_MAX = 200;
+
+/**
+ * Normalize one speech chunk. Throws on any failure — the caller falls back.
+ * @returns {{ normalized: string, provider: string, model: string, cached: boolean }}
+ */
+async function ttsNormalizeSpeechText(config, text) {
+  const input = String(text || "");
+  if (!input.trim()) throw new Error("normalization: empty text");
+  if (input.length > MAX_TEXT_CHARS) throw new Error("normalization: text too long");
+  const target = resolveLlmTarget(config);
+  const cacheKey = `${target.provider}|${target.model}|${input}`;
+  const hit = resultCache.get(cacheKey);
+  if (hit) return { ...hit, cached: true };
+
+  const content = await chatCompletion(target, SYSTEM_PROMPT, input);
+  const cleaned = cleanModelOutput(content);
+  if (!plausibleRewrite(input, cleaned)) {
+    throw new Error("LLM normalization returned an unusable rewrite");
+  }
+  const result = { normalized: cleaned, provider: target.provider, model: target.model };
+  if (resultCache.size >= CACHE_MAX) {
+    const oldest = resultCache.keys().next().value;
+    resultCache.delete(oldest);
+  }
+  resultCache.set(cacheKey, result);
+  return result;
+}
+
+module.exports = {
+  SYSTEM_PROMPT,
+  ttsNormalizeSpeechText,
+};

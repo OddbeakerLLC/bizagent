@@ -24,6 +24,11 @@ grep -q 'libraryVisibleTextNodes' "$ROOT/control-plane/public/library.js" || fai
 grep -q 'librarySplitLeadIn' "$ROOT/control-plane/public/library.js" || fail "library Listen missing two-sentence lead-in splitter (seamless first unit)"
 grep -q 'libraryPreloadChunk' "$ROOT/control-plane/public/library.js" || fail "library Listen missing rolling one-ahead preload (synthesize + WAV fetch)"
 grep -q 'buffering' "$ROOT/control-plane/public/library.js" || fail "library Listen missing graceful buffering note when synthesis falls behind playback"
+# AI time normalization (hub dispatch 2026-11-28): ambiguous time-of-day vs
+# elapsed-duration tokens are rewritten by the hub LLM before synthesis.
+grep -q '/api/tts/normalize' "$ROOT/control-plane/public/library.js" || fail "library Listen missing AI normalization call (/api/tts/normalize)"
+grep -q 'LIBRARY_TIME_TOKEN_RE' "$ROOT/control-plane/public/library.js" || fail "library Listen missing time-token pre-filter (chunks without times must skip the LLM)"
+grep -q 'normalization unavailable' "$ROOT/control-plane/public/library.js" || fail "library Listen must warn visibly when AI normalization fails (fallback to raw text)"
 if grep -qE "speechSynthesis\.|SpeechSynthesisUtterance|'speechSynthesis' in" "$ROOT/control-plane/public/library.js"; then
   fail "library Listen must not use browser speechSynthesis (built-in voice)"
 fi
@@ -847,6 +852,83 @@ if (fs.existsSync(path.join(hub, 'library', 'manifest.json'))) {
   fs.rmSync(hub, { recursive: true, force: true });
   console.log('ok');
 }).catch((err) => { console.error(err); process.exit(67); });
+NODE
+
+# Listen AI time normalization (hub dispatch 2026-11-28): chunks containing
+# clock-time-shaped tokens are rewritten via /api/tts/normalize before
+# synthesis; a normalization failure falls back to the raw text with a visible
+# warning and playback continues.
+node - "$ROOT" <<'NODE' || fail "library Listen AI normalization checks failed"
+const fs = require('fs');
+const path = require('path');
+const pageJs = fs.readFileSync(path.join(process.argv[2], 'control-plane/public/library.js'), 'utf8');
+const slice = pageJs.slice(pageJs.indexOf('let librarySpeechText'), pageJs.indexOf('async function api('));
+if (!slice.includes('libraryNormalizeUnit')) {
+  console.error('could not locate normalization code in library.js');
+  process.exit(80);
+}
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+const DOC = 'The meeting is at 11:30 pm today. Please review the schedule beforehand. The clip runs 2:30 in elapsed time.';
+async function run(normalizeOk) {
+  const synthTexts = [];
+  const statusCalls = [];
+  const btn = { hidden: false, disabled: false, textContent: '', title: '' };
+  const stubApi = async (p, opts) => {
+    if (p === '/api/tts/health') return { available: true, voice: 'af_heart' };
+    if (p === '/api/tts/synthesize') {
+      synthTexts.push(JSON.parse((opts && opts.body) || '{}').text);
+      await delay(5);
+      return { audio_url: `https://hub.test/api/tts/audio/${synthTexts.length}.wav` };
+    }
+    if (p === '/api/tts/normalize') {
+      if (!normalizeOk) throw new Error('LLM down');
+      const t = JSON.parse((opts && opts.body) || '{}').text;
+      return { normalized: t.replace(/11:30 pm/, 'eleven thirty P M'), provider: 'venice', model: 'm' };
+    }
+    throw new Error(`unexpected api ${p}`);
+  };
+  const stubFetch = async () => { await delay(5); return { ok: true, blob: async () => ({ size: 10 }) }; };
+  let k = 0;
+  function StubAudio() { this.k = k; k += 1; }
+  StubAudio.prototype.play = function () {
+    const a = this;
+    return delay(20).then(() => { if (a.onended) a.onended(); });
+  };
+  const stubDocument = { getElementById: (id) => (id === 'libraryListenBtn' ? btn : null) };
+  const mod = {};
+  // eslint-disable-next-line no-new-func
+  new Function('exports', 'api', 'fetch', 'Audio', 'URL', 'document', 'setLibraryStatus', slice
+    + '\nexports.setText = (t) => { librarySpeechText = t; };'
+    + '\nexports.speak = speakLibraryDocument;')(mod, stubApi, stubFetch, StubAudio,
+      { createObjectURL: () => 'blob:fake', revokeObjectURL: () => {} }, stubDocument,
+      (msg) => statusCalls.push(msg));
+  mod.setText(DOC);
+  await mod.speak();
+  return { synthTexts, statusCalls };
+}
+(async () => {
+  // Normalized run: the synthesized text carries the rewrite, not the raw token.
+  const ok = await run(true);
+  if (!ok.synthTexts.some((t) => /eleven thirty P M/.test(t))) {
+    console.error('normalized time text never synthesized', JSON.stringify(ok.synthTexts));
+    process.exit(81);
+  }
+  if (ok.synthTexts.some((t) => /11:30 pm/.test(t))) {
+    console.error('raw ambiguous time token still synthesized', JSON.stringify(ok.synthTexts));
+    process.exit(82);
+  }
+  // Failure run: raw text is spoken (current behavior) + one visible warning.
+  const bad = await run(false);
+  if (!bad.synthTexts.some((t) => /11:30 pm/.test(t))) {
+    console.error('fallback must speak the raw text when normalization fails', JSON.stringify(bad.synthTexts));
+    process.exit(83);
+  }
+  if (!bad.statusCalls.some((m) => /normalization unavailable/i.test(String(m)))) {
+    console.error('normalization failure must surface a visible warning', JSON.stringify(bad.statusCalls));
+    process.exit(84);
+  }
+  console.log('ok');
+})().catch((err) => { console.error(err); process.exit(85); });
 NODE
 
 echo "  ok: library"

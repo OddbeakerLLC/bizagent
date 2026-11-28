@@ -2825,6 +2825,76 @@ NODE
     fail "library Listen splitter regression: abbreviation/dotted dots or real boundaries"
   fi
 
+  # AI time normalization (hub dispatch 2026-11-28): POST /api/tts/normalize
+  # rewrites ambiguous time-of-day vs elapsed-duration tokens with the hub's
+  # configured LLM (llmapi mode first, else the cli.json provider directly).
+  # Failure throws — the client falls back to raw text with a visible warning.
+  grep -q '/api/tts/normalize' "$ROOT/control-plane/server.js" \
+    || fail "server missing /api/tts/normalize route"
+  [ -f "$ROOT/control-plane/lib/tts-normalize.js" ] \
+    || fail "missing control-plane/lib/tts-normalize.js"
+  grep -q 'ttsNormalizeSpeechText' "$ROOT/control-plane/server.js" \
+    || fail "server route not wired to ttsNormalizeSpeechText"
+  if ! node - "$ROOT" <<'NODE'
+const root = process.argv[2];
+const lib = require(`${root}/control-plane/lib/tts-normalize`);
+const config = {
+  hubProvider: 'venice',
+  hubModel: 'test-model',
+  _cliJson: { venice: { baseURL: 'https://api.venice.ai/api/v1', keyEnv: 'VENICE_API_KEY', models: ['test-model'] } },
+};
+(async () => {
+  // llmapi mode: provider+model in body, bearer token honored, rewrite returned.
+  process.env.BIZAGENT_LLMAPI_URL = 'http://127.0.0.1:1';
+  process.env.BIZAGENT_LLMAPI_TOKEN = 'tok';
+  let calls = 0;
+  global.fetch = async (url, opts) => {
+    calls += 1;
+    if (!url.endsWith('/chat/completions')) throw new Error(`bad url ${url}`);
+    const body = JSON.parse(opts.body);
+    if (body.provider !== 'venice' || body.model !== 'test-model') throw new Error('llmapi body missing provider/model');
+    if (opts.headers.Authorization !== 'Bearer tok') throw new Error('llmapi bearer token missing');
+    return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: 'at eleven thirty P M we meet' } }] }) };
+  };
+  const r1 = await lib.ttsNormalizeSpeechText(config, 'at 11:30 pm we meet');
+  if (r1.normalized !== 'at eleven thirty P M we meet') throw new Error(`bad rewrite: ${r1.normalized}`);
+  const r2 = await lib.ttsNormalizeSpeechText(config, 'at 11:30 pm we meet');
+  if (!r2.cached || calls !== 1) throw new Error('identical chunk must be served from cache');
+  // Direct-provider mode: no provider field, keyEnv bearer, baseURL joined.
+  delete process.env.BIZAGENT_LLMAPI_URL;
+  process.env.VENICE_API_KEY = 'k';
+  global.fetch = async (url, opts) => {
+    if (!/api\.venice\.ai\/api\/v1\/chat\/completions/.test(url)) throw new Error(`bad url ${url}`);
+    const body = JSON.parse(opts.body);
+    if (body.provider) throw new Error('direct mode must not send a provider field');
+    if (opts.headers.Authorization !== 'Bearer k') throw new Error('direct mode bearer missing');
+    return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: 'two minutes thirty seconds elapsed' } }] }) };
+  };
+  const r3 = await lib.ttsNormalizeSpeechText(config, 'elapsed 2:30 total');
+  if (r3.normalized !== 'two minutes thirty seconds elapsed') throw new Error(`bad direct rewrite: ${r3.normalized}`);
+  // Unreachable LLM must throw (client falls back), not hang or garble.
+  global.fetch = async () => { throw new Error('connection refused'); };
+  try {
+    await lib.ttsNormalizeSpeechText(config, 'at 9:15 am start');
+    throw new Error('unreachable LLM must throw');
+  } catch (err) {
+    if (/must throw/.test(err.message)) throw err;
+  }
+  // Hallucinated/garbage rewrite must be rejected by the plausibility guard.
+  global.fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: 'x'.repeat(5000) } }] }) });
+  try {
+    await lib.ttsNormalizeSpeechText(config, 'at 3:00 pm');
+    throw new Error('garbage rewrite must throw');
+  } catch (err) {
+    if (/must throw/.test(err.message)) throw err;
+  }
+  console.log('ok');
+})().catch((err) => { console.error(err); process.exit(175); });
+NODE
+  then
+    fail "tts-normalize lib checks failed"
+  fi
+
   # Regression (hub dispatch 2026-11-19): speak-only slash/colon pronunciation —
   # numeric/numeric slashes read as fractions ("3/5" → "3 of 5"), 3+ word
   # chains comma-join ("this/that/other" → "this, that, other"), clock times
