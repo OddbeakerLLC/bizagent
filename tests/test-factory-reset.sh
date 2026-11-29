@@ -17,6 +17,12 @@ grep -q "control-plane" "$SCRIPT" || fail "repair should mention control-plane"
 grep -q "registry.json" "$SCRIPT" || fail "should preserve/mention registry.json"
 grep -q "BACKUPS\|backups" "$SCRIPT" || fail "should create backups under .bizagent/backups"
 
+# docs/ merge restore: declared in both scripts (keep-in-sync rule) and the
+# repair loop must actually branch on it.
+grep -q "MERGE_PATHS" "$SCRIPT" || fail "factory-reset.sh missing MERGE_PATHS (docs merge restore)"
+grep -q "MERGE_PATHS" "$ROOT/scripts/upgrade.sh" || fail "upgrade.sh missing MERGE_PATHS (keep-in-sync with factory-reset.sh)"
+grep -q "copy_tree_merge" "$SCRIPT" || fail "factory-reset.sh missing copy_tree_merge implementation"
+
 # Hub prompt fence (companion policy)
 grep -q "user-gated" "$ROOT/control-plane/lib/hub-memory.js" \
   || fail "hub runtime prompt missing user-gated hub-mod fence"
@@ -35,17 +41,23 @@ echo 'KEEP_ME_CLI' >"$TMP/hub/cli.json"
 echo 'ops-journal' >"$TMP/hub/journal/keep.md"
 echo 'agent-standing' >"$TMP/hub/agents/alpha/agent.md"
 # Deliberately broken/old control-plane marker
-mkdir -p "$TMP/hub/control-plane/public" "$TMP/hub/scripts" "$TMP/hub/templates"
+mkdir -p "$TMP/hub/control-plane/public" "$TMP/hub/scripts" "$TMP/hub/templates" "$TMP/hub/docs"
 echo 'BROKEN_CP' >"$TMP/hub/control-plane/public/app.js"
 echo 'old' >"$TMP/hub/scripts/old-only.sh"
+# docs/: one framework doc (stale content, must be restored to upstream) and
+# one operator-created doc (must survive repair — regression for the
+# rsync --delete wipe that destroyed operator docs on every repair/upgrade).
+echo 'FRAMEWORK_DOC_OLD' >"$TMP/hub/docs/ARCHITECTURE.md"
+echo 'OPERATOR_DOC_KEEP_ME' >"$TMP/hub/docs/2026-11-22-operator-story.md"
 
 # Framework source: subset of real hub
-mkdir -p "$TMP/fw/control-plane/public" "$TMP/fw/scripts" "$TMP/fw/templates" "$TMP/fw/tests"
+mkdir -p "$TMP/fw/control-plane/public" "$TMP/fw/scripts" "$TMP/fw/templates" "$TMP/fw/tests" "$TMP/fw/docs"
 echo 'GOOD_CP' >"$TMP/fw/control-plane/public/app.js"
 echo '#!/bin/bash' >"$TMP/fw/scripts/factory-reset.sh"
 cp "$ROOT/scripts/factory-reset.sh" "$TMP/fw/scripts/factory-reset.sh"
 chmod +x "$TMP/fw/scripts/"*.sh 2>/dev/null || true
 echo 'dispatch {{slug}}' >"$TMP/fw/templates/dispatch.md.template"
+echo 'FRAMEWORK_DOC_NEW' >"$TMP/fw/docs/ARCHITECTURE.md"
 # Provide hub-memory so regen can load if node path exists — optional
 mkdir -p "$TMP/fw/control-plane/lib"
 # Minimal stub so require doesn't crash badly if called — copy real if small enough
@@ -79,6 +91,14 @@ grep -q 'ops-journal' "$TMP/hub/journal/keep.md" \
   || fail "repair clobbered journal"
 grep -q 'agent-standing' "$TMP/hub/agents/alpha/agent.md" \
   || fail "repair clobbered agent.md"
+# docs/ merge restore: framework doc restored to upstream state…
+grep -q 'FRAMEWORK_DOC_NEW' "$TMP/hub/docs/ARCHITECTURE.md" \
+  || fail "repair did not restore framework docs/ARCHITECTURE.md to upstream state"
+grep -q 'FRAMEWORK_DOC_OLD' "$TMP/hub/docs/ARCHITECTURE.md" \
+  && fail "stale framework doc content survived repair"
+# …while the operator-created doc survives (no --delete wipe).
+grep -q 'OPERATOR_DOC_KEEP_ME' "$TMP/hub/docs/2026-11-22-operator-story.md" \
+  || fail "repair deleted operator-created docs/ file (merge restore regression)"
 [[ -d "$TMP/hub/.bizagent/backups" ]] \
   || fail "repair did not create .bizagent/backups"
 ls "$TMP/hub/.bizagent/backups"/factory-reset-repair-* >/dev/null 2>&1 \

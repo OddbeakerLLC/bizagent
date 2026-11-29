@@ -4,6 +4,7 @@
 # Modes:
 #   repair       Restore framework machinery (control-plane, scripts, templates, …)
 #                Keep registry, agents, journals, company, KS, auth, mail, conversations.
+#                Operator-added files in docs/ are preserved (merge restore).
 #   restore-ops  Restore ops paths from the hub's private git remote (origin) or a ref.
 #   nuke         Dangerous full wipe of ops data + re-seed empty registry (requires confirm).
 #
@@ -124,6 +125,16 @@ FRAMEWORK_PATHS=(
   deploy.sh
   viewlog.sh
   bizagent.png
+)
+
+# Framework dirs restored merge-style instead of wipe-and-copy: framework
+# files are still restored to upstream state (overwritten from the source),
+# but files the operator/agents added that the framework does not ship are
+# LEFT IN PLACE. A plain rsync --delete here destroyed operator-created docs
+# (stories, notes) on every repair/upgrade — they only survived in the
+# pre-repair backup. Keep in sync with scripts/upgrade.sh MERGE_PATHS.
+MERGE_PATHS=(
+  docs
 )
 
 # Ops paths never clobbered by repair; restored by restore-ops when requested.
@@ -315,6 +326,33 @@ copy_tree() {
   fi
 }
 
+# Merge-copy for MERGE_PATHS (docs/): overwrite framework files with upstream
+# state but never delete files the framework does not ship. Trade-off: a
+# framework doc removed upstream lingers in the hub — acceptable next to
+# destroying operator content on every repair.
+copy_tree_merge() {
+  local src="$1" dest="$2"
+  mkdir -p "$dest"
+  if command -v rsync >/dev/null 2>&1; then
+    # --ignore-times: rsync's default size+mtime quick-check can consider a
+    # stale hub doc "identical" to the upstream file (same size, same-second
+    # mtime) and skip it — the framework file would then NOT be restored to
+    # upstream state. docs/ is small; always transfer.
+    rsync -a --ignore-times --exclude node_modules "$src"/ "$dest"/
+  else
+    cp -a "$src"/. "$dest"/
+  fi
+}
+
+# Is $1 listed in MERGE_PATHS?
+is_merge_path() {
+  local p="$1" m
+  for m in "${MERGE_PATHS[@]}"; do
+    [[ "$p" == "$m" ]] && return 0
+  done
+  return 1
+}
+
 copy_file() {
   local src="$1" dest="$2"
   mkdir -p "$(dirname "$dest")"
@@ -394,8 +432,13 @@ do_repair() {
   local skipped_paths=0
   for path in "${FRAMEWORK_PATHS[@]}"; do
     if [[ -d "$FRAMEWORK_SRC/$path" ]]; then
-      log "  restore dir  $path/"
-      copy_tree "$FRAMEWORK_SRC/$path" "$HUB/$path"
+      if is_merge_path "$path"; then
+        log "  restore dir  $path/ (merge — operator-added files preserved)"
+        copy_tree_merge "$FRAMEWORK_SRC/$path" "$HUB/$path"
+      else
+        log "  restore dir  $path/"
+        copy_tree "$FRAMEWORK_SRC/$path" "$HUB/$path"
+      fi
     elif [[ -f "$FRAMEWORK_SRC/$path" ]]; then
       log "  restore file $path"
       copy_file "$FRAMEWORK_SRC/$path" "$HUB/$path"

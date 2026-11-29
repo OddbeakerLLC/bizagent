@@ -11,9 +11,11 @@
 #   .env / secrets, local git remotes / ops history
 #
 # Updated (framework machinery):
-#   control-plane/, scripts/, templates/, tests/, install/, docs/,
+#   control-plane/, scripts/, templates/, tests/, install/,
 #   agent-runtime/, llmapi.js, package.json, package-lock.json, examples,
 #   AGENT.md, NIGHTLY.md, WEEKLY.md, README.md, LICENSE, deploy.sh, viewlog.sh, …
+#   docs/ is restored merge-style: framework docs are overwritten with upstream
+#   state, but operator/agent-created files in docs/ are preserved (MERGE_PATHS).
 #
 # Usage:
 #   scripts/upgrade.sh [--hub PATH] [--source PATH|URL] [--ref REF]
@@ -121,6 +123,14 @@ FRAMEWORK_PATHS=(
   bizagent.png
 )
 
+# Framework dirs factory-reset.sh repair restores merge-style (framework files
+# overwritten with upstream state, operator-added files preserved). Keep in
+# sync with factory-reset.sh MERGE_PATHS — upgrade delegates the actual copy
+# to factory-reset repair, this list documents/declares the behavior here.
+MERGE_PATHS=(
+  docs
+)
+
 PRESERVE_PATHS=(
   registry.json
   cli.json
@@ -163,6 +173,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   log "upgrade: DRY-RUN — no files will be changed, control plane will not restart"
   log "upgrade: would backup under $HUB/.bizagent/backups/factory-reset-repair-*"
   log "upgrade: would stop control plane, restore framework paths from source, npm install, restart"
+  log "upgrade: docs/ restores merge-style — operator-added docs/ files are preserved"
   log "upgrade: would ensure ops .gitignore (OPS_HUB_GITIGNORE section) via factory-reset repair"
   log "upgrade: would ensure llmapi env line + service (scripts/install-llmapi.sh — soft-fail)"
   log "upgrade: would ensure health probe timer (scripts/install-health-timer.sh — systemd user timer or cron)"
