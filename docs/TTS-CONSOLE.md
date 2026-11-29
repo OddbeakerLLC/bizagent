@@ -87,6 +87,8 @@ oddbeaker-tts itself also honors `ODDBEAKER_TTS_HOST`, `ODDBEAKER_TTS_PORT`, `OD
 |--------|------|--------|
 | `GET` | `/api/tts/health` | `{ available, url, engine_loaded, ... }` — never 5xx solely because upstream is down |
 | `POST` | `/api/tts/synthesize` | Body `{ text, voice?, speed?, raw? }` → `{ audio_url, duration_ms, text_spoken, ... }` |
+| `POST` | `/api/tts/normalize` | Body `{ text, provider?, model? }` → `{ text }` — AI spoken-form rewrite (Library Listen); LLM-backed, 20 s timeout, FIFO cache; failure → caller falls back to raw text |
+| `POST` | `/api/tts/summarize` | Body `{ text }` → `{ summary }` — tts-summarizer sidecar condensation of fence-less hub replies (35 s timeout); any failure → `{ summary: null }`, console speaks its inline fallback |
 | `GET` | `/api/tts/audio/<file>.wav` | Proxied WAV from oddbeaker-tts cache |
 
 `audio_url` is rewritten to the control-plane path so the browser never talks to :9201 directly.
@@ -153,6 +155,16 @@ The Library tab's document viewer has a **Listen/Stop** toggle (`library.html` +
   `Listen: buffering…` status note shows and playback waits (text is never
   skipped); the note clears on resume and does not fire for the initial
   lead-in load.
+- **AI spoken-form normalization (2026-11-28).** Before synthesis, chunks
+  containing digits or symbol-prone tokens go through an LLM rewrite
+  (`POST /api/tts/normalize`, one-ahead preloaded like the audio) so the
+  document is read the way it is meant to be read: decimals and numbers-with-units
+  ("1.75 GB"), compound number words ("7-billion-parameter"), slash pairs
+  ("and/or", "input/output"), paths/identifiers, clock times vs elapsed
+  durations (context decides), and common abbreviations — never summarized,
+  never omitted. Plain prose with no digits/symbols skips the LLM (zero added
+  latency). Any failure falls back to the raw text with a one-time visible
+  warning — never garbled silence.
 - **Stop conditions:** the Listen/Stop toggle, opening another document, and
   page unload (`pagehide`/`beforeunload`) all stop playback instantly.
 
