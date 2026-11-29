@@ -107,9 +107,17 @@ async function chatCompletion(target, system, user) {
     stream: false,
   };
   if (target.mode === "llmapi") body.provider = target.provider;
+  // llmapi serves the OpenAI-compatible API under /v1 (same shape every other
+  // llmapi consumer uses — provider-models.js, ollama-fallback.js); the bare
+  // /chat/completions path 404s. Direct-provider cli.json baseURLs already
+  // include their version segment (e.g. https://api.venice.ai/api/v1).
+  const url =
+    target.mode === "llmapi"
+      ? `${target.base}/v1/chat/completions`
+      : `${target.base}/chat/completions`;
   let res;
   try {
-    res = await fetch(`${target.base}/chat/completions`, {
+    res = await fetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify(body),

@@ -295,6 +295,22 @@ function librarySynthesizeChunk(text) {
  */
 const LIBRARY_NORMALIZE_TOKEN_RE = /[\d\/&%@#+=<>|\\*~^$[\]{}]/;
 let libraryNormalizeWarned = false;
+let libraryNormalizeWarnTimer = null;
+
+/**
+ * The fallback warning is transient (hub dispatch 2026-11-29): a one-time
+ * "normalization unavailable — reading text as written" notice must not look
+ * like a permanent failure for the whole page session, so it auto-clears a
+ * few seconds later unless playback replaced it with another status first.
+ */
+function libraryScheduleNormalizeWarnClear(message) {
+  if (libraryNormalizeWarnTimer) clearTimeout(libraryNormalizeWarnTimer);
+  libraryNormalizeWarnTimer = setTimeout(() => {
+    libraryNormalizeWarnTimer = null;
+    const status = document.getElementById('libraryStatus');
+    if (status && !status.hidden && status.textContent === message) setLibraryStatus('');
+  }, 6000);
+}
 
 /** Rewrite symbol-heavy / numeric text into spoken form via the hub LLM. */
 async function libraryNormalizeUnit(text, token) {
@@ -310,7 +326,9 @@ async function libraryNormalizeUnit(text, token) {
   } catch (err) {
     if (token === librarySpeechToken && !libraryNormalizeWarned) {
       libraryNormalizeWarned = true;
-      setLibraryStatus('Listen: AI spoken-form normalization unavailable — reading text as written', 'warn');
+      const message = 'Listen: AI spoken-form normalization unavailable — reading text as written';
+      setLibraryStatus(message, 'warn');
+      libraryScheduleNormalizeWarnClear(message);
     }
     return text;
   }

@@ -2835,6 +2835,9 @@ NODE
     || fail "missing control-plane/lib/tts-normalize.js"
   grep -q 'ttsNormalizeSpeechText' "$ROOT/control-plane/server.js" \
     || fail "server route not wired to ttsNormalizeSpeechText"
+  # Regression (hub dispatch 2026-11-29): llmapi mode must hit /v1/chat/completions.
+  grep -q 'v1/chat/completions' "$ROOT/control-plane/lib/tts-normalize.js" \
+    || fail "tts-normalize llmapi mode missing /v1 path"
   if ! node - "$ROOT" <<'NODE'
 const root = process.argv[2];
 const lib = require(`${root}/control-plane/lib/tts-normalize`);
@@ -2850,7 +2853,9 @@ const config = {
   let calls = 0;
   global.fetch = async (url, opts) => {
     calls += 1;
-    if (!url.endsWith('/chat/completions')) throw new Error(`bad url ${url}`);
+    // Regression (hub dispatch 2026-11-29): llmapi serves /v1/chat/completions;
+    // the bare /chat/completions path 404s and every listen fell back.
+    if (!/\/v1\/chat\/completions$/.test(String(url))) throw new Error(`bad llmapi url ${url}`);
     const body = JSON.parse(opts.body);
     if (body.provider !== 'venice' || body.model !== 'test-model') throw new Error('llmapi body missing provider/model');
     if (opts.headers.Authorization !== 'Bearer tok') throw new Error('llmapi bearer token missing');
