@@ -163,8 +163,8 @@ The Library tab's document viewer has a **Listen/Stop** toggle (`library.html` +
   ("and/or", "input/output"), paths/identifiers, clock times vs elapsed
   durations (context decides), and common abbreviations — never summarized,
   never omitted. Plain prose with no digits/symbols skips the LLM (zero added
-  latency). Any failure falls back to the raw text with a one-time visible
-  warning — never garbled silence.
+  latency). Any failure falls back to the raw text with a visible warning that
+  auto-clears after ~6 s — never garbled silence.
 - **Stop conditions:** the Listen/Stop toggle, opening another document, and
   page unload (`pagehide`/`beforeunload`) all stop playback instantly.
 
