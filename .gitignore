@@ -12,7 +12,13 @@
 *.log
 *.lock
 *.bak
+*.backup-*
 logs/
+data/
+
+# Dependencies (never public — reinstall via npm install)
+node_modules/
+agent-runtime/node_modules/
 
 # Runtime state under .bizagent (auth, sessions, pids, sockets, conversations).
 # Keep the committed env template trackable.
