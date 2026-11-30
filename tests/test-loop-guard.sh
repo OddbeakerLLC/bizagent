@@ -113,7 +113,14 @@ grep -q 'BIZAGENT_AGENT_LOOP_NUDGE' "$SCRIPT_DIR/../agent-runtime/src/index.js" 
   || fail "runtime missing BIZAGENT_AGENT_LOOP_NUDGE"
 grep -q 'BIZAGENT_AGENT_LOOP_STOP' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
   || fail "runtime missing BIZAGENT_AGENT_LOOP_STOP"
-grep -q 'Loop guard: identical tool call repeated' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
+grep -q 'identical tool call repeated' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
   || fail "runtime missing loop-guard stdout lines"
+# Stride-aware cycle detection + escalation ladder (2026-11-30 hardening).
+grep -q 'periodicToolLoop' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
+  || fail "runtime missing stride-aware periodicToolLoop"
+grep -q 'periodic tool-call cycle detected' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
+  || fail "runtime missing stride-cycle nudge line"
+grep -q 'BIZAGENT_AGENT_LOOP_ESCALATION_TEMP' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
+  || fail "runtime missing escalation temperature knob"
 
 echo "OK: loop-guard"

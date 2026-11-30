@@ -50,6 +50,9 @@ const srv = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
+      // Record the last OpenAI-shaped body so tests can assert what llmapi
+      // actually sent upstream (sampling application etc.).
+      try { fs.writeFileSync('$TMP/last-openai-body.json', body); } catch (_e) {}
       const now = Date.now();
       const isSlow = body.includes('slow');
       if (isSlow) { slowSpacings.push(now - (lastSlowStart || now)); lastSlowStart = now; }
@@ -99,7 +102,8 @@ EOF
 # "localhost" -> mock upstream speaking both OpenAI-compat + native /api/chat.
 cat > "$TMP/cli.json" <<EOF
 {
-  "mock": { "label": "Mock", "baseURL": "http://127.0.0.1:$MOCKPORT/v1", "keyEnv": "MOCK_API_KEY", "models": ["mock-model"] },
+  "mock": { "label": "Mock", "baseURL": "http://127.0.0.1:$MOCKPORT/v1", "keyEnv": "MOCK_API_KEY", "models": ["mock-model"],
+    "sampling": { "temperature": 0.7, "top_p": 0.95, "min_p": 0.05, "repetition_penalty": 1.1, "max_tokens": 4096 } },
   "dead": { "label": "Dead", "baseURL": "http://127.0.0.1:1/v1", "keyEnv": "MOCK_API_KEY", "models": ["dead-model"] },
   "localhost": { "label": "Ollama Mock", "baseURL": "http://127.0.0.1:$MOCKPORT/v1", "keyEnv": "MOCK_API_KEY", "optionalKey": true, "models": ["llama3.2"], "thinking_by_model": { "qwen3.8:27b-64k": "low" } }
 }
@@ -335,6 +339,54 @@ out="$(curl -sf -X POST "$BASE/v1/chat/completions" -H 'Content-Type: applicatio
 echo "$out" | grep -q '"native says hi"' || fail "request-level thinking failed: $out"
 native="$(cat "$TMP/ollama-native.json")"
 echo "$native" | grep -q '"think":true' || fail "request-level thinking should be think:true: $native"
+
+# 20e. Per-provider sampling block (cli.json `sampling`): a request that sets
+# no explicit values gets the provider's regime applied (temp 0.7 / top_p
+# 0.95 / min_p 0.05 / repetition_penalty 1.1 / max_tokens 4096 for "mock"),
+# the nonstandard keys pass through as top-level body params, a provider_sampling
+# event is logged, and explicit request opts still win per key.
+rm -f "$TMP/last-openai-body.json"
+out="$(curl -sf -X POST "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
+  -d '{"provider":"mock","model":"mock-model","messages":[{"role":"user","content":"hello"}]}')"
+echo "$out" | grep -q '"mock says hi"' || fail "sampling-block request failed: $out"
+node -e '
+const b = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+const assert = require("node:assert/strict");
+assert.equal(b.temperature, 0.7);
+assert.equal(b.top_p, 0.95);
+assert.equal(b.min_p, 0.05);
+assert.equal(b.repetition_penalty, 1.1);
+assert.equal(b.max_tokens, 4096);
+' "$TMP/last-openai-body.json" || fail "sampling block not applied to the upstream body: $(cat "$TMP/last-openai-body.json")"
+grep -q '"event":"provider_sampling".*"cli_keys":\["top_p","min_p","repetition_penalty"\].*"repetition_penalty":1.1' "$TMP/llmapi.log" \
+  || fail "no provider_sampling event for block-sourced keys: $(grep provider_sampling "$TMP/llmapi.log" | tail -1)"
+# Explicit request values win per key; block still fills the unset ones.
+rm -f "$TMP/last-openai-body.json"
+out="$(curl -sf -X POST "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
+  -d '{"provider":"mock","model":"mock-model","messages":[{"role":"user","content":"hello"}],"temperature":0.3,"max_tokens":128}')"
+echo "$out" | grep -q '"mock says hi"' || fail "explicit-opts sampling request failed: $out"
+node -e '
+const b = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+const assert = require("node:assert/strict");
+assert.equal(b.temperature, 0.3);
+assert.equal(b.max_tokens, 128);
+assert.equal(b.repetition_penalty, 1.1);
+assert.equal(b.top_p, 0.95);
+' "$TMP/last-openai-body.json" || fail "explicit opts should win over the block: $(cat "$TMP/last-openai-body.json")"
+# A provider without a sampling block keeps the old defaults (temp 0.2, no extras).
+rm -f "$TMP/last-openai-body.json"
+out="$(curl -sf -X POST "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
+  -d '{"provider":"dead","model":"dead-model","messages":[{"role":"user","content":"x"}]}' || true)"
+code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
+  -d '{"provider":"localhost","model":"llama3.2","messages":[{"role":"user","content":"hello"}]}')"
+[ "$code" = "200" ] || fail "no-block provider request should succeed, got $code"
+node -e '
+const b = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+const assert = require("node:assert/strict");
+assert.equal(b.temperature, 0.2);
+assert.equal(b.repetition_penalty, undefined);
+assert.equal(b.max_tokens, undefined);
+' "$TMP/last-openai-body.json" || fail "provider without a block must keep old defaults: $(cat "$TMP/last-openai-body.json")"
 
 # 21. Significant-event logging: service_start / request in-out / provider
 # selection / retries / mapped errors / queue saturation / service_stop, with

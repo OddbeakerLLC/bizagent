@@ -11,6 +11,9 @@ const {
   ollamaOrigin,
   thinkingLevelToThink,
   ollamaNativeChatCompletion,
+  resolveSampling,
+  samplingToOllamaOptions,
+  providerSampling,
 } = require("../src/client");
 
 describe("sanitizeMessages", () => {
@@ -404,6 +407,276 @@ describe("ollama thinking control", () => {
       global.fetch = savedFetch;
       if (savedEnv === undefined) delete process.env.BIZAGENT_LLMAPI_URL;
       else process.env.BIZAGENT_LLMAPI_URL = savedEnv;
+    }
+  });
+});
+
+describe("resolveSampling (per-provider sampling resolution)", () => {
+  const BLOCK = {
+    temperature: 0.7,
+    top_p: 0.95,
+    min_p: 0.05,
+    repetition_penalty: 1.1,
+    max_tokens: 4096,
+  };
+  const withEnv = (vars, fn) => {
+    const saved = {};
+    for (const [k, v] of Object.entries(vars)) {
+      saved[k] = process.env[k];
+      if (v == null) delete process.env[k];
+      else process.env[k] = v;
+    }
+    try {
+      return fn();
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v == null) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  };
+
+  it("built-in defaults when no opts / env / block: temp 0.2, no max_tokens, no extras", () => {
+    withEnv(
+      {
+        BIZAGENT_AGENT_TEMPERATURE: null,
+        BIZAGENT_AGENT_MAX_TOKENS: null,
+        BIZAGENT_AGENT_TOP_P: null,
+        BIZAGENT_AGENT_TOP_K: null,
+        BIZAGENT_AGENT_MIN_P: null,
+        BIZAGENT_AGENT_REPETITION_PENALTY: null,
+      },
+      () => {
+        const r = resolveSampling({}, null);
+        assert.equal(r.temperature, 0.2);
+        assert.equal(r.maxTokens, 0);
+        assert.deepEqual(r.extras, {});
+        assert.deepEqual(r.cliKeys, []);
+      },
+    );
+  });
+
+  it("cli.json block applies when the request sets nothing", () => {
+    withEnv(
+      {
+        BIZAGENT_AGENT_TEMPERATURE: null,
+        BIZAGENT_AGENT_MAX_TOKENS: null,
+        BIZAGENT_AGENT_TOP_P: null,
+        BIZAGENT_AGENT_TOP_K: null,
+        BIZAGENT_AGENT_MIN_P: null,
+        BIZAGENT_AGENT_REPETITION_PENALTY: null,
+      },
+      () => {
+        const r = resolveSampling({}, BLOCK);
+        assert.equal(r.temperature, 0.7);
+        assert.equal(r.maxTokens, 4096);
+        assert.deepEqual(r.extras, { top_p: 0.95, min_p: 0.05, repetition_penalty: 1.1 });
+        assert.deepEqual(r.cliKeys, ["top_p", "min_p", "repetition_penalty"]);
+      },
+    );
+  });
+
+  it("explicit request opts win over env and block (including temperature 0)", () => {
+    withEnv(
+      {
+        BIZAGENT_AGENT_TEMPERATURE: "0.5",
+        BIZAGENT_AGENT_MAX_TOKENS: "1024",
+        BIZAGENT_AGENT_REPETITION_PENALTY: "1.2",
+      },
+      () => {
+        const r = resolveSampling({ temperature: 0, repetition_penalty: 1.05 }, BLOCK);
+        assert.equal(r.temperature, 0);
+        assert.equal(r.maxTokens, 1024); // env wins over block
+        assert.equal(r.extras.repetition_penalty, 1.05); // request wins over env
+        assert.deepEqual(r.cliKeys, ["top_p", "min_p"]); // only block-sourced keys
+      },
+    );
+  });
+
+  it("env wins over the block", () => {
+    withEnv({ BIZAGENT_AGENT_TEMPERATURE: "0.4" }, () => {
+      const r = resolveSampling({}, BLOCK);
+      assert.equal(r.temperature, 0.4);
+    });
+  });
+
+  it("non-numeric env values fall through instead of producing NaN", () => {
+    withEnv({ BIZAGENT_AGENT_TEMPERATURE: "bogus" }, () => {
+      const r = resolveSampling({}, BLOCK);
+      assert.equal(r.temperature, 0.7);
+    });
+    withEnv({ BIZAGENT_AGENT_TEMPERATURE: null }, () => {
+      const r = resolveSampling({}, null);
+      assert.equal(r.temperature, 0.2);
+    });
+  });
+});
+
+describe("samplingToOllamaOptions", () => {
+  it("maps nonstandard keys onto Ollama native option names", () => {
+    assert.deepEqual(
+      samplingToOllamaOptions({ top_p: 0.95, top_k: 20, min_p: 0.05, repetition_penalty: 1.1 }),
+      { top_p: 0.95, top_k: 20, min_p: 0.05, repeat_penalty: 1.1 },
+    );
+    assert.deepEqual(samplingToOllamaOptions({}), {});
+  });
+});
+
+describe("providerSampling (cli.json loader)", () => {
+  it("reads the sampling block for a provider and returns null otherwise", () => {
+    const fs = require("node:fs");
+    const os = require("node:os");
+    const path = require("node:path");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bizagent-sampling-"));
+    const cfg = path.join(dir, "cli.json");
+    fs.writeFileSync(
+      cfg,
+      JSON.stringify({
+        beakernet: { baseURL: "http://x", sampling: { temperature: 0.7, repetition_penalty: 1.1 } },
+        venice: { baseURL: "http://y" },
+      }),
+    );
+    const savedPath = process.env.BIZAGENT_AGENT_CLI_CONFIG;
+    try {
+      process.env.BIZAGENT_AGENT_CLI_CONFIG = cfg;
+      assert.deepEqual(providerSampling("beakernet"), { temperature: 0.7, repetition_penalty: 1.1 });
+      assert.equal(providerSampling("venice"), null);
+      assert.equal(providerSampling("unknown"), null);
+      assert.equal(providerSampling(""), null);
+    } finally {
+      if (savedPath != null) process.env.BIZAGENT_AGENT_CLI_CONFIG = savedPath;
+      else delete process.env.BIZAGENT_AGENT_CLI_CONFIG;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns null (no crash) when the config file is missing or invalid", () => {
+    const savedPath = process.env.BIZAGENT_AGENT_CLI_CONFIG;
+    try {
+      process.env.BIZAGENT_AGENT_CLI_CONFIG = "/nonexistent/bizagent-test-cli.json";
+      assert.equal(providerSampling("beakernet"), null);
+    } finally {
+      if (savedPath != null) process.env.BIZAGENT_AGENT_CLI_CONFIG = savedPath;
+      else delete process.env.BIZAGENT_AGENT_CLI_CONFIG;
+    }
+  });
+});
+
+describe("chatCompletion applies the cli.json sampling block on the wire", () => {
+  const SAMPLING_ENV_KEYS = [
+    "BIZAGENT_AGENT_TEMPERATURE",
+    "BIZAGENT_AGENT_MAX_TOKENS",
+    "BIZAGENT_AGENT_TOP_P",
+    "BIZAGENT_AGENT_TOP_K",
+    "BIZAGENT_AGENT_MIN_P",
+    "BIZAGENT_AGENT_REPETITION_PENALTY",
+  ];
+  const writeSamplingConfig = () => {
+    const fs = require("node:fs");
+    const os = require("node:os");
+    const path = require("node:path");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bizagent-sampling-wire-"));
+    const cfg = path.join(dir, "cli.json");
+    fs.writeFileSync(
+      cfg,
+      JSON.stringify({
+        beakernet: {
+          baseURL: "http://127.0.0.1:8901/v1",
+          sampling: { temperature: 0.7, top_p: 0.95, min_p: 0.05, repetition_penalty: 1.1, max_tokens: 4096 },
+        },
+        ollama: {
+          baseURL: "http://127.0.0.1:11434/v1",
+          sampling: { temperature: 0.7, repetition_penalty: 1.1, max_tokens: 4096 },
+        },
+      }),
+    );
+    return { dir, cfg };
+  };
+
+  it("direct-provider mode: body carries block values when the request sets nothing", async () => {
+    const { dir, cfg } = writeSamplingConfig();
+    const savedPath = process.env.BIZAGENT_AGENT_CLI_CONFIG;
+    const savedEnv = {};
+    for (const k of SAMPLING_ENV_KEYS) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
+    let captured = null;
+    const client = {
+      __provider: "beakernet",
+      chat: { completions: { create: async (body) => { captured = body; return { choices: [] }; } } },
+    };
+    try {
+      process.env.BIZAGENT_AGENT_CLI_CONFIG = cfg;
+      await chatCompletion(client, "prism-bonsai-27b", [{ role: "user", content: "hi" }], []);
+      assert.equal(captured.temperature, 0.7);
+      assert.equal(captured.max_tokens, 4096);
+      assert.equal(captured.repetition_penalty, 1.1);
+      assert.equal(captured.top_p, 0.95);
+      assert.equal(captured.min_p, 0.05);
+      // Explicit opts still win over the block.
+      captured = null;
+      await chatCompletion(client, "prism-bonsai-27b", [{ role: "user", content: "hi" }], [], { temperature: 0.3 });
+      assert.equal(captured.temperature, 0.3);
+      assert.equal(captured.repetition_penalty, 1.1);
+    } finally {
+      if (savedPath != null) process.env.BIZAGENT_AGENT_CLI_CONFIG = savedPath;
+      else delete process.env.BIZAGENT_AGENT_CLI_CONFIG;
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v != null) process.env[k] = v;
+      }
+      require("node:fs").rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ollama native mode: block maps onto native options (repeat_penalty, num_predict)", async () => {
+    const { dir, cfg } = writeSamplingConfig();
+    const savedPath = process.env.BIZAGENT_AGENT_CLI_CONFIG;
+    const savedFetch = global.fetch;
+    const savedEnv = {};
+    for (const k of SAMPLING_ENV_KEYS) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
+    const requests = [];
+    global.fetch = async (url, init) => {
+      requests.push({ url, body: JSON.parse(init.body) });
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          model: "qwen3.8:27b-64k",
+          message: { role: "assistant", content: "hi" },
+          done: true,
+          done_reason: "stop",
+          prompt_eval_count: 1,
+          eval_count: 1,
+        }),
+      };
+    };
+    try {
+      process.env.BIZAGENT_AGENT_CLI_CONFIG = cfg;
+      const client = { __provider: "ollama", baseURL: "http://127.0.0.1:11434/v1", apiKey: "ollama" };
+      await chatCompletion(
+        client,
+        "qwen3.8:27b-64k",
+        [{ role: "user", content: "hi" }],
+        [],
+        { thinking: "low" },
+      );
+      assert.ok(requests[0].url.endsWith("/api/chat"));
+      const opts = requests[0].body.options;
+      assert.equal(opts.temperature, 0.7);
+      assert.equal(opts.num_predict, 4096);
+      assert.equal(opts.repeat_penalty, 1.1);
+    } finally {
+      if (savedPath != null) process.env.BIZAGENT_AGENT_CLI_CONFIG = savedPath;
+      else delete process.env.BIZAGENT_AGENT_CLI_CONFIG;
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v != null) process.env[k] = v;
+      }
+      global.fetch = savedFetch;
+      require("node:fs").rmSync(dir, { recursive: true, force: true });
     }
   });
 });

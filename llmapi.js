@@ -35,6 +35,8 @@ const {
   isOllamaProvider,
   ollamaOrigin,
   ollamaNativeChatCompletion,
+  resolveSampling,
+  samplingToOllamaOptions,
 } = require('./agent-runtime/src/client');
 // Models-list helpers shared with the console picker (same normalization:
 // chat-model filtering, display names, pricing; anthropic pagination).
@@ -210,8 +212,11 @@ function backoffDelay(attempt, err) {
  * @param {object} body    OpenAI-shaped request body
  * @param {boolean|null} [think]  Ollama native thinking flag (null = default
  *   OpenAI-compatible endpoint; true/false = native /api/chat with think)
+ * @param {object} [extras]  resolved nonstandard sampling keys (top_p / top_k /
+ *   min_p / repetition_penalty) — mapped onto Ollama native options; the
+ *   OpenAI-compatible path already carries them as top-level body keys.
  */
-async function callWithRetry(client, body, think = null) {
+async function callWithRetry(client, body, think = null, extras = {}) {
   const native = think !== null && isOllamaProvider(client.provider, client.openai.baseURL);
   const send = () =>
     native
@@ -223,6 +228,7 @@ async function callWithRetry(client, body, think = null) {
           tools: body.tools,
           temperature: body.temperature,
           maxTokens: body.max_tokens || 0,
+          extraOptions: samplingToOllamaOptions(extras),
           think,
           timeoutMs: TIMEOUT_MS,
         })
@@ -260,28 +266,55 @@ async function callWithRetry(client, body, think = null) {
  * @param {object} [opts]   { temperature, tool_choice, ... }
  */
 async function chatCompletion(client, model, messages, tools, opts = {}) {
-  const temperature =
-    opts.temperature != null
-      ? opts.temperature
-      : Number(process.env.BIZAGENT_AGENT_TEMPERATURE || 0.2);
+  // Per-provider sampling (cli.json `sampling` block): explicit request opts >
+  // BIZAGENT_AGENT_* env > provider block > built-in defaults. The block keeps
+  // each provider in a sane sampling regime instead of one hardcoded temp-0.2 /
+  // no-penalty / no-max_tokens default for all (Bonsai2 loop root cause,
+  // docs/2026-11-30-BONSAI2-AGENT-LOOP-ROOT-CAUSE.md).
+  const entry = client.entry || {};
+  const samplingBlock =
+    entry.sampling && typeof entry.sampling === 'object' && !Array.isArray(entry.sampling)
+      ? entry.sampling
+      : null;
+  const resolved = resolveSampling(opts, samplingBlock);
 
   const body = {
     model,
     messages: ensureUserMessage(sanitizeMessages(messages)),
     tools,
     tool_choice: opts.tool_choice || 'auto',
-    temperature,
+    temperature: resolved.temperature,
   };
 
   // Some providers honor max_tokens; harmless if ignored
-  const maxTokens = Number(process.env.BIZAGENT_AGENT_MAX_TOKENS || 0);
-  if (maxTokens > 0) body.max_tokens = maxTokens;
+  if (resolved.maxTokens > 0) body.max_tokens = resolved.maxTokens;
+
+  // Nonstandard sampler keys pass through as top-level body params (the
+  // beakernet :8901 engine accepts repetition_penalty per request).
+  for (const [key, value] of Object.entries(resolved.extras)) {
+    body[key] = value;
+  }
+
+  // Observability: one line whenever the cli.json block contributed values, so
+  // the applied regime is visible in logs/llmapi.log without debug level.
+  if (resolved.cliKeys.length) {
+    logEvent('info', 'provider_sampling', {
+      provider: client.provider,
+      model,
+      cli_keys: resolved.cliKeys,
+      temperature: resolved.temperature,
+      top_p: resolved.extras.top_p,
+      top_k: resolved.extras.top_k,
+      min_p: resolved.extras.min_p,
+      repetition_penalty: resolved.extras.repetition_penalty,
+      max_tokens: resolved.maxTokens > 0 ? resolved.maxTokens : undefined,
+    });
+  }
 
   // Thinking level (Ollama): the OpenAI-compatible endpoint ignores
   // think:false, so an explicit level routes the request through the native
   // /api/chat. Resolution order: request-level opts.thinking (passed by the
   // agent runtime) -> per-model cli.json entry -> per-provider cli.json entry.
-  const entry = client.entry || {};
   const level = String(
     opts.thinking != null && opts.thinking !== ''
       ? opts.thinking
@@ -305,7 +338,7 @@ async function chatCompletion(client, model, messages, tools, opts = {}) {
     logEvent('info', 'queue_recovered', { provider: client.provider, depth });
   }
 
-  return client.queue.add(() => callWithRetry(client, body, think));
+  return client.queue.add(() => callWithRetry(client, body, think, resolved.extras));
 }
 
 // ---------------------------------------------------------------------------

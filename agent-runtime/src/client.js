@@ -1,5 +1,7 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const OpenAI = require('openai');
 
 /**
@@ -407,7 +409,7 @@ function fromOllamaResponse(resp, model) {
  * ignores. Returns an OpenAI-shaped completion so callers are unchanged.
  */
 async function ollamaNativeChatCompletion({
-  origin, apiKey, model, messages, tools, temperature, maxTokens, think, timeoutMs,
+  origin, apiKey, model, messages, tools, temperature, maxTokens, extraOptions, think, timeoutMs,
 }) {
   const body = {
     model,
@@ -419,6 +421,8 @@ async function ollamaNativeChatCompletion({
   const options = {};
   if (temperature != null) options.temperature = temperature;
   if (Number(maxTokens) > 0) options.num_predict = Number(maxTokens);
+  // Nonstandard sampler keys mapped to Ollama option names (never dropped).
+  for (const [opt, value] of Object.entries(extraOptions || {})) options[opt] = value;
   if (Object.keys(options).length) body.options = options;
 
   const headers = { 'Content-Type': 'application/json' };
@@ -459,6 +463,137 @@ async function ollamaNativeChatCompletion({
   return fromOllamaResponse(parsed, model);
 }
 
+// ---------------------------------------------------------------------------
+// Per-provider sampling defaults (cli.json `sampling` block).
+//
+// The agent harness must not drive every model at one hardcoded near-greedy
+// regime: temp 0.2 / no repetition penalty / silent 512-token engine default
+// locked Bonsai2 into period-2/3 tool-call loops (see
+// docs/2026-11-30-BONSAI2-AGENT-LOOP-ROOT-CAUSE.md). A provider entry in
+// cli.json may carry e.g.
+//   "sampling": { "temperature": 0.7, "top_p": 0.95, "min_p": 0.05,
+//                 "repetition_penalty": 1.1, "max_tokens": 4096 }
+// Resolution order for every key: explicit request opts > BIZAGENT_AGENT_* env
+// > this block > built-in defaults. top_k / min_p / repetition_penalty are
+// nonstandard OpenAI keys — they are passed through as top-level body params
+// rather than dropped (the beakernet :8901 engine accepts repetition_penalty
+// per request on its OpenAI-compatible endpoint; verified 2026-11-30 A/B).
+// ---------------------------------------------------------------------------
+
+/** Nonstandard sampling keys passed through as top-level body params. */
+const SAMPLING_EXTRA_KEYS = ['top_p', 'top_k', 'min_p', 'repetition_penalty'];
+const SAMPLING_EXTRA_ENV = {
+  top_p: 'BIZAGENT_AGENT_TOP_P',
+  top_k: 'BIZAGENT_AGENT_TOP_K',
+  min_p: 'BIZAGENT_AGENT_MIN_P',
+  repetition_penalty: 'BIZAGENT_AGENT_REPETITION_PENALTY',
+};
+
+let samplingCliCache = { path: null, mtime: 0, catalog: null };
+
+/** cli.json path for the sampling catalog (env override > hub root > cwd). */
+function cliConfigPath() {
+  return (
+    process.env.BIZAGENT_AGENT_CLI_CONFIG ||
+    process.env.LLMAPI_CONFIG ||
+    (process.env.BIZAGENT_HUB ? path.join(process.env.BIZAGENT_HUB, 'cli.json') : '') ||
+    path.join(process.cwd(), 'cli.json')
+  );
+}
+
+/** Load the cli.json catalog (cached per path+mtime); null when unavailable. */
+function loadCliCatalog() {
+  const cfgPath = cliConfigPath();
+  if (!cfgPath) return null;
+  try {
+    const mtime = fs.statSync(cfgPath).mtimeMs;
+    if (
+      samplingCliCache.path === cfgPath &&
+      samplingCliCache.mtime === mtime &&
+      samplingCliCache.catalog
+    ) {
+      return samplingCliCache.catalog;
+    }
+    const catalog = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    samplingCliCache = { path: cfgPath, mtime, catalog };
+    return catalog;
+  } catch (_err) {
+    return null;
+  }
+}
+
+/** Per-provider `sampling` block from cli.json (null when absent). */
+function providerSampling(provider) {
+  const catalog = loadCliCatalog();
+  const entry = catalog && catalog[String(provider || '').trim()];
+  const block = entry && entry.sampling;
+  return block && typeof block === 'object' && !Array.isArray(block) ? block : null;
+}
+
+/** One sampling key: request opts > env > cli block > default (null). */
+function resolveSamplingValue(key, envName, opts, sampling) {
+  if (opts && opts[key] != null && opts[key] !== '') {
+    const n = Number(opts[key]);
+    if (Number.isFinite(n)) return { value: n, source: 'request' };
+  }
+  const env = samplingEnvNumber(envName);
+  if (env != null) return { value: env, source: 'env' };
+  const s = sampling ? sampling[key] : null;
+  if (s != null && s !== '') {
+    const n = Number(s);
+    if (Number.isFinite(n)) return { value: n, source: 'cli' };
+  }
+  return { value: null, source: 'default' };
+}
+
+function samplingEnvNumber(name) {
+  const raw = process.env[name];
+  if (raw == null || String(raw).trim() === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Resolve the sampling regime for one chat completion.
+ * Returns { temperature, maxTokens, extras, cliKeys } — extras only carries
+ * keys with a resolved value; cliKeys lists the keys sourced from the cli.json
+ * block (used for observability logging).
+ */
+function resolveSampling(opts = {}, sampling = null) {
+  const temperature = resolveSamplingValue('temperature', 'BIZAGENT_AGENT_TEMPERATURE', opts, sampling);
+  const maxTokens = resolveSamplingValue('max_tokens', 'BIZAGENT_AGENT_MAX_TOKENS', opts, sampling);
+  const extras = {};
+  const cliKeys = [];
+  for (const key of SAMPLING_EXTRA_KEYS) {
+    const r = resolveSamplingValue(key, SAMPLING_EXTRA_ENV[key], opts, sampling);
+    if (r.value != null) {
+      extras[key] = r.value;
+      if (r.source === 'cli') cliKeys.push(key);
+    }
+  }
+  return {
+    temperature: temperature.value != null ? temperature.value : 0.2,
+    maxTokens: maxTokens.value != null ? maxTokens.value : 0,
+    extras,
+    cliKeys,
+  };
+}
+
+/** Map resolved sampling extras to Ollama native /api/chat option names. */
+function samplingToOllamaOptions(extras = {}) {
+  const map = {
+    top_p: 'top_p',
+    top_k: 'top_k',
+    min_p: 'min_p',
+    repetition_penalty: 'repeat_penalty',
+  };
+  const out = {};
+  for (const [key, opt] of Object.entries(map)) {
+    if (extras[key] != null) out[opt] = extras[key];
+  }
+  return out;
+}
+
 /**
  * @param {import('openai').OpenAI} client
  * @param {string} model
@@ -467,22 +602,25 @@ async function ollamaNativeChatCompletion({
  * @param {object} [opts]
  */
 async function chatCompletion(client, model, messages, tools, opts = {}) {
-  const temperature =
-    opts.temperature != null
-      ? opts.temperature
-      : Number(process.env.BIZAGENT_AGENT_TEMPERATURE || 0.2);
+  const sampling = providerSampling(client.__provider || client.provider);
+  const resolved = resolveSampling(opts, sampling);
 
   const body = {
     model,
     messages: ensureUserMessage(sanitizeMessages(messages)),
     tools,
     tool_choice: opts.tool_choice || 'auto',
-    temperature,
+    temperature: resolved.temperature,
   };
 
   // Some providers honor max_tokens; harmless if ignored
-  const maxTokens = Number(process.env.BIZAGENT_AGENT_MAX_TOKENS || 0);
-  if (maxTokens > 0) body.max_tokens = maxTokens;
+  if (resolved.maxTokens > 0) body.max_tokens = resolved.maxTokens;
+
+  // Nonstandard sampler keys (top_p / top_k / min_p / repetition_penalty):
+  // pass through as top-level body params when resolved — never drop them.
+  for (const [key, value] of Object.entries(resolved.extras)) {
+    body[key] = value;
+  }
 
   // Thinking control (Ollama). The OpenAI-compatible endpoint ignores
   // think:false, so when a level is configured for an Ollama provider the
@@ -506,8 +644,9 @@ async function chatCompletion(client, model, messages, tools, opts = {}) {
           model,
           messages: body.messages,
           tools: body.tools,
-          temperature,
-          maxTokens,
+          temperature: resolved.temperature,
+          maxTokens: resolved.maxTokens,
+          extraOptions: samplingToOllamaOptions(resolved.extras),
           think,
         })
       : client.chat.completions.create(body);
@@ -545,4 +684,8 @@ module.exports = {
   ollamaOrigin,
   thinkingLevelToThink,
   ollamaNativeChatCompletion,
+  providerSampling,
+  resolveSampling,
+  samplingToOllamaOptions,
+  SAMPLING_EXTRA_KEYS,
 };

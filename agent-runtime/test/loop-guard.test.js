@@ -3,7 +3,11 @@ const assert = require("node:assert/strict");
 const {
   toolCallSignature,
   loopGuardThresholds,
+  loopEscalationTemperature,
+  periodicToolLoop,
   LOOP_NUDGE_TEXT,
+  LOOP_STRIDE_NUDGE_TEXT,
+  LOOP_ESCALATE_TEXT,
 } = require("../src/index");
 
 describe("toolCallSignature", () => {
@@ -69,5 +73,88 @@ describe("LOOP_NUDGE_TEXT", () => {
   it("tells the model to stop repeating and change approach", () => {
     assert.match(LOOP_NUDGE_TEXT, /Do NOT repeat it/);
     assert.match(LOOP_NUDGE_TEXT, /different approach/);
+  });
+});
+
+describe("periodicToolLoop (stride-aware guard)", () => {
+  const sig = (name, arg) => toolCallSignature(name, { arg });
+
+  it("detects Mark's production period-3 cycle (read A, read B, ls, repeat)", () => {
+    const a = sig("read_file", "journal-27");
+    const b = sig("read_file", "journal-26");
+    const c = sig("list_directory", ".");
+    // Two full blocks = 6 entries is not yet min_periods(3) * 3 = 9.
+    assert.equal(periodicToolLoop([a, b, c, a, b, c]), 0);
+    assert.equal(periodicToolLoop([a, b, c, a, b, c, a, b]), 0);
+    // Third block completes the engine-shaped detection.
+    assert.equal(periodicToolLoop([a, b, c, a, b, c, a, b, c]), 3);
+    // Still detected (and still period 3) as the cycle continues.
+    assert.equal(periodicToolLoop([a, b, c, a, b, c, a, b, c, a, b, c]), 3);
+  });
+
+  it("detects period-2 cycles", () => {
+    const a = sig("read_file", "a");
+    const b = sig("execute_shell_command", "ls");
+    assert.equal(periodicToolLoop([a, b, a, b]), 0);
+    assert.equal(periodicToolLoop([a, b, a, b, a, b]), 2);
+  });
+
+  it("returns 0 for varied (non-periodic) sequences", () => {
+    const sigs = [];
+    for (let i = 0; i < 30; i++) sigs.push(sig("read_file", `file-${i}`));
+    assert.equal(periodicToolLoop(sigs), 0);
+  });
+
+  it("returns 0 for short sequences", () => {
+    const a = sig("read_file", "a");
+    const b = sig("read_file", "b");
+    assert.equal(periodicToolLoop([]), 0);
+    assert.equal(periodicToolLoop([a]), 0);
+    assert.equal(periodicToolLoop([a, b, a]), 0);
+  });
+
+  it("handles a back-to-back identical tail (period-1 territory) without crashing", () => {
+    const a = sig("grep_search", "x");
+    // Pure repetition also satisfies the k=2 check; the consecutive guard owns
+    // this case, the stride check just must not misreport a larger period.
+    const p = periodicToolLoop([a, a, a, a, a, a]);
+    assert.ok(p === 2 || p === 0, `unexpected period ${p}`);
+  });
+
+  it("honors custom maxPeriod/minPeriods", () => {
+    const a = sig("read_file", "a");
+    const b = sig("read_file", "b");
+    const c = sig("read_file", "c");
+    assert.equal(periodicToolLoop([a, b, c, a, b, c], 8, 2), 3);
+    assert.equal(periodicToolLoop([a, b, c, a, b, c], 2, 3), 0); // period 3 > maxPeriod 2
+  });
+
+  it("does not mutate or throw on non-array input", () => {
+    assert.equal(periodicToolLoop(null), 0);
+    assert.equal(periodicToolLoop(undefined), 0);
+  });
+});
+
+describe("loop escalation", () => {
+  it("escalation temperature defaults to 1.0 and honors env", () => {
+    const saved = process.env.BIZAGENT_AGENT_LOOP_ESCALATION_TEMP;
+    try {
+      delete process.env.BIZAGENT_AGENT_LOOP_ESCALATION_TEMP;
+      assert.equal(loopEscalationTemperature(), 1.0);
+      process.env.BIZAGENT_AGENT_LOOP_ESCALATION_TEMP = "0.9";
+      assert.equal(loopEscalationTemperature(), 0.9);
+      process.env.BIZAGENT_AGENT_LOOP_ESCALATION_TEMP = "bogus";
+      assert.equal(loopEscalationTemperature(), 1.0);
+    } finally {
+      if (saved != null) process.env.BIZAGENT_AGENT_LOOP_ESCALATION_TEMP = saved;
+      else delete process.env.BIZAGENT_AGENT_LOOP_ESCALATION_TEMP;
+    }
+  });
+
+  it("stride nudge and escalation texts describe the cycle and the raise", () => {
+    assert.match(LOOP_STRIDE_NUDGE_TEXT, /fixed cycle/);
+    assert.match(LOOP_STRIDE_NUDGE_TEXT, /summarize/);
+    assert.match(LOOP_ESCALATE_TEXT, /temperature has been raised/);
+    assert.match(LOOP_ESCALATE_TEXT, /summarize now/);
   });
 });

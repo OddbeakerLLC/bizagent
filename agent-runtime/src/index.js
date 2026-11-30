@@ -98,6 +98,60 @@ const LOOP_NUDGE_TEXT =
   'Do NOT repeat it. Re-read the last tool result, pick a different approach, or if the work ' +
   'is done/blocked, stop and summarize.';
 
+// Stride-aware cycle detection (2026-11-30): the consecutive-identical guard
+// above only catches period-1 repeats, so period-2/3 cycles (read A, read B,
+// ls, repeat — Mark's production loop) slipped past it. Mirrors the engine's
+// periodic-stride detection shape (_periodic_tool_loop in beakernet-engine
+// serve.py): the tail of the signature sequence is periodic with period k when
+// the last min_periods*k entries form k-length repeating blocks.
+const LOOP_STRIDE_MAX_PERIOD = 8;
+const LOOP_STRIDE_MIN_PERIODS = 3;
+
+/**
+ * Return the period k (2..maxPeriod) when the TAIL of the signature sequence
+ * is periodic — the last minPeriods*k entries form k-length repeating blocks —
+ * else 0. Period 1 (back-to-back identical calls) is left to the
+ * consecutive-duplicate guard.
+ */
+function periodicToolLoop(
+  sigs,
+  maxPeriod = LOOP_STRIDE_MAX_PERIOD,
+  minPeriods = LOOP_STRIDE_MIN_PERIODS,
+) {
+  const n = Array.isArray(sigs) ? sigs.length : 0;
+  for (let k = 2; k <= maxPeriod; k++) {
+    const span = minPeriods * k;
+    if (n < span) continue;
+    let periodic = true;
+    for (let i = k; i < span; i++) {
+      if (sigs[n - span + i] !== sigs[n - span + i - k]) {
+        periodic = false;
+        break;
+      }
+    }
+    if (periodic) return k;
+  }
+  return 0;
+}
+
+const LOOP_STRIDE_NUDGE_TEXT =
+  'Your recent tool calls repeat in a fixed cycle (the same call(s) recurring ' +
+  'at a constant interval). The results will not change. Break the cycle: ' +
+  're-read the last tool result, take a DIFFERENT approach, or if the work is ' +
+  'done/blocked, stop calling tools and summarize.';
+
+const LOOP_ESCALATE_TEXT =
+  'Loop guard escalation: the same tool-call cycle persisted after the previous ' +
+  'warning. The sampling temperature has been raised to break the repetition. ' +
+  'Do NOT continue the cycle. If the work is done or blocked, stop calling tools ' +
+  'and summarize now.';
+
+/** Sampling temperature used for the escalated retry (second nudge). */
+function loopEscalationTemperature() {
+  const n = Number(process.env.BIZAGENT_AGENT_LOOP_ESCALATION_TEMP);
+  return Number.isFinite(n) && n > 0 ? n : 1.0;
+}
+
 program
   .name('bizagent-agent')
   .description('BizAgent OpenAI-compatible coding agent runtime')
@@ -206,7 +260,16 @@ function activeTools() {
   return mcpTools.length ? TOOLS.concat(mcpTools) : TOOLS;
 }
 
-module.exports = { extractReasoning, toolCallSignature, loopGuardThresholds, LOOP_NUDGE_TEXT };
+module.exports = {
+  extractReasoning,
+  toolCallSignature,
+  loopGuardThresholds,
+  loopEscalationTemperature,
+  periodicToolLoop,
+  LOOP_NUDGE_TEXT,
+  LOOP_STRIDE_NUDGE_TEXT,
+  LOOP_ESCALATE_TEXT,
+};
 
 if (require.main === module) {
   if (opts.listTools) {
@@ -291,9 +354,19 @@ if (require.main === module) {
       const loopGuard = loopGuardThresholds();
       let lastSignature = null;
       let identicalStreak = 0;
+      // Stride-aware guard state + nudge escalation ladder: nudge #1 repeats
+      // the warning text, nudge #2 raises the sampling temperature for the
+      // retry, nudge #3 forces a no-tools summary turn. A repeated identical
+      // nudge demonstrably fails to break temp-0.2 cycles (Mark/Sal, 2026-11-28).
+      const sigHistory = [];
+      let nudgeCount = 0;
+      let escalatedTemp = null;
+      let forceSummarize = false;
+      let guardNudgedThisResponse = false;
 
       while (iteration < MAX_ITERATIONS) {
         iteration += 1;
+        guardNudgedThisResponse = false;
         let completion;
         try {
           completion = await chatCompletion(
@@ -305,6 +378,9 @@ if (require.main === module) {
               thinking: String(
                 opts.thinking || process.env.BIZAGENT_AGENT_THINKING || '',
               ).trim(),
+              // Loop-guard escalation: explicit opts win over the per-provider
+              // sampling block (resolution order in client.js resolveSampling).
+              ...(escalatedTemp != null ? { temperature: escalatedTemp } : {}),
             },
           );
         } catch (err) {
@@ -359,7 +435,9 @@ if (require.main === module) {
           const args = parseToolArgs(toolCall);
           const name = toolCall.function && toolCall.function.name;
 
-          // Loop guard: track consecutive identical tool calls (name + args hash).
+          // Loop guard: (1) consecutive identical calls (period 1) and
+          // (2) periodic stride cycles (period 2..8, engine-mirrored). Both
+          // feed one escalation ladder — see sigHistory/nudgeCount above.
           const signature = toolCallSignature(name, args);
           if (signature === lastSignature) {
             identicalStreak += 1;
@@ -367,21 +445,57 @@ if (require.main === module) {
             lastSignature = signature;
             identicalStreak = 1;
           }
+          sigHistory.push(signature);
+
+          let guardAction = null;
+          let guardPeriod = 1;
           if (identicalStreak >= loopGuard.stop) {
+            guardAction = 'stop';
+          } else if (identicalStreak >= loopGuard.nudge) {
+            guardAction = nudgeCount === 0 ? 'nudge' : nudgeCount === 1 ? 'escalate' : 'stop';
+          }
+          if (!guardAction && !guardNudgedThisResponse) {
+            const period = periodicToolLoop(sigHistory);
+            if (period > 0) {
+              guardAction = nudgeCount === 0 ? 'nudge' : nudgeCount === 1 ? 'escalate' : 'stop';
+              guardPeriod = period;
+            }
+          }
+
+          if (guardAction === 'stop') {
             console.log(
-              `Loop guard: identical tool call repeated ${identicalStreak}x — ending tool loop`,
+              `Loop guard: tool-call loop persisted after ${nudgeCount} nudge(s)` +
+                (guardPeriod > 1 ? ` (period-${guardPeriod} cycle)` : '') +
+                ' — ending tool loop',
             );
+            forceSummarize = true;
             iteration = MAX_ITERATIONS; // fall through to the final-summary path
             break;
           }
-          if (identicalStreak >= loopGuard.nudge) {
+          if (guardAction === 'escalate') {
+            nudgeCount = 2;
+            escalatedTemp = loopEscalationTemperature();
             console.log(
-              `Loop guard: identical tool call repeated ${identicalStreak}x — nudging model`,
+              `Loop guard: cycle persisted after nudge` +
+                (guardPeriod > 1 ? ` (period-${guardPeriod})` : '') +
+                ` — escalating: temperature raised to ${escalatedTemp} for the retry`,
+            );
+            messages.push({ role: 'user', content: LOOP_ESCALATE_TEXT });
+            guardNudgedThisResponse = true;
+          } else if (guardAction === 'nudge') {
+            nudgeCount = 1;
+            console.log(
+              `Loop guard: ` +
+                (guardPeriod > 1
+                  ? `periodic tool-call cycle detected (period ${guardPeriod})`
+                  : `identical tool call repeated ${identicalStreak}x`) +
+                ' — nudging model',
             );
             messages.push({
               role: 'user',
-              content: LOOP_NUDGE_TEXT,
+              content: guardPeriod > 1 ? LOOP_STRIDE_NUDGE_TEXT : LOOP_NUDGE_TEXT,
             });
+            guardNudgedThisResponse = true;
           }
 
           if (args.__parse_error) {
@@ -479,21 +593,31 @@ if (require.main === module) {
       }
 
       if (iteration >= MAX_ITERATIONS) {
-        console.error(
-          `Warning: stopped after ${MAX_ITERATIONS} tool iterations (set BIZAGENT_AGENT_MAX_ITERATIONS to raise)`,
-        );
-        // One last chance for a text summary without tools
+        if (forceSummarize) {
+          console.error('Warning: loop guard ended the tool loop — forcing a no-tools summary');
+        } else {
+          console.error(
+            `Warning: stopped after ${MAX_ITERATIONS} tool iterations (set BIZAGENT_AGENT_MAX_ITERATIONS to raise)`,
+          );
+        }
+        // One last chance for a text summary without tools. No explicit
+        // temperature: the per-provider sampling block applies (the old
+        // hardcoded 0.2 kept the summary in the very regime that caused the
+        // loop). An escalated guard raises it further.
         try {
           messages.push({
             role: 'user',
-            content:
-              'You hit the tool iteration limit. Stop using tools. Summarize what you completed, what is left, and any blockers.',
+            content: forceSummarize
+              ? 'Loop guard: the tool loop was ended after repeated loop-guard escalations. Stop using tools. Summarize what you completed, what is left, and any blockers.'
+              : 'You hit the tool iteration limit. Stop using tools. Summarize what you completed, what is left, and any blockers.',
           });
-          const final = await client.chat.completions.create({
-            model: resolved.model,
-            messages: sanitizeMessages(messages),
-            temperature: 0.2,
-          });
+          const final = await chatCompletion(
+            client,
+            resolved.model,
+            messages,
+            undefined,
+            escalatedTemp != null ? { temperature: escalatedTemp } : {},
+          );
           const text =
             final.choices &&
             final.choices[0] &&
