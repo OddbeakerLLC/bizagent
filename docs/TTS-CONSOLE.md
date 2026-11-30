@@ -88,7 +88,7 @@ oddbeaker-tts itself also honors `ODDBEAKER_TTS_HOST`, `ODDBEAKER_TTS_PORT`, `OD
 | `GET` | `/api/tts/health` | `{ available, url, engine_loaded, ... }` — never 5xx solely because upstream is down |
 | `POST` | `/api/tts/synthesize` | Body `{ text, voice?, speed?, raw? }` → `{ audio_url, duration_ms, text_spoken, ... }` |
 | `POST` | `/api/tts/normalize` | Body `{ text, provider?, model? }` → `{ text }` — AI spoken-form rewrite (Library Listen); LLM-backed, 20 s timeout, FIFO cache; failure → caller falls back to raw text |
-| `POST` | `/api/tts/summarize` | Body `{ text }` → `{ summary }` — tts-summarizer sidecar condensation of fence-less hub replies (35 s timeout); any failure → `{ summary: null }`, console speaks its inline fallback |
+| `POST` | `/api/tts/summarize` | Body `{ text }` → `{ summary }` — tts-summarizer sidecar proxy (35 s timeout); any failure → `{ summary: null }`. Retired from the console reply path (2026-11-30); kept for the standalone sidecar |
 | `GET` | `/api/tts/audio/<file>.wav` | Proxied WAV from oddbeaker-tts cache |
 
 `audio_url` is rewritten to the control-plane path so the browser never talks to :9201 directly.
@@ -111,6 +111,7 @@ oddbeaker-tts itself also honors `ODDBEAKER_TTS_HOST`, `ODDBEAKER_TTS_PORT`, `OD
   - Light scrub of markdown/noise (fences, tables, filenames, SHAs, backticks) **inside** those sentences is OK; paths are spoken, not dropped; each grammatical sentence stays whole.
   - Sentence boundary = real `.` `!` `?` end (no em-dash / word-count / char-budget cuts for the spoken unit).
 - No usable summary → minimal fallback *“Reply ready — see the console.”* (never dumps full text, never a partial sentence). Short one-liners / yes-no / “on it” acks may stay on that minimal path — do not invent a summary. Toggle confirmation still uses `raw: true` (“Text to speech on.”).
+- **AI spoken-form normalization (2026-11-30).** Summary-bubble text (fence body, TLDR block, or inline lead sentences) goes through the same normalization layer as Library Listen (`POST /api/tts/normalize`) before synthesis — decimals, numbers-with-units, slash pairs, paths, clock times are read as spoken form. Plain prose with no digits/symbols skips the LLM (zero added latency); any failure speaks the un-normalized summary — normalization never blocks or degrades speech. The tts-summarizer sidecar is no longer called from this path (its proxy route remains for the standalone sidecar).
 - Client helpers: `extractTtsSummaryTag` (```tts fence + legacy tag) + `extractLabeledTldr` + `buildSpokenSummary` + `ensureSpokenSentence` (hub replies) + retained `buildSpokenText` / `cleanLineForSpeech` (lighter Jobe-style path kept for non-summary callers). `clipSpokenHeadline` removed.
 - **Tilde approximations (speak string only):** `~280` / `~ 280` → “about 280”; `10~20` → “10 to 20”. Applied in `scrubDenseSpeechTokens` (before path/punct wipe) and again in `pronounceForSpeech`. Home paths still require `~/…`. On-screen markdown still shows `~`.
 - **Slash-separated alternatives (speak string only):** `keep/delete` → “keep or delete” (also `and/or` → “and or”). Applied in `scrubDenseSpeechTokens` (before path/punct wipe) and again in `pronounceForSpeech`. Guarded so multi-segment paths (`/a/b`, `a/b/c`, `~/x`) still hit the path wipe. On-screen markdown still shows the slash.

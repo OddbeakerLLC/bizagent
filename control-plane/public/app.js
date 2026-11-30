@@ -2516,13 +2516,13 @@ function speakViaBrowserTts(spokenText, gen) {
  *   raw=true skips preprocess (confirmation phrases).
  *   summary=true (hub replies) speaks ```tts fence contents when present
  *   (legacy <tts-summary> still accepted), else a leading labeled TLDR
- *   (entire block, label not spoken), else — fence-less replies only — the
- *   two-sentence summary from the local tts-summarizer sidecar via
- *   POST /api/tts/summarize (hub dispatch 2026-11-28), falling back to the
- *   first two complete lead sentences on any failure — never a mid-sentence
- *   clip and never the full multi-paragraph body. Short single-sentence acks
- *   stay one sentence. On summary failure uses TTS_REPLY_FALLBACK (or silence
- *   if even that is empty) — never dumps the full reply.
+ *   (entire block, label not spoken), else the first two complete lead
+ *   sentences — never a mid-sentence clip and never the full multi-paragraph
+ *   body. Short single-sentence acks stay one sentence. Summary text is
+ *   normalized through the hub's AI spoken-form layer (/api/tts/normalize,
+ *   same as Library Listen) before synthesis; no summarizer sidecar is
+ *   called. On summary failure uses TTS_REPLY_FALLBACK (or silence if even
+ *   that is empty) — never dumps the full reply.
  * @returns {boolean} true if a speak attempt was started (may finish async)
  */
 function speakTtsText(text, opts) {
@@ -2533,35 +2533,29 @@ function speakTtsText(text, opts) {
   if (opts && opts.raw) {
     spokenText = String(text || '').trim();
   } else if (opts && opts.summary) {
-    // Agent-authored markers stay primary and never pay the sidecar round-trip.
-    let marker = null;
+    // Hub-written summary bubbles only (hub dispatch 2026-11-30 retired the
+    // tts-summarizer sidecar from this path): agent-authored ```tts fence /
+    // labeled TLDR stay primary; fence-less replies use the inline
+    // two-sentence lead summary — no sidecar round-trip anywhere.
+    let summaryText = null;
     try {
-      marker = extractTtsSummaryTag(text) || extractLabeledTldr(text);
+      summaryText = extractTtsSummaryTag(text) || extractLabeledTldr(text);
     } catch (err) {
       logTtsDebug('summary failed', String(err && err.message || err));
     }
-    if (marker) {
-      spokenText = marker;
-    } else {
-      // Fence-less hub reply: ask the tts-summarizer sidecar for a clean
-      // two-sentence summary. The inline fallback is computed up front and
-      // stays byte-for-byte the pre-sidecar behavior on any failure
-      // (non-200, timeout, network) — the sidecar can never degrade speech.
-      let inline = null;
+    if (!summaryText) {
       try {
-        inline = buildSpokenSummary(text);
+        summaryText = buildSpokenSummary(text);
       } catch (err) {
         logTtsDebug('summary failed', String(err && err.message || err));
       }
-      const fallbackText = inline || TTS_REPLY_FALLBACK;
-      // Stop prior speech now (instant Stop semantics); the resolved summary
-      // only speaks if this generation is still current when the call lands.
-      stopTtsSpeech();
-      preGen = ttsPlayGen;
-      pendingSummary = fetchHubTtsSummary(text)
-        .then((summary) => (summary && summary.trim()) || fallbackText)
-        .catch(() => fallbackText);
     }
+    const fallbackText = summaryText || TTS_REPLY_FALLBACK;
+    // Stop prior speech now (instant Stop semantics); the normalized summary
+    // only speaks if this generation is still current when it lands.
+    stopTtsSpeech();
+    preGen = ttsPlayGen;
+    pendingSummary = normalizeSummarySpeech(fallbackText);
   } else {
     spokenText = buildSpokenText(text);
   }
@@ -2576,8 +2570,9 @@ function speakTtsText(text, opts) {
 
 /**
  * Shared tail of the speak pipeline: pronounce → generation check →
- * server/browser synthesis. preGen is set only for the async sidecar-summary
- * path, where prior speech was already stopped before the fetch began.
+ * server/browser synthesis. preGen is set only for the async summary path
+ * (hub-written summary normalized via /api/tts/normalize before speaking),
+ * where prior speech was already stopped before the await began.
  */
 function speakResolvedTtsText(spokenText, opts, preGen) {
   if (!ttsEnabled) return false;
@@ -2683,33 +2678,44 @@ function speakHubReply(text) {
 }
 
 /**
- * Two-sentence spoken summary from the local tts-summarizer sidecar via the
- * control-plane proxy (hub dispatch 2026-11-28). Used ONLY for fence-less hub
- * replies — an agent-authored ```tts fence / labeled TLDR always wins and
- * never pays the round-trip. Resolves null on ANY non-200 / network failure;
- * the caller then uses the existing inline fallback unchanged.
+ * AI spoken-form normalization for summary speech (hub dispatch 2026-11-30):
+ * summary-bubble text goes through the same normalization layer the Library
+ * Listen pipeline uses (POST /api/tts/normalize — the hub LLM rewrites
+ * symbol-heavy / numeric prose into spoken form) before synthesis. Cheap
+ * pre-filter: text with no digits and no symbol-prone tokens skips the LLM
+ * entirely (zero added latency for plain prose). Any failure returns the
+ * un-normalized text — normalization can never block or degrade the speak
+ * path. (The tts-summarizer sidecar is no longer called from this path; its
+ * sidecar proxy route remains for the standalone sidecar.)
  */
-async function fetchHubTtsSummary(text) {
+const TTS_NORMALIZE_TOKEN_RE = /[\d\/&%@#+=<>|\\*~^$[\]{}]/;
+
+async function normalizeSummarySpeech(text) {
+  const source = String(text || '');
+  if (!TTS_NORMALIZE_TOKEN_RE.test(source)) return source;
   const t0 = Date.now();
   try {
-    const res = await fetch('/api/tts/summarize', {
+    const res = await fetch('/api/tts/normalize', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: String(text || '') }),
+      body: JSON.stringify({ text: source }),
     });
     if (!res.ok) {
-      logTtsDebug('summarize HTTP ' + res.status);
-      return null;
+      logTtsDebug('normalize HTTP ' + res.status);
+      return source;
     }
     const data = await res.json().catch(() => null);
-    const summary = data && typeof data.summary === 'string' ? data.summary.trim() : '';
-    if (!summary) logTtsDebug('summarize returned no summary');
-    else logTtsDebug('summarize used', { ms: Date.now() - t0, chars: summary.length });
-    return summary || null;
+    const out = data && typeof data.normalized === 'string' ? data.normalized.trim() : '';
+    if (!out) {
+      logTtsDebug('normalize returned no text');
+      return source;
+    }
+    logTtsDebug('normalize used', { ms: Date.now() - t0, chars: out.length });
+    return out;
   } catch (err) {
-    logTtsDebug('summarize failed', String(err && err.message || err));
-    return null;
+    logTtsDebug('normalize failed', String(err && err.message || err));
+    return source;
   }
 }
 

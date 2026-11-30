@@ -2962,11 +2962,11 @@ NODE
     fail "tts-normalize spoken-form rules / pre-filter checks failed"
   fi
 
-  # tts-summarizer sidecar wiring (hub dispatch 2026-11-28): the hub calls the
-  # local sidecar (default 127.0.0.1:9203) for a two-sentence spoken summary of
-  # fence-less hub replies. The lib NEVER throws — any non-200/timeout/network
-  # condition resolves { summary: null } (the fallback signal) so the client
-  # speak path falls back to its inline summary and is never blocked.
+  # tts-summarizer sidecar (hub dispatch 2026-11-28, retired from the reply
+  # path 2026-11-30): the /api/tts/summarize proxy route + lib remain for the
+  # standalone sidecar, but the console speak path must NOT call it — summary
+  # bubbles are hub-written (```tts fence / TLDR / inline lead) and go through
+  # the AI spoken-form normalizer (/api/tts/normalize) instead.
   grep -q '/api/tts/summarize' "$ROOT/control-plane/server.js" \
     || fail "server missing /api/tts/summarize route"
   [ -f "$ROOT/control-plane/lib/tts-summarize.js" ] \
@@ -2979,8 +2979,14 @@ NODE
     || fail "tts-summarize lib ignores BIZAGENT_TTS_SUMMARIZER_TIMEOUT_MS"
   grep -q 'AbortSignal.timeout' "$ROOT/control-plane/lib/tts-summarize.js" \
     || fail "tts-summarize lib has no hard timeout (speak path could hang)"
-  grep -q '/api/tts/summarize' "$ROOT/control-plane/public/app.js" \
-    || fail "client speak path never calls /api/tts/summarize"
+  if grep -q '/api/tts/summarize' "$ROOT/control-plane/public/app.js" \
+    || grep -q 'fetchHubTtsSummary' "$ROOT/control-plane/public/app.js"; then
+    fail "client speak path still references the summarizer sidecar"
+  fi
+  grep -q '/api/tts/normalize' "$ROOT/control-plane/public/app.js" \
+    || fail "client summary path never calls /api/tts/normalize"
+  grep -q 'normalizeSummarySpeech' "$ROOT/control-plane/public/app.js" \
+    || fail "client summary path missing normalizeSummarySpeech"
   if ! node - "$ROOT" <<'NODE'
 const root = process.argv[2];
 const http = require('http');
@@ -3341,10 +3347,11 @@ NODE
     fail "beakernet catalog-proxy checks failed"
   fi
 
-  # Client speak path (hub dispatch 2026-11-28): agent-authored ```tts fence /
-  # labeled TLDR stay primary and never call the sidecar route; only fence-less
-  # hub replies pay the round-trip; any non-200/network failure speaks the
-  # existing inline fallback byte-for-byte.
+  # Client speak path (hub dispatch 2026-11-30): summary bubbles are
+  # hub-written — ```tts fence / labeled TLDR / inline two-sentence lead — and
+  # the summarizer sidecar route is never called; summary text is normalized
+  # through /api/tts/normalize (pre-filtered: plain prose skips the LLM) with
+  # the raw summary spoken unchanged on any normalize failure.
   if ! node - "$ROOT" <<'NODE'
 const root = process.argv[2];
 const fs = require('fs');
@@ -3382,18 +3389,22 @@ vm.runInContext(src, sandbox);
 // play generation mid-test and cancel the speak under test. Neutralize it.
 sandbox.setAuthenticated = noop;
 
-const state = { summarizeStatus: 200, summarizeBody: { summary: '' }, summarizeCalls: 0, summarizeLastText: '', spoken: [] };
+const state = { normalizeStatus: 200, normalizeBody: { normalized: '' }, normalizeCalls: 0, normalizeLastText: '', summarizeCalls: 0, spoken: [] };
 sandbox.probeTtsServer = async () => {};
 sandbox.speakViaServerTts = async (spoken) => { state.spoken.push(spoken); return true; };
 sandbox.fetch = async (url, opts) => {
   if (url === '/api/tts/summarize') {
     state.summarizeCalls += 1;
-    state.summarizeLastText = JSON.parse((opts && opts.body) || '{}').text;
-    if (state.summarizeStatus === 'hang') return new Promise(() => {});
+    throw new Error('sidecar route must not be called');
+  }
+  if (url === '/api/tts/normalize') {
+    state.normalizeCalls += 1;
+    state.normalizeLastText = JSON.parse((opts && opts.body) || '{}').text;
+    if (state.normalizeStatus === 'throw') throw new Error('connection refused');
     return {
-      ok: state.summarizeStatus === 200,
-      status: state.summarizeStatus,
-      json: async () => state.summarizeBody,
+      ok: state.normalizeStatus === 200,
+      status: state.normalizeStatus,
+      json: async () => state.normalizeBody,
     };
   }
   throw new Error(`unexpected fetch ${url}`);
@@ -3401,52 +3412,70 @@ sandbox.fetch = async (url, opts) => {
 const tick = () => new Promise((r) => setTimeout(r, 30));
 sandbox.__speak = (text) => sandbox.speakTtsText(text, { summary: true });
 
-const fenced = 'Before prose.\n\n```tts\nFenced summary sentence.\n```\n\nMore prose.';
-const tldr = 'TLDR: Labeled summary sentence.\n\nFull answer follows.';
+const fenced = 'Before prose.\n\n```tts\nFenced summary covers 1.75 GB total.\n```\n\nMore prose.';
+const tldr = 'TLDR: Labeled summary covers 2.4 TB.\n\nFull answer follows.';
 const plain = 'The migration tool exports a full state archive. It restores into a new hub root and rebinds paths. Tables and code blocks follow.';
+const numeric = 'The archive is 1.75 GB total. It restores into a new hub root and rebinds paths. Tables and code blocks follow.';
 
 (async () => {
   sandbox.setTtsEnabled(true);
 
-  // Fence present: spoken verbatim (cleaned), zero sidecar calls.
-  state.summarizeCalls = 0; state.spoken = [];
+  // Fence present: hub-written text normalized, then spoken; zero sidecar calls.
+  state.normalizeStatus = 200;
+  state.normalizeBody = { normalized: 'Fenced summary covers one point seven five gigabytes total.' };
+  state.normalizeCalls = 0; state.summarizeCalls = 0; state.spoken = [];
   if (sandbox.__speak(fenced) !== true) throw new Error('fenced speak not started');
   await tick();
   if (state.summarizeCalls !== 0) throw new Error('fenced reply must not call the sidecar route');
-  if (!/Fenced summary sentence/.test(state.spoken[0] || '')) throw new Error(`fence body not spoken: ${state.spoken[0]}`);
+  if (state.normalizeCalls !== 1) throw new Error(`fenced reply must normalize once, got ${state.normalizeCalls}`);
+  if (!/1\.75 GB/.test(state.normalizeLastText || '')) throw new Error(`fence body not normalized: ${state.normalizeLastText}`);
+  const fencedSpoken = sandbox.pronounceForSpeech(state.normalizeBody.normalized);
+  if (state.spoken[0] !== fencedSpoken) throw new Error(`normalized fence not spoken:\n got: ${state.spoken[0]}\nwant: ${fencedSpoken}`);
 
-  // Labeled TLDR present: primary, zero sidecar calls.
-  state.summarizeCalls = 0; state.spoken = [];
+  // Labeled TLDR present: primary, normalized, zero sidecar calls.
+  state.normalizeCalls = 0; state.summarizeCalls = 0; state.spoken = [];
   sandbox.__speak(tldr);
   await tick();
   if (state.summarizeCalls !== 0) throw new Error('TLDR reply must not call the sidecar route');
-  if (!/Labeled summary sentence/.test(state.spoken[0] || '')) throw new Error(`TLDR not spoken: ${state.spoken[0]}`);
+  if (state.normalizeCalls !== 1) throw new Error(`TLDR reply must normalize once, got ${state.normalizeCalls}`);
+  if (!/Labeled summary covers/.test(state.normalizeLastText || '')) throw new Error(`TLDR not normalized: ${state.normalizeLastText}`);
 
-  // Fence-less + sidecar 200: sidecar summary is spoken.
-  state.summarizeStatus = 200;
-  state.summarizeBody = { summary: 'Sidecar sentence one. Sidecar sentence two.' };
-  state.summarizeCalls = 0; state.spoken = [];
+  // Fence-less, plain prose: inline two-sentence summary; the pre-filter skips
+  // the normalizer (zero LLM calls) — the pre-sidecar behavior byte-for-byte.
+  state.normalizeCalls = 0; state.summarizeCalls = 0; state.spoken = [];
   sandbox.__speak(plain);
   await tick();
-  if (state.summarizeCalls !== 1) throw new Error('fence-less reply must call the sidecar route once');
-  if (state.spoken[0] !== 'Sidecar sentence one. Sidecar sentence two.') throw new Error(`sidecar summary not spoken: ${state.spoken[0]}`);
-
-  // Fence-less + sidecar 503: inline fallback, byte-for-byte unchanged.
-  state.summarizeStatus = 503;
-  state.summarizeCalls = 0; state.spoken = [];
-  sandbox.__speak(plain);
-  await tick();
-  if (state.summarizeCalls !== 1) throw new Error('503 path must still have called the route');
+  if (state.summarizeCalls !== 0) throw new Error('fence-less reply must not call the sidecar route');
+  if (state.normalizeCalls !== 0) throw new Error('plain-prose summary must skip the normalizer');
   const inline = sandbox.pronounceForSpeech(sandbox.buildSpokenSummary(plain));
-  if (!inline || state.spoken[0] !== inline) throw new Error(`503 fallback differs from inline summary:\n got: ${state.spoken[0]}\nwant: ${inline}`);
+  if (!inline || state.spoken[0] !== inline) throw new Error(`inline summary differs:\n got: ${state.spoken[0]}\nwant: ${inline}`);
 
-  // Fence-less + network failure: same inline fallback.
-  state.summarizeStatus = 'throw';
-  sandbox.fetch = async () => { throw new Error('connection refused'); };
-  state.spoken = [];
-  sandbox.__speak(plain);
+  // Fence-less with numeric tokens: the inline summary goes through the normalizer.
+  state.normalizeBody = { normalized: 'The archive is one point seven five gigabytes total. It restores into a new hub root.' };
+  state.normalizeCalls = 0; state.summarizeCalls = 0; state.spoken = [];
+  sandbox.__speak(numeric);
   await tick();
-  if (state.spoken[0] !== inline) throw new Error(`network-failure fallback differs from inline summary: ${state.spoken[0]}`);
+  if (state.summarizeCalls !== 0) throw new Error('numeric reply must not call the sidecar route');
+  if (state.normalizeCalls !== 1) throw new Error(`numeric summary must normalize once, got ${state.normalizeCalls}`);
+  const numericSpoken = sandbox.pronounceForSpeech(state.normalizeBody.normalized);
+  if (state.spoken[0] !== numericSpoken) throw new Error(`normalized summary not spoken:\n got: ${state.spoken[0]}\nwant: ${numericSpoken}`);
+
+  // Normalizer 503: raw inline summary spoken, byte-for-byte unchanged.
+  state.normalizeStatus = 503;
+  state.normalizeCalls = 0; state.spoken = [];
+  sandbox.__speak(numeric);
+  await tick();
+  if (state.normalizeCalls !== 1) throw new Error('503 path must still have attempted normalization');
+  const rawNumeric = sandbox.pronounceForSpeech(sandbox.buildSpokenSummary(numeric));
+  if (!rawNumeric || state.spoken[0] !== rawNumeric) throw new Error(`503 fallback differs from raw summary:\n got: ${state.spoken[0]}\nwant: ${rawNumeric}`);
+
+  // Normalizer network failure: same raw fallback; sidecar never called.
+  state.normalizeStatus = 'throw';
+  state.spoken = [];
+  sandbox.__speak(numeric);
+  await tick();
+  if (state.spoken[0] !== rawNumeric) throw new Error(`network-failure fallback differs from raw summary: ${state.spoken[0]}`);
+  if (state.summarizeCalls !== 0) throw new Error('sidecar route must never be called');
 
   console.log('ok');
   process.exit(0);
