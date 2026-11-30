@@ -302,6 +302,11 @@ function requireAuth(config, req, res) {
 
 const { providerEntries, resolveProviderName, getRuntimeDef } = require("./lib/cli-config");
 const { listProviderModels, providerHasApiKey } = require("./lib/provider-models");
+const {
+  fetchBeakernetCatalog,
+  selectBeakernetModel,
+  validIdsFrom,
+} = require("./lib/catalog-proxy");
 
 function listCliNames(cliJson) {
   return Object.keys(providerEntries(cliJson));
@@ -1866,6 +1871,77 @@ async function handleApi(config, req, res) {
       provider,
     });
     return send(res, 200, result);
+  }
+
+  // --- Console BeakerNet catalog proxy → local :8901 engine ---
+  // Plug-and-play model selection (engine commit ce12d91): the browser cannot
+  // reach the engine's loopback port, so catalog read + synchronous select are
+  // proxied here (same pattern as the STT/TTS proxies). Select is synchronous
+  // and can take ~4-5 min on a 27B cold load — generous timeout, engine-side
+  // load/rollback/VRAM handling; errors map 1:1 onto the engine's contract.
+  if (url.pathname === "/api/beakernet/catalog" && req.method === "GET") {
+    try {
+      const catalog = await fetchBeakernetCatalog({ cliJson: config._cliJson });
+      return send(res, 200, { ok: true, catalog });
+    } catch (err) {
+      logEvent(config.hub, {
+        event: "beakernet_catalog",
+        status: "warn",
+        reason: err.message || "catalog unavailable",
+      });
+      return send(res, 502, {
+        ok: false,
+        error: err.message || "BeakerNet catalog unavailable",
+        code: err.code || "engine_unreachable",
+      });
+    }
+  }
+
+  if (url.pathname === "/api/beakernet/catalog/select" && req.method === "POST") {
+    try {
+      const body = await parseBody(req);
+      const id = String((body && body.id) || "").trim();
+      if (!id) return send(res, 400, { ok: false, error: "model id is required" });
+      const started = Date.now();
+      const result = await selectBeakernetModel({ cliJson: config._cliJson, id });
+      logEvent(config.hub, {
+        event: "beakernet_catalog_select",
+        status: "info",
+        model: id,
+        duration_ms: Date.now() - started,
+      });
+      return send(res, 200, { ok: true, ...result });
+    } catch (err) {
+      if (err.status === 400) {
+        return send(res, 400, { ok: false, error: err.message });
+      }
+      const validIds = validIdsFrom(err.body);
+      const detail = validIds.length
+        ? `${err.message} — valid models: ${validIds.join(", ")}`
+        : err.message || "model switch failed";
+      logEvent(config.hub, {
+        event: "beakernet_catalog_select",
+        status: "warn",
+        reason: detail,
+        code: err.code || "select_failed",
+      });
+      const payload = {
+        ok: false,
+        error: detail,
+        code: err.code || "select_failed",
+      };
+      if (validIds.length) payload.valid_ids = validIds;
+      if (err.code === "failed_after_rollback") {
+        payload.retryable = true;
+        payload.error = `${detail} The previous model is still serving — retry when ready.`;
+      }
+      if (err.code === "engine_unreachable") payload.retryable = true;
+      const httpStatus =
+        err.status === 404 || err.status === 409 || err.status === 503
+          ? err.status
+          : 502;
+      return send(res, httpStatus, payload);
+    }
   }
 
   // Update agent provider/model in registry.json

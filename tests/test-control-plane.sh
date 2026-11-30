@@ -3187,6 +3187,160 @@ NODE
     fail "tts-summarizer logging checks failed"
   fi
 
+  # BeakerNet model-catalog proxy (hub dispatch 2026-11-30): the console
+  # dropdown reads GET /v1/catalog and switches models via the synchronous
+  # POST /v1/catalog/select on the :8901 engine (27B cold load ~4-5 min →
+  # generous select timeout, 503 treated as retryable). Both calls are
+  # proxied server-side (loopback engine, same pattern as STT/TTS); engine
+  # error semantics pass through: 404 model_not_found (valid ids surfaced),
+  # 409 pack missing, 503 failed-after-rollback (previous model still serving).
+  grep -q '/api/beakernet/catalog' "$ROOT/control-plane/server.js" \
+    || fail "server missing /api/beakernet/catalog route"
+  [ -f "$ROOT/control-plane/lib/catalog-proxy.js" ] \
+    || fail "missing control-plane/lib/catalog-proxy.js"
+  grep -q 'BIZAGENT_BEAKERNET_URL' "$ROOT/control-plane/lib/catalog-proxy.js" \
+    || fail "catalog-proxy lib ignores BIZAGENT_BEAKERNET_URL"
+  grep -q 'BIZAGENT_BEAKERNET_SELECT_TIMEOUT_MS' "$ROOT/control-plane/lib/catalog-proxy.js" \
+    || fail "catalog-proxy lib ignores BIZAGENT_BEAKERNET_SELECT_TIMEOUT_MS"
+  grep -q '/api/beakernet/catalog/select' "$ROOT/control-plane/public/app.js" \
+    || fail "client save path never calls /api/beakernet/catalog/select"
+  grep -q 'fillCatalogSelect' "$ROOT/control-plane/public/app.js" \
+    || fail "client has no catalog dropdown renderer"
+  grep -q 'available === false' "$ROOT/control-plane/public/app.js" \
+    || fail "catalog dropdown does not disable unavailable models"
+  if ! node - "$ROOT" <<'NODE'
+const root = process.argv[2];
+const http = require('http');
+const lib = require(`${root}/control-plane/lib/catalog-proxy`);
+
+function startMock(handler) {
+  return new Promise((resolve) => {
+    const server = http.createServer(handler);
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+const cliJsonFor = (port) => ({ beakernet: { baseURL: `http://127.0.0.1:${port}/v1` } });
+
+(async () => {
+  // engineBaseUrl: cli.json baseURL with the /v1 suffix stripped; env wins.
+  delete process.env.BIZAGENT_BEAKERNET_URL;
+  if (lib.engineBaseUrl(cliJsonFor(8901)) !== 'http://127.0.0.1:8901') {
+    throw new Error('engineBaseUrl did not strip the /v1 suffix');
+  }
+  process.env.BIZAGENT_BEAKERNET_URL = 'http://127.0.0.1:9999';
+  if (lib.engineBaseUrl(cliJsonFor(8901)) !== 'http://127.0.0.1:9999') {
+    throw new Error('BIZAGENT_BEAKERNET_URL override ignored');
+  }
+  process.env.BIZAGENT_BEAKERNET_URL = 'not-a-url';
+  let threw = false;
+  try { lib.engineBaseUrl(cliJsonFor(8901)); } catch (_e) { threw = true; }
+  if (!threw) throw new Error('non-http BIZAGENT_BEAKERNET_URL must throw');
+  delete process.env.BIZAGENT_BEAKERNET_URL;
+
+  // Catalog GET: passthrough of the engine's list shape.
+  const catalogBody = {
+    object: 'list',
+    selected: 'prism-bonsai-27b-ternary-head',
+    data: [
+      { id: 'prism-bonsai-27b-ternary-head', display_name: 'Prism Bonsai 27B', description: 'flagship', backend: 'llama.cpp', vram_gib: 20, caveats: ['slow cold load'], available: true, loaded: true, selected: true },
+      { id: 'prism-bonsai-7b', display_name: 'Prism Bonsai 7B', description: 'fast', caveats: [], available: false, loaded: false, selected: false },
+    ],
+  };
+  let server = await startMock((req, res) => {
+    if (req.url === '/v1/catalog') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(catalogBody));
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  let r = await lib.fetchBeakernetCatalog({ cliJson: cliJsonFor(server.address().port) });
+  if (!r || r.selected !== 'prism-bonsai-27b-ternary-head' || r.data.length !== 2) {
+    throw new Error(`catalog passthrough failed: ${JSON.stringify(r)}`);
+  }
+  server.close();
+
+  // Select 200: synchronous ok body passes through.
+  server = await startMock((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body || '{}');
+      if (parsed.id !== 'prism-bonsai-7b') { res.writeHead(404); res.end('{}'); return; }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, id: parsed.id, backend: 'llama.cpp', loaded: true, persisted: true }));
+    });
+  });
+  r = await lib.selectBeakernetModel({ cliJson: cliJsonFor(server.address().port), id: 'prism-bonsai-7b' });
+  if (!r || r.ok !== true || r.persisted !== true) throw new Error(`select 200 passthrough failed: ${JSON.stringify(r)}`);
+  server.close();
+
+  // Select 404 model_not_found: valid ids surfaced for the dropdown message.
+  server = await startMock((req, res) => {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'model_not_found', valid_ids: ['prism-bonsai-27b-ternary-head', 'prism-bonsai-7b'] }));
+  });
+  threw = false;
+  try {
+    await lib.selectBeakernetModel({ cliJson: cliJsonFor(server.address().port), id: 'nope' });
+  } catch (err) {
+    threw = true;
+    if (err.status !== 404 || err.code !== 'model_not_found') throw new Error(`404 misclassified: ${err.code}`);
+    const ids = lib.validIdsFrom(err.body);
+    if (ids.length !== 2 || ids[0] !== 'prism-bonsai-27b-ternary-head') throw new Error(`valid ids not surfaced: ${ids}`);
+  }
+  if (!threw) throw new Error('404 select must throw');
+  server.close();
+
+  // Select 409 pack missing / 503 failed-after-rollback (retryable).
+  server = await startMock((req, res) => {
+    res.writeHead(409, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'pack missing on disk' }));
+  });
+  threw = false;
+  try { await lib.selectBeakernetModel({ cliJson: cliJsonFor(server.address().port), id: 'x' }); }
+  catch (err) { threw = true; if (err.code !== 'pack_missing') throw new Error(`409 misclassified: ${err.code}`); }
+  if (!threw) throw new Error('409 select must throw');
+  server.close();
+
+  server = await startMock((req, res) => {
+    res.writeHead(503, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'failed-after-rollback' }));
+  });
+  threw = false;
+  try { await lib.selectBeakernetModel({ cliJson: cliJsonFor(server.address().port), id: 'x' }); }
+  catch (err) { threw = true; if (err.code !== 'failed_after_rollback') throw new Error(`503 misclassified: ${err.code}`); }
+  if (!threw) throw new Error('503 select must throw');
+  server.close();
+
+  // Connection refused → engine_unreachable (route answers 502 retryable).
+  threw = false;
+  try { await lib.selectBeakernetModel({ cliJson: cliJsonFor(1), id: 'x' }); }
+  catch (err) { threw = true; if (err.code !== 'engine_unreachable') throw new Error(`unreachable misclassified: ${err.code}`); }
+  if (!threw) throw new Error('unreachable select must throw');
+
+  // Hanging engine + short env timeout → engine_unreachable promptly.
+  server = await startMock(() => { /* never respond */ });
+  process.env.BIZAGENT_BEAKERNET_SELECT_TIMEOUT_MS = '1000';
+  const t0 = Date.now();
+  threw = false;
+  try { await lib.selectBeakernetModel({ cliJson: cliJsonFor(server.address().port), id: 'x' }); }
+  catch (err) { threw = true; if (err.code !== 'engine_unreachable') throw new Error(`timeout misclassified: ${err.code}`); }
+  const elapsed = Date.now() - t0;
+  delete process.env.BIZAGENT_BEAKERNET_SELECT_TIMEOUT_MS;
+  if (!threw) throw new Error('hanging engine select must throw');
+  if (elapsed >= 10000) throw new Error(`select timeout not honored: ${elapsed}ms`);
+  server.close();
+
+  console.log('ok');
+  process.exit(0);
+})().catch((err) => { console.error(err); process.exit(178); });
+NODE
+  then
+    fail "beakernet catalog-proxy checks failed"
+  fi
+
   # Client speak path (hub dispatch 2026-11-28): agent-authored ```tts fence /
   # labeled TLDR stay primary and never call the sidecar route; only fence-less
   # hub replies pay the round-trip; any non-200/network failure speaks the

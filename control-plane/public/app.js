@@ -261,6 +261,85 @@ async function fetchProviderModels(provider, force = false) {
   return payload;
 }
 
+// BeakerNet plug-and-play catalog (engine commit ce12d91): the :8901 engine
+// exposes GET /v1/catalog (richer than /v1/models — availability, caveats,
+// the currently-selected entry) and POST /v1/catalog/select (synchronous
+// switch; a 27B cold load takes ~4-5 min). Both are proxied through the
+// control plane because the engine is loopback-only. The agent-config modal
+// prefers the catalog for the beakernet provider and falls back to the
+// generic provider-models path when the engine does not answer.
+let beakernetCatalog = null; // last successful /api/beakernet/catalog body
+
+async function fetchBeakernetCatalog() {
+  const data = await api('/api/beakernet/catalog');
+  if (data && data.catalog) beakernetCatalog = data.catalog;
+  return data;
+}
+
+function catalogOptionLabel(item) {
+  let label = (item && (item.display_name || item.id)) || '';
+  const desc = String((item && item.description) || '').trim();
+  if (desc) label += ' — ' + desc;
+  const caveats = item && Array.isArray(item.caveats) ? item.caveats.filter(Boolean) : [];
+  if (caveats.length) label += ' ⚠ ' + caveats.join(' · ');
+  if (item && item.available === false) label += ' (unavailable)';
+  return label;
+}
+
+function showCatalogCaveats(select) {
+  const status = document.getElementById('modalStatus');
+  if (!status) return;
+  const opt = select && select.selectedOptions && select.selectedOptions[0];
+  const caveats = opt && opt.dataset && opt.dataset.caveats ? JSON.parse(opt.dataset.caveats) : [];
+  if (caveats.length) {
+    status.hidden = false;
+    status.textContent = '⚠ ' + caveats.join(' · ');
+    status.dataset.kind = 'warn';
+  } else if (status.dataset.kind === 'warn' && status.textContent.startsWith('⚠')) {
+    status.hidden = true;
+    status.textContent = '';
+  }
+}
+
+function fillCatalogSelect(catalog, currentModel) {
+  const select = document.getElementById('modalModelSelect');
+  if (!select) return;
+  select.innerHTML = '';
+  const items = (catalog && Array.isArray(catalog.data)) ? catalog.data : [];
+  const usable = items.filter((m) => m && m.id);
+  for (const item of usable) {
+    const opt = document.createElement('option');
+    opt.value = item.id;
+    opt.textContent = catalogOptionLabel(item);
+    const caveats = Array.isArray(item.caveats) ? item.caveats.filter(Boolean) : [];
+    if (caveats.length) opt.dataset.caveats = JSON.stringify(caveats);
+    if (item.available === false) opt.disabled = true;
+    // Engine-selected entry wins (it is what the engine serves right now);
+    // otherwise keep the agent's saved model selectable.
+    if (item.selected === true || (!usable.some((m) => m.selected === true) && item.id === currentModel)) {
+      opt.selected = true;
+    }
+    select.appendChild(opt);
+  }
+  // Manual entry stays available (e.g. the engine is mid-load and reports no
+  // catalog); a bad id surfaces as model_not_found with the valid list.
+  const custom = document.createElement('option');
+  custom.value = MODEL_CUSTOM_VALUE;
+  custom.textContent = 'Custom model…';
+  select.appendChild(custom);
+  if (usable.length === 0) {
+    select.value = MODEL_CUSTOM_VALUE;
+    setModelCustomInput(true);
+  } else {
+    setModelCustomInput(select.value === MODEL_CUSTOM_VALUE);
+  }
+  if (select.dataset.catalogBound !== '1') {
+    select.dataset.catalogBound = '1';
+    select.addEventListener('change', () => showCatalogCaveats(select));
+  }
+  showCatalogCaveats(select);
+}
+
 function formatPrice(n) {
   if (n == null || !Number.isFinite(n)) return null;
   const v = n >= 100 ? n.toFixed(0) : n >= 1 ? n.toFixed(2) : Number(n.toPrecision(3));
@@ -386,6 +465,21 @@ async function refreshModelOptionsForCli() {
   const currentModel = pendingAgentConfig.model || '';
   modelListLoading = true;
   setModelSelectMessage('Loading models…');
+  // Beakernet engine: prefer the rich /v1/catalog (availability, caveats,
+  // engine-selected entry) over the plain /v1/models list.
+  if (provider === 'beakernet') {
+    try {
+      const data = await fetchBeakernetCatalog();
+      modelListLoading = false;
+      // Modal/provider changed while we were loading — don't clobber it.
+      if (!pendingAgentConfig || !cliSelect.isConnected || cliSelect.value !== provider) return;
+      fillCatalogSelect(data && data.catalog, currentModel);
+      return;
+    } catch (_err) {
+      // Engine unreachable — fall through to the generic provider path
+      // (static cli.json list + the standard unavailable warning).
+    }
+  }
   let payload = null;
   try {
     payload = await fetchProviderModels(provider);
@@ -507,6 +601,38 @@ async function saveAgentConfigModal() {
       status.dataset.kind = 'warn';
     }
     return;
+  }
+
+  // Beakernet plug-and-play: the engine serves whatever model is selected
+  // globally (generation calls need no model field), so saving a beakernet
+  // model first switches the engine — a synchronous call that returns only
+  // once the new model is serving (a 27B cold load takes ~4-5 minutes).
+  // Skipped when the engine already reports the model as selected.
+  if (provider === 'beakernet' && model) {
+    const alreadySelected = !!(beakernetCatalog && Array.isArray(beakernetCatalog.data)
+      && beakernetCatalog.data.some((m) => m && m.id === model && m.selected === true));
+    if (!alreadySelected) {
+      if (saveBtn) saveBtn.disabled = true;
+      if (status) {
+        status.hidden = false;
+        status.textContent = `Switching the BeakerNet engine to ${model} — a cold load can take 4–5 minutes…`;
+        status.dataset.kind = 'pending';
+      }
+      try {
+        await api('/api/beakernet/catalog/select', {
+          method: 'POST',
+          body: JSON.stringify({ id: model }),
+        });
+      } catch (err) {
+        if (status) {
+          status.hidden = false;
+          status.textContent = err.message || 'Model switch failed';
+          status.dataset.kind = 'warn';
+        }
+        if (saveBtn) saveBtn.disabled = false;
+        return;
+      }
+    }
   }
 
   if (saveBtn) saveBtn.disabled = true;
