@@ -52,9 +52,11 @@ have_tty() {
   : </dev/tty 2>/dev/null
 }
 
-# Wipe dep-install noise before the first onboarding questions.
-# Only on a real TTY and interactive installs — never on failure paths
-# (call only after deps succeed) or CI/non-interactive runs.
+# Wipe dep-install noise before an interactive question and print a visible
+# separator so the user cannot miss that the installer is waiting for input
+# (long apt/npm output otherwise scrolls the prompt off-screen). Only on a
+# real TTY and interactive installs — never on failure paths (call only after
+# deps succeed) or CI/non-interactive runs.
 clear_screen_for_onboarding() {
   if [[ -n "${BIZAGENT_NONINTERACTIVE:-}" ]]; then
     return 0
@@ -62,11 +64,21 @@ clear_screen_for_onboarding() {
   if [[ ! -r /dev/tty ]]; then
     return 0
   fi
+  # 2>/dev/null BEFORE >/dev/tty: bash reports a failed tty open on the stderr
+  # current at the failure point, so the null redirect must come first or a
+  # no-controlling-terminal run (CI, services) leaks "/dev/tty: No such device".
   if command -v clear >/dev/null 2>&1; then
-    clear >/dev/tty 2>/dev/null || true
+    clear 2>/dev/null >/dev/tty || true
   else
-    printf '\033c' >/dev/tty 2>/dev/null || true
+    printf '\033c' 2>/dev/null >/dev/tty || true
   fi
+  {
+    printf '\n'
+    printf "${BOLD}${BLUE}  ───────────────────────────────────────────────${NC}\n"
+    printf "${BOLD}   The installer is waiting for your answer.${NC}\n"
+    printf "${BOLD}   The question is right below.${NC}\n"
+    printf "${BOLD}${BLUE}  ───────────────────────────────────────────────${NC}\n\n"
+  } 2>/dev/null >/dev/tty || true
 }
 
 banner() {
@@ -1083,6 +1095,7 @@ prompt_api_key() {
   if [[ -n "$existing" ]]; then
     local save
     if have_tty; then
+      clear_screen_for_onboarding
       read -r -p "  $SELECTED_API_KEY_VAR is set in this shell. Save it to .bizagent/env for the hub? [Y/n]: " save </dev/tty
       save="${save:-Y}"
     else
@@ -1113,6 +1126,7 @@ running the installer. Note: 'BIZAGENT_API_KEY=... curl ... | bash' does NOT
 work — the variable prefix applies to curl, not to the installer."
   fi
 
+  clear_screen_for_onboarding
   printf "\n${BOLD}API key for provider %s${NC}\n" "${SELECTED_PROVIDER:-venice}"
   warn "An incorrectly entered API key will prevent completing the installation."
   note "Hub turns need $SELECTED_API_KEY_VAR in .bizagent/env (sourced by control-plane + hub-daemon)."
@@ -1269,6 +1283,7 @@ prompt_auto_update() {
     return
   fi
 
+  clear_screen_for_onboarding
   step "Framework updates"
   note "BizAgent can pull framework upgrades from the public repo (OddbeakerLLC/bizagent)."
   note "Upgrades never overwrite registry.json, cli.json, agents/, company/, or mail."
@@ -1710,6 +1725,7 @@ choose_dir() {
       if [[ "${BIZAGENT_REINSTALL:-}" == "1" ]]; then
         warn "BIZAGENT_REINSTALL=1: wiping non-bizagent directory $INSTALL_DIR"
       elif [[ -t 0 ]]; then
+        clear_screen_for_onboarding
         read -r -p "$INSTALL_DIR exists, is not empty, and is not a bizagent install. DELETE it and install here? [y/N] " wipe_reply
         [[ "$wipe_reply" =~ ^[Yy]$ ]] || die "Refusing to delete $INSTALL_DIR. Set BIZAGENT_DIR to a fresh path, or BIZAGENT_REINSTALL=1 to force."
       else

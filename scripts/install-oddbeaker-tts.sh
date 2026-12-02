@@ -341,6 +341,24 @@ prompt_voice_choice() {
     return 0
   fi
 
+  # Unmissable break: this menu can follow long pip/build output — wipe the
+  # screen and print a separator so the question is the obvious next thing
+  # (interactive=1 already guarantees a readable /dev/tty and non-CI run).
+  # 2>/dev/null BEFORE >/dev/tty so a failed tty open (CI/service contexts
+  # where access() passes but open fails) stays silent.
+  if command -v clear >/dev/null 2>&1; then
+    clear 2>/dev/null >/dev/tty || true
+  else
+    printf '\033c' 2>/dev/null >/dev/tty || true
+  fi
+  {
+    printf '\n'
+    printf "  ───────────────────────────────────────────────\n"
+    printf "   The installer is waiting for your answer.\n"
+    printf "   The question is right below.\n"
+    printf "  ───────────────────────────────────────────────\n\n"
+  } 2>/dev/null >/dev/tty || true
+
   local -a rows=()
   mapfile -t rows < <(collect_voices)
   [[ ${#rows[@]} -gt 0 ]] || rows=("${BUILTIN_VOICES[@]}")
