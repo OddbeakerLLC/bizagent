@@ -239,8 +239,35 @@ source override is active.
 ### Windows
 
 bizagent schedules its maintenance passes with `cron`, so on Windows you'll need WSL.
-In PowerShell, run `wsl --install`, reboot, then run the one-liner above
-inside your new WSL shell.
+One PowerShell line installs WSL + Ubuntu and then runs the installer inside
+Ubuntu for you:
+
+```powershell
+irm https://raw.githubusercontent.com/OddbeakerLLC/bizagent/main/install.ps1 | iex
+```
+
+The script handles the three starting states (safe to re-run any time):
+
+- **Fresh Windows** — relaunches itself elevated (WSL install needs admin) and
+  runs `wsl --install -d Ubuntu`. If Windows must reboot to finish enabling
+  WSL, it says so: **reboot, then re-run the exact same line** — it picks up
+  where it left off.
+- **WSL installed, Ubuntu missing** — installs the Ubuntu distro and runs its
+  first-launch setup (create your UNIX username/password).
+- **Ubuntu present** — runs the BizAgent Linux installer inside Ubuntu
+  directly (interactive prompts — provider, API key — happen in your console).
+
+Any `BIZAGENT_*` environment variable set in Windows (e.g.
+`BIZAGENT_API_KEY`, `BIZAGENT_PROVIDER`) is forwarded into WSL automatically,
+so the non-interactive key handoff works from PowerShell too:
+
+```powershell
+$env:BIZAGENT_API_KEY = '...'; irm https://raw.githubusercontent.com/OddbeakerLLC/bizagent/main/install.ps1 | iex
+```
+
+Requires Windows 10 2004+ (build 19041) or Windows 11. Prefer doing it by
+hand? Run `wsl --install`, reboot, then run the Linux one-liner above inside
+your new WSL shell — same result.
 
 **Node 22+ required — installed automatically.** Older Ubuntu images on WSL
 (especially Windows 10) often ship Node 12, 16, or 18 via `apt`. If Node is
@@ -573,6 +600,7 @@ bizagent/
 ├── llmapi.js                optional LLM proxy (per-provider queues, /v1/models, retries)
 ├── registry.example.json    the shape of the generated registry.json
 ├── install.sh               one-liner installer
+├── install.ps1              Windows one-liner (WSL + Ubuntu bootstrap)
 ├── install/
 │   ├── install.sh             control-plane installer (npm, service, start, browser open)
 │   ├── bizagent-control-plane.service  systemd unit template
