@@ -241,6 +241,13 @@ fs.writeFileSync(path.join(lockDir, "start"), String(Math.floor(Date.now() / 100
 assert.equal(d.turnAgeSecs(hub, "ba"), 0, "age beyond the watchdog bound is clamped to unknown (0)");
 fs.writeFileSync(path.join(lockDir, "start"), String(Math.floor(Date.now() / 1000) - 90));
 assert.ok(d.turnAgeSecs(hub, "ba") >= 60 && d.turnAgeSecs(hub, "ba") <= 300, "plausible start still yields the real age");
+// 2026-12-02: a lock created in the same wall-clock second as the reader used
+// to report age 0 — the console's active-flip push then carried turn_age_secs
+// 0 and the elapsed indicator stayed hidden until a manual refresh. Sub-second
+// precision must keep the age positive from the first snapshot.
+fs.writeFileSync(path.join(lockDir, "start"), String(Math.floor(Date.now() / 1000)));
+const sameSecondAge = d.turnAgeSecs(hub, "ba");
+assert.ok(sameSecondAge > 0 && sameSecondAge < 5, `same-second lock yields a positive sub-second age (got ${sameSecondAge})`);
 fs.rmSync(lockDir, { recursive: true, force: true });
 
 // --- Watchdog live-pid kill path (CR 2026-11-21 test gap) -----------------------

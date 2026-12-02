@@ -1363,12 +1363,14 @@ function agentRetrySecs(hub) {
 
 function lockAgeSecs(lock) {
   const startFile = path.join(lock, 'start');
-  const now = Math.floor(Date.now() / 1000);
-  let start = 0;
+  const nowMs = Date.now();
+  let startMs = 0;
   try {
-    start = Number(fs.readFileSync(startFile, 'utf8').trim());
+    const start = Number(fs.readFileSync(startFile, 'utf8').trim());
+    // start file holds whole seconds; plausible → convert to ms epoch.
+    if (Number.isFinite(start) && start > 0 && start <= nowMs / 1000) startMs = start * 1000;
   } catch (_err) {
-    start = 0;
+    startMs = 0;
   }
   // 2026-11-21 incident: the dispatch wrapper writes the start file with
   // `date +%s > start` (truncate-then-fork-exec), so a concurrent reader can
@@ -1377,15 +1379,21 @@ function lockAgeSecs(lock) {
   // Treat any implausible start (0 / negative / garbage / in the future) as
   // unknown and fall back to the lock dir mtime; if that is implausible too,
   // report 0 (unknown) instead of the epoch.
-  if (!Number.isFinite(start) || start <= 0 || start > now) {
+  if (!(startMs > 0)) {
     try {
-      start = Math.floor(fs.statSync(lock).mtimeMs / 1000);
+      startMs = fs.statSync(lock).mtimeMs;
     } catch (_statErr) {
-      start = 0;
+      startMs = 0;
     }
   }
-  if (!Number.isFinite(start) || start <= 0 || start > now) return 0;
-  return Math.max(0, now - start);
+  if (!(startMs > 0) || startMs > nowMs) return 0;
+  // Millisecond precision (2026-12-02): whole-second math made a lock created
+  // in the same wall-clock second as the reader report age 0 — the console's
+  // active-flip push then carried turn_age_secs 0, the client rendered
+  // "running" with no elapsed span, and no further push came until an
+  // unrelated board event or a manual refresh. Sub-second ages keep the
+  // indicator alive from the first snapshot.
+  return Math.max(0, (nowMs - startMs) / 1000);
 }
 
 function tryLock(hub, slug, leaseSecs) {

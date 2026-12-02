@@ -847,7 +847,7 @@ function renderAgents(agents) {
         age.className = 'agent-turn-age';
         const tier = turnAgeTier(ageSecs);
         if (tier) age.classList.add(tier);
-        age.dataset.turnAge = String(Math.round(ageSecs));
+        age.dataset.turnAge = String(ageSecs);
         age.dataset.turnAgeAt = String(Date.now());
         age.textContent = turnAgeMmSs(ageSecs);
         name.appendChild(age);
