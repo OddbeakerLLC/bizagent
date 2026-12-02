@@ -3214,6 +3214,49 @@ NODE
     || fail "client has no catalog dropdown renderer"
   grep -q 'available === false' "$ROOT/control-plane/public/app.js" \
     || fail "catalog dropdown does not disable unavailable models"
+  # Model dropdown overflow (hub dispatch 2026-12-02): native <select> popups
+  # size to the longest option text (up to full viewport width), so long
+  # catalog labels ("name — description ⚠ caveats") made the option list span
+  # the screen. Every option label must pass through the truncation cap.
+  grep -q 'MODEL_OPTION_LABEL_MAX' "$ROOT/control-plane/public/app.js" \
+    || fail "client has no option-label length cap"
+  grep -q 'return truncateOptionLabel(label);' "$ROOT/control-plane/public/app.js" \
+    || fail "catalog/model option labels are not truncated"
+  [ "$(grep -c 'truncateOptionLabel(label)' "$ROOT/control-plane/public/app.js")" -ge 2 ] \
+    || fail "truncation must apply to both catalog and provider-model labels"
+  if ! node - "$ROOT" <<'NODE'
+const fs = require('fs');
+const src = fs.readFileSync(`${process.argv[2]}/control-plane/public/app.js`, 'utf8');
+const capMatch = src.match(/const MODEL_OPTION_LABEL_MAX = (\d+);/);
+if (!capMatch) throw new Error('MODEL_OPTION_LABEL_MAX missing');
+const cap = Number(capMatch[1]);
+if (!(cap >= 40 && cap <= 160)) throw new Error('label cap out of sane range: ' + cap);
+// Evaluate the two label builders + truncation helper in a bare sandbox.
+const sandboxSrc = src.slice(
+  src.indexOf('const MODEL_OPTION_LABEL_MAX'),
+  src.indexOf('async function loadCliModels')
+);
+const fn = new Function(`${sandboxSrc}
+  return { catalogOptionLabel, modelOptionLabel, truncateOptionLabel };`)();
+const long = {
+  id: 'm1', display_name: 'Big Model',
+  description: 'd'.repeat(300),
+  caveats: ['c'.repeat(80), 'needs VRAM'],
+};
+const cat = fn.catalogOptionLabel(long);
+if (cat.length > cap) throw new Error('catalog label exceeds cap: ' + cat.length);
+if (!cat.endsWith('…')) throw new Error('truncated catalog label lacks ellipsis');
+if (!cat.startsWith('Big Model')) throw new Error('catalog label lost the model name');
+const short = fn.catalogOptionLabel({ id: 'm2', display_name: 'Small' });
+if (short !== 'Small') throw new Error('short catalog label was altered: ' + short);
+const priced = fn.modelOptionLabel({ id: 'm3', name: 'n'.repeat(300), pricing: { input: 1, output: 2 } });
+if (priced.length > cap) throw new Error('model label exceeds cap: ' + priced.length);
+if (fn.truncateOptionLabel('') !== '') throw new Error('empty label mishandled');
+if (fn.truncateOptionLabel(null) !== '') throw new Error('null label mishandled');
+NODE
+  then
+    fail "model option-label truncation checks failed"
+  fi
   if ! node - "$ROOT" <<'NODE'
 const root = process.argv[2];
 const http = require('http');

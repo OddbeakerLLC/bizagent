@@ -276,6 +276,20 @@ async function fetchBeakernetCatalog() {
   return data;
 }
 
+// Native <select> popups are rendered by the browser/OS and size themselves
+// to the longest option text (up to the full viewport width) — CSS on the
+// page cannot contain them. A long catalog label ("name — description ⚠
+// caveats") therefore made the Model dropdown's option list span the whole
+// screen. Cap every option label; the full caveats still surface in the
+// modal status line (showCatalogCaveats) and descriptions are display-only.
+const MODEL_OPTION_LABEL_MAX = 96;
+
+function truncateOptionLabel(label) {
+  const s = String(label == null ? '' : label);
+  if (s.length <= MODEL_OPTION_LABEL_MAX) return s;
+  return s.slice(0, MODEL_OPTION_LABEL_MAX - 1).trimEnd() + '…';
+}
+
 function catalogOptionLabel(item) {
   let label = (item && (item.display_name || item.id)) || '';
   const desc = String((item && item.description) || '').trim();
@@ -283,7 +297,7 @@ function catalogOptionLabel(item) {
   const caveats = item && Array.isArray(item.caveats) ? item.caveats.filter(Boolean) : [];
   if (caveats.length) label += ' ⚠ ' + caveats.join(' · ');
   if (item && item.available === false) label += ' (unavailable)';
-  return label;
+  return truncateOptionLabel(label);
 }
 
 function showCatalogCaveats(select) {
@@ -359,7 +373,7 @@ function modelOptionLabel(model) {
       : (inP || outP) + ' per 1M tokens';
     label = label + ' — ' + cost;
   }
-  return label;
+  return truncateOptionLabel(label);
 }
 
 // Experiment (2026-09-04): render the model dropdown sorted descending —
