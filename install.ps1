@@ -7,13 +7,16 @@
 # Requires Windows 10 2004+ (build 19041) or Windows 11.
 #
 # What it handles (idempotent — safe to re-run the same one-liner any time):
-#   1. Fresh Windows, WSL never enabled  -> elevates (UAC), runs
-#      `wsl --install -d Ubuntu`. If a reboot is required it says so and asks
-#      you to re-run the same one-liner after rebooting.
+#   1. Fresh Windows, WSL never enabled  -> asks for admin permission (UAC) and
+#      re-runs itself elevated in a new window. If a reboot is required it
+#      prints plain-English instructions and asks the user to re-run the same
+#      one-liner after rebooting (it then resumes cleanly).
 #   2. WSL present, Ubuntu missing       -> installs the Ubuntu distro (no
 #      admin needed when WSL is already working), runs first-launch setup.
 #   3. Ubuntu present                    -> runs the BizAgent Linux installer
 #      inside Ubuntu immediately.
+# All messaging is written for a first-time Windows user (no terminal jargon),
+# and the elevated window pauses before closing so its output can be read.
 #
 # Env pass-through: any BIZAGENT_* variable set in the Windows environment
 # (e.g. BIZAGENT_API_KEY, BIZAGENT_PROVIDER, BIZAGENT_MODEL,
@@ -29,7 +32,16 @@ $Distro            = 'Ubuntu'
 function Info($m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function Ok($m)   { Write-Host "  [ok] $m" -ForegroundColor Green }
 function Warn($m) { Write-Host "  [!] $m" -ForegroundColor Yellow }
-function Die($m)  { Write-Host "[x] $m" -ForegroundColor Red; exit 1 }
+
+# When this script was relaunched in its own new window (the admin step), that
+# window closes the moment the script ends — pause so a first-time user can
+# read the result before it disappears.
+$PauseOnExit = ($args -contains '-PauseOnExit')
+function Die($m)  {
+    Write-Host "[x] $m" -ForegroundColor Red
+    if ($PauseOnExit) { Read-Host "Press Enter to close this window" | Out-Null }
+    exit 1
+}
 
 # wsl.exe prints UTF-16LE; strip NULs and whitespace from captured lines.
 function Clean-WslOut($lines) {
@@ -54,18 +66,23 @@ function Test-Admin {
 # to a temp file — with `irm | iex` there is no script file to point at).
 function Invoke-Elevated {
     if (-not (Test-Admin)) {
-        Info "WSL is not installed yet — admin rights are required. Relaunching elevated (accept the UAC prompt)..."
+        Info "Setting up WSL needs administrator permission."
+        Write-Host ""
+        Write-Host "  Windows will now show a permission prompt asking:" -ForegroundColor White
+        Write-Host "  'Do you want to allow this app to make changes to your device?'" -ForegroundColor White
+        Write-Host "  Click Yes. A new blue window will open and do the rest." -ForegroundColor White
+        Write-Host ""
         $tmp = Join-Path $env:TEMP "bizagent-install.ps1"
         try {
             Invoke-WebRequest -UseBasicParsing -Uri $ScriptUrl -OutFile $tmp
         } catch {
-            Die "Could not download the installer for elevation: $($_.Exception.Message)"
+            Die "Could not download the installer: $($_.Exception.Message). Check your internet connection and paste the install line again."
         }
         try {
             $p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList @(
-                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $tmp)
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $tmp, '-PauseOnExit')
         } catch {
-            Die "Elevation was cancelled — WSL cannot be installed without admin rights. Re-run the one-liner from an Administrator PowerShell."
+            Die "You clicked No on the permission prompt, so setup cannot continue. Paste the install line again and click Yes when Windows asks."
         }
         Remove-Item $tmp -ErrorAction SilentlyContinue
         exit $p.ExitCode
@@ -90,11 +107,13 @@ function Set-WslEnvPassthrough {
 # --- 0. Windows version gate -------------------------------------------------
 $build = [int](Get-CimInstance Win32_OperatingSystem).BuildNumber
 if ($build -lt 19041) {
-    Die "Windows build $build is too old — BizAgent on Windows needs Windows 10 2004+ or Windows 11 (WSL2)."
+    Die "This version of Windows is too old for BizAgent's Windows installer — it needs Windows 10 (version 2004 or newer) or Windows 11. On older Windows, BizAgent can still be installed manually inside WSL — see the README's Manual install section."
 }
 
 Write-Host ""
-Write-Host "BizAgent installer for Windows (WSL + $Distro)" -ForegroundColor White
+Write-Host "BizAgent installer for Windows" -ForegroundColor White
+Write-Host "This window will download and install everything automatically." -ForegroundColor White
+Write-Host "It can take 10-20 minutes — please don't close it." -ForegroundColor White
 Write-Host ""
 
 # --- 1. Classify the machine's WSL state -------------------------------------
@@ -111,18 +130,22 @@ if ($null -eq $distros) {
     $needsReboot = ($code -eq 3010) -or ($out -match '(?i)(reboot|restart)')
     if ($needsReboot) {
         Write-Host ""
-        Warn "Windows must be REBOOTED to finish enabling WSL."
+        Warn "Windows needs to restart one time to finish setting up WSL. This is normal and happens only once."
         Write-Host ""
-        Write-Host "  1. Save your work and restart Windows." -ForegroundColor White
-        Write-Host "  2. After the reboot, re-run this exact command in PowerShell:" -ForegroundColor White
+        Write-Host "  What to do now:" -ForegroundColor White
+        Write-Host "  1. Save any open work and restart your PC." -ForegroundColor White
+        Write-Host "  2. After the PC starts again, open PowerShell:" -ForegroundColor White
+        Write-Host "     click the Start button, type PowerShell, click 'Windows PowerShell'." -ForegroundColor White
+        Write-Host "  3. Paste this exact line and press Enter:" -ForegroundColor White
         Write-Host ""
         Write-Host "     irm $ScriptUrl | iex" -ForegroundColor Yellow
         Write-Host ""
-        Write-Host "  It will pick up where it left off (Ubuntu install + BizAgent setup)." -ForegroundColor White
+        Write-Host "  Setup will pick up right where it left off — you don't lose anything." -ForegroundColor White
+        if ($PauseOnExit) { Read-Host "Press Enter to close this window" | Out-Null }
         exit 3010
     }
     if ($code -ne 0) {
-        Die "wsl --install failed (exit $code). See the output above. Common fix: enable virtualization in your BIOS/firmware, then re-run."
+        Die "Installing WSL didn't work (error code $code). The most common cause is 'virtualization' being switched off in your PC's BIOS/firmware settings. Paste the install line again after fixing that, or search the web for 'wsl install virtualization' for help."
     }
     Ok "WSL + $Distro installed."
     $distros = Get-WslDistros
@@ -133,24 +156,25 @@ $hasDistro = @($distros) | Where-Object { $_ -eq $Distro -or $_ -like "$Distro*"
 
 if (-not $hasDistro) {
     # --- Path 2: WSL works, distro missing (no admin needed on a working WSL)
-    Info "WSL is installed but $Distro is not — installing the distro..."
+    Info "Windows needs one more piece — the Ubuntu app. Downloading and installing it now..."
     $out = (& wsl.exe --install -d $Distro 2>&1 | Out-String)
     Write-Host $out
     $code = $LASTEXITCODE
     if ($code -eq 3010 -or $out -match '(?i)(reboot|restart)') {
-        Warn "A reboot is required. Reboot, then re-run: irm $ScriptUrl | iex"
+        Warn "Windows needs to restart one time to finish setup. Save your work, restart the PC, then paste the install line again — setup continues automatically."
+        if ($PauseOnExit) { Read-Host "Press Enter to close this window" | Out-Null }
         exit 3010
     }
     if ($code -ne 0) {
         if (-not (Test-Admin)) {
-            Warn "Distro install failed without elevation (exit $code) — retrying elevated..."
+            Warn "That step needs administrator permission — trying again with permission..."
             Invoke-Elevated   # exits; the elevated copy continues from the top
         }
-        Die "wsl --install -d $Distro failed (exit $code). See the output above."
+        Die "Installing Ubuntu didn't work (error code $code). Paste the install line again to retry."
     }
     $distros = Get-WslDistros
     $hasDistro = @($distros) | Where-Object { $_ -eq $Distro -or $_ -like "$Distro*" }
-    if (-not $hasDistro) { Die "$Distro did not register after install. Re-run the one-liner." }
+    if (-not $hasDistro) { Die "Ubuntu didn't finish installing. Paste the install line again to retry." }
     Ok "$Distro installed."
 }
 
@@ -159,18 +183,24 @@ if (-not $hasDistro) {
 # root (OOBE never ran). The BizAgent installer should run as the normal user.
 $who = (Clean-WslOut (& wsl.exe -d $Distro -e bash -lc 'id -un' 2>$null)) -join ''
 if ($LASTEXITCODE -ne 0 -or $who -eq 'root') {
-    Info "First launch of $Distro — create your UNIX username and password in the window/console below."
-    Info "When setup finishes and you exit the shell, the BizAgent install continues automatically."
+    Write-Host ""
+    Info "Ubuntu is starting for its first-time setup. This happens once."
+    Write-Host "  When it asks, do the following inside this window:" -ForegroundColor White
+    Write-Host "  1. Pick a username — one word, small letters, no spaces (e.g. alex)." -ForegroundColor White
+    Write-Host "  2. Pick a password and type it — the screen stays blank while you" -ForegroundColor White
+    Write-Host "     type; that is normal. Type it again to confirm." -ForegroundColor White
+    Write-Host "  3. When you see a prompt ending in ~`$, type:  exit  and press Enter." -ForegroundColor White
+    Write-Host ""
     & wsl.exe -d $Distro
     $who = (Clean-WslOut (& wsl.exe -d $Distro -e bash -lc 'id -un' 2>$null)) -join ''
     if ($who -eq 'root') {
-        Warn "Still running as root — continuing anyway (the Linux installer handles sudo-less/root installs)."
+        Warn "No user account was created — continuing anyway (the installer handles this)."
     }
 }
 
 # --- 4. Run the BizAgent Linux installer inside Ubuntu ------------------------
 Set-WslEnvPassthrough
-Info "Running the BizAgent installer inside $Distro (interactive — answer its prompts here)..."
+Info "Now installing BizAgent inside Ubuntu — answer any questions it asks right here."
 Write-Host ""
 
 $linuxCmd = 'command -v curl >/dev/null 2>&1 || { sudo apt-get update -y && sudo apt-get install -y curl; }; ' +
@@ -180,8 +210,13 @@ $code = $LASTEXITCODE
 
 Write-Host ""
 if ($code -eq 0) {
-    Ok "Done. The BizAgent control plane is running inside $Distro — open the URL the installer printed (usually http://localhost:8787)."
-    Ok "It also auto-starts whenever you open a WSL shell."
+    Ok "All done! BizAgent is installed and running."
+    Write-Host ""
+    Write-Host "  Next step: open your web browser (Edge or Chrome) and go to the" -ForegroundColor White
+    Write-Host "  address the installer printed above — usually http://localhost:8787" -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "  BizAgent also starts automatically whenever you open Ubuntu." -ForegroundColor White
 } else {
-    Die "The Linux installer exited with code $code — see the output above. Re-run the one-liner to retry."
+    Die "Something went wrong during the install (error code $code). Paste the install line again to retry — it will pick up where it left off."
 }
+if ($PauseOnExit) { Read-Host "Press Enter to close this window" | Out-Null }

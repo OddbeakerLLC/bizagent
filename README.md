@@ -240,7 +240,9 @@ source override is active.
 
 bizagent schedules its maintenance passes with `cron`, so on Windows you'll need WSL.
 One PowerShell line installs WSL + Ubuntu and then runs the installer inside
-Ubuntu for you:
+Ubuntu for you. To open PowerShell: click the **Start** button, type
+`PowerShell`, and click **Windows PowerShell**. Then paste this line and press
+Enter:
 
 ```powershell
 irm https://raw.githubusercontent.com/OddbeakerLLC/bizagent/main/install.ps1 | iex
@@ -248,14 +250,18 @@ irm https://raw.githubusercontent.com/OddbeakerLLC/bizagent/main/install.ps1 | i
 
 The script handles the three starting states (safe to re-run any time):
 
-- **Fresh Windows** — relaunches itself elevated (WSL install needs admin) and
-  runs `wsl --install -d Ubuntu`. If Windows must reboot to finish enabling
-  WSL, it says so: **reboot, then re-run the exact same line** — it picks up
-  where it left off.
-- **WSL installed, Ubuntu missing** — installs the Ubuntu distro and runs its
-  first-launch setup (create your UNIX username/password).
+- **Fresh Windows** — asks for administrator permission (click **Yes** on the
+  Windows prompt) and runs `wsl --install -d Ubuntu`. If Windows must reboot to
+  finish enabling WSL, it says so in plain English: **reboot, then paste the
+  same line again** — it picks up where it left off, nothing is lost.
+- **WSL installed, Ubuntu missing** — installs the Ubuntu app and walks through
+  its first-launch setup (pick a username and password).
 - **Ubuntu present** — runs the BizAgent Linux installer inside Ubuntu
-  directly (interactive prompts — provider, API key — happen in your console).
+  directly; every question (provider, API key) is asked right in the same
+  window, with no extra manual steps.
+
+Every message is written for someone who has never used a terminal, and the
+window pauses before closing when something needs your attention.
 
 Any `BIZAGENT_*` environment variable set in Windows (e.g.
 `BIZAGENT_API_KEY`, `BIZAGENT_PROVIDER`) is forwarded into WSL automatically,
