@@ -1,0 +1,9 @@
+# Strict-5.1 harness image — pwsh 6.2.4, the last PowerShell with Windows
+# PowerShell 5.1's native-stderr semantics (redirected stderr lines become
+# error records subject to $ErrorActionPreference; pwsh 7.2+ removed that
+# behavior, so only this image can reproduce the original silent-death bug).
+# Used by run.sh --strict51.
+FROM mcr.microsoft.com/powershell:6.2.4-ubuntu-18.04
+COPY harness/ /harness/
+WORKDIR /harness
+ENTRYPOINT ["pwsh", "-NoProfile", "-File", "/harness/run-tests.ps1"]

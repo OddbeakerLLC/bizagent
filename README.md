@@ -281,6 +281,11 @@ Requires Windows 10 2004+ (build 19041) or Windows 11. Prefer doing it by
 hand? Run `wsl --install`, reboot, then run the Linux one-liner above inside
 your new WSL shell — same result.
 
+If the Windows installer stops or a window disappears, check the step-by-step
+log it writes to `%TEMP%\bizagent-install.log` (paste the install line again
+to retry — it resumes where it left off), and report the log contents when
+asking for help.
+
 **Node 22+ required — installed automatically.** Older Ubuntu images on WSL
 (especially Windows 10) often ship Node 12, 16, or 18 via `apt`. If Node is
 missing or below v22, the installer adds the NodeSource LTS repository and
