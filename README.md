@@ -126,6 +126,12 @@ tool path hints (`PLANTUML_SH`, `GRAPHVIZ_DOT`, `JAVA_HOME`) into the same env
 file when user-local tools were used; runs `scripts/check-hub-ready.sh`; starts
 the control plane; queues first-run setup mail when ready; and prints your URL.
 
+**Never miss a question.** Before every question the installer asks (provider
+choice, API key, auto-update, overwriting an existing directory, TTS voice), it
+clears the screen and prints **"The installer is waiting for your answer."** so
+dependency output can't bury the prompt. Non-interactive runs
+(`BIZAGENT_NONINTERACTIVE=1`, or no terminal attached) skip this silently.
+
 | Dependency | Why | Package names (apt / dnf / brew) | User-local fallback |
 |---|---|---|---|
 | git | clone hub + product repos | `git` | — (required via pkg) |
