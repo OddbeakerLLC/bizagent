@@ -206,26 +206,39 @@ grep -q "bindThinkingScrollWatchers" "$ROOT/control-plane/public/app.js" \
   || fail "UI missing thinking scroll watchers"
 grep -q "el.scrollTop = el.scrollHeight" "$ROOT/control-plane/public/app.js" \
   && fail "UI still hard-snaps the thinking log on chunks"
-# Logs page smooth-follow: the follow checkbox is the only control. While it is
-# on, a small timer scrolls the pane down one line every ~500ms until it
-# reaches the bottom, then stops; new appends restart the timer and never
-# force-scroll the viewport. No rAF glide, no native smooth scroll, no snap.
-grep -q "LOGS_SCROLL_INTERVAL_MS" "$ROOT/control-plane/public/logs.js" \
-  || fail "logs page missing the line-scroll timer interval"
+# Logs page follow-tail: the follow checkbox is the single source of truth.
+# Auto-scroll runs only while it is checked; a reader scroll-up unchecks it
+# and scrolling all the way back to the bottom re-checks it (auto-scroll's own
+# writes are recognized and never toggle anything). The initial backfill snaps
+# straight to the bottom (no catch-up trickle); while checked, a pixel-step
+# timer advances the pane 1 px every 350/lineHeight ms (line height measured
+# from the rendered log). No rAF glide, no native smooth scroll.
+grep -q "LOGS_LINE_TRAVEL_MS" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page missing the pixel-step pacing constant"
+grep -q "logsScrollIntervalMs" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page missing the measured scroll interval"
+grep -q "LOGS_LINE_TRAVEL_MS / logsLineHeight" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page pacing is not derived from the measured line height"
 grep -q "setInterval" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page scroll is not timer-driven"
 grep -q "requestAnimationFrame" "$ROOT/control-plane/public/logs.js" \
-  && fail "logs page still uses a rAF glide instead of the line-scroll timer"
+  && fail "logs page still uses a rAF glide instead of the pixel-step timer"
 grep -q "behavior: 'smooth'" "$ROOT/control-plane/public/logs.js" \
   && fail "logs page still uses native smooth scroll"
 grep -q "__logsAutoScroll" "$ROOT/control-plane/public/logs.js" \
   && fail "logs page still carries the glide guard machinery"
+grep -q "logsPaused" "$ROOT/control-plane/public/logs.js" \
+  && fail "logs page still carries the removed paused state (checkbox is the single source of truth)"
+grep -q "logsLastAutoTop" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page missing the programmatic-write marker (auto-scroll must not toggle the checkbox)"
+grep -q "LOGS_CATCHUP_QUIET_MS" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page missing the initial-backfill catch-up window"
 grep -q "pane.scrollTop = pane.scrollHeight" "$ROOT/control-plane/public/logs.js" \
-  && fail "logs page still hard-snaps the pane on chunks"
-grep -q "20261204-logs-timer-scroll" "$ROOT/control-plane/public/logs.html" \
+  || fail "logs page missing the backfill snap-to-bottom"
+grep -q "20261204-logs-scroll-toggle" "$ROOT/control-plane/public/logs.html" \
   || fail "logs.html missing logs.js cache-bust"
 if command -v node >/dev/null 2>&1; then
-  node --input-type=module - "$ROOT" <<'NODE' || fail "logs timer-scroll behavioral harness failed"
+  node --input-type=module - "$ROOT" <<'NODE' || fail "logs follow-tail behavioral harness failed"
 import path from 'node:path';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -233,15 +246,22 @@ const root = process.argv[2];
 const src = fs.readFileSync(path.join(root, 'control-plane/public/logs.js'), 'utf8');
 
 // Minimal stub DOM good enough for logs.js: text nodes, a scrollable pane with
-// scrollHeight/scrollTop/clientHeight and listeners. The line-scroll timer is
-// a manual pump the harness drives tick by tick (one 24px line step per tick —
-// getComputedStyle is absent in the sandbox, so the fallback line height
-// applies deterministically).
+// scrollHeight/scrollTop/clientHeight and listeners. scrollTop writes clamp to
+// [0, maxScroll] like a browser and fire the scroll listeners synchronously.
+// The pixel-step timer is a manual pump the harness drives tick by tick (one
+// 1px step per tick — getComputedStyle is absent in the sandbox, so the
+// fallback line height 24 applies deterministically: interval = 350/24 ms).
 class StubText { constructor(t) { this.textContent = t; this.nodeType = 3; } }
 class StubEl {
   constructor(id) {
-    this.id = id; this.children = []; this.scrollTop = 0; this.clientHeight = 100;
+    this.id = id; this.children = []; this._scrollTop = 0; this.clientHeight = 100;
     this.dataset = {}; this.listeners = {};
+  }
+  get scrollTop() { return this._scrollTop; }
+  set scrollTop(v) {
+    this._scrollTop = Math.max(0, Math.min(v, this.maxScroll));
+    const fns = (this.listeners.scroll || []).slice();
+    for (const fn of fns) fn();
   }
   get textContent() { return this.children.map((c) => c.textContent).join(''); }
   set textContent(v) { this.children = v ? [new StubText(String(v))] : []; }
@@ -253,6 +273,7 @@ class StubEl {
   get scrollHeight() { return this.children.reduce((a, c) => a + c.textContent.length, 0); }
   get maxScroll() { return Math.max(0, this.scrollHeight - this.clientHeight); }
   get nearBottom() { return this.scrollHeight - this.scrollTop - this.clientHeight < 48; }
+  get atBottom() { return this.scrollHeight - this.scrollTop - this.clientHeight <= 1; }
 }
 const els = {
   logsPane: new StubEl('logsPane'),
@@ -281,12 +302,13 @@ const sandbox = {
   Node: { TEXT_NODE: 3 },
 };
 vm.createContext(sandbox);
-vm.runInContext(src + '\n;globalThis.__api = { get logsFollow() { return logsFollow; }, maybeAutoscroll, paneEl, isNearBottom, ingestChunk, startLogsScrollTimer, stopLogsScrollTimer, LOGS_SCROLL_INTERVAL_MS };', sandbox);
+vm.runInContext(src + '\n;globalThis.__api = { get logsFollow() { return logsFollow; }, get logsCatchup() { return logsCatchup; }, maybeAutoscroll, paneEl, isNearBottom, ingestChunk, startLogsScrollTimer, stopLogsScrollTimer, setLogsFilter, logsScrollIntervalMs, LOGS_LINE_TRAVEL_MS, LOGS_CATCHUP_QUIET_MS };', sandbox);
 const api = sandbox.__api;
 const pane = els.logsPane;
+const follow = els.logsFollow;
 let fails = 0;
 const ok = (cond, label) => { if (!cond) { fails++; console.error('FAIL: ' + label); } };
-// Run exactly n timer ticks (one line step each). Interval ids stay stable
+// Run exactly n timer ticks (one 1px step each). Interval ids stay stable
 // (the array is never compacted) so clearInterval(id) nulls the right slot.
 const pump = (n) => {
   for (let i = 0; i < n; i++) {
@@ -297,51 +319,99 @@ const pump = (n) => {
 };
 const pendingTimers = () => intervals.filter(Boolean).length;
 
-// 1. Boot binds the page (fetch resolves, bindLogsPage runs, stream opens).
+// 1. Boot binds the page (fetch resolves, bindLogsPage runs, stream opens in
+//    catch-up mode) with the checkbox checked.
 await Promise.resolve(); await Promise.resolve(); await new Promise((r) => setTimeout(r, 5));
+ok(api.logsCatchup === true, 'fresh stream arms the initial-backfill catch-up');
+ok(checked === true && api.logsFollow === true, 'boot starts with the follow box checked');
 
-// Warm-up chunk establishes the speaker header; its append path starts the
-// timer, which walks the pane to the bottom one line at a time. (Long enough
-// to overflow the stub pane's 100px clientHeight.)
+// 2. Pacing: interval = 350 / lineHeight; the sandbox falls back to 24px.
+const wantInterval = api.LOGS_LINE_TRAVEL_MS / 24;
+ok(Math.abs(api.logsScrollIntervalMs(pane) - wantInterval) < 1e-9,
+  `interval is 350/lineHeight ms (got ${api.logsScrollIntervalMs(pane)}, want ${wantInterval})`);
+
+// 3. The backfill chunk snaps the pane straight to the bottom — no timer, no
+//    trickle, and the snap's own scroll event never toggles the checkbox.
 api.ingestChunk({ slug: 'hub', text: 'warm-up ' + 'a'.repeat(300) });
-ok(pendingTimers() === 1, 'append starts the line-scroll timer');
-pump(50);
-ok(pendingTimers() === 0, 'timer stops once it reaches the bottom');
-ok(pane.nearBottom, 'timer lands at the bottom');
+ok(pendingTimers() === 0, 'backfill append does not start the pixel-step timer');
+ok(pane.atBottom, 'backfill append lands at the bottom');
+ok(checked === true, 'backfill snap does not toggle the checkbox');
+api.ingestChunk({ slug: 'hub', text: 'backfill ' + 'b'.repeat(300) });
+ok(pendingTimers() === 0 && pane.atBottom, 'still pinned at the bottom during backfill');
 
-// 2. A chunk while at the bottom restarts the timer; appends never snap.
+// 4. The catch-up window expires after the quiet period; live tailing begins.
+await new Promise((r) => setTimeout(r, api.LOGS_CATCHUP_QUIET_MS + 300));
+ok(api.logsCatchup === false, 'catch-up ends after the quiet window');
+
+// 5. A live chunk arms the timer; appends never snap; one pixel per tick.
 const before = pane.scrollTop;
 api.ingestChunk({ slug: 'hub', text: 'x'.repeat(300) });
-ok(pendingTimers() === 1, 'new log lines restart a stopped timer');
-ok(pane.scrollTop === before, 'append does not force-scroll the viewport');
+ok(pendingTimers() === 1, 'live chunk starts the pixel-step timer');
+ok(pane.scrollTop === before, 'live append does not force-scroll the viewport');
 pump(1);
-const step = pane.scrollTop - before;
-ok(step === 24, `each tick scrolls exactly one line (got ${step}px)`);
-ok(pane.scrollTop < pane.maxScroll, 'timer does not jump to the bottom in one tick');
-pump(50);
-ok(pendingTimers() === 0 && pane.nearBottom, 'timer catches up to the tail and stops');
+ok(pane.scrollTop === before + 1, `each tick scrolls exactly 1px (got ${pane.scrollTop - before}px)`);
+ok(checked === true, 'auto-scroll ticks never uncheck the box');
+pump(2000);
+ok(pendingTimers() === 0 && pane.atBottom, 'timer catches up to the tail and stops');
+ok(checked === true, 'reaching the tail does not toggle the checkbox');
 
-// 3. A reader scroll-up while the timer runs stops it (it never fights the
-// reader); the checkbox itself stays on — it is the only control.
+// 6. A reader scroll-up while the timer runs UNCHECKS the follow box
+//    (checkbox is the single source of truth) and stops the timer.
 api.ingestChunk({ slug: 'hub', text: 'z'.repeat(300) });
-pump(2); // a couple of line steps, still far from the bottom
+pump(5); // a few pixel steps, still far from the bottom
 const userTop = pane.scrollTop - 40;
-pane.scrollTop = userTop;
-pane.fire('scroll');
-ok(pendingTimers() === 0, 'user scroll-up stops the timer');
+pane.scrollTop = userTop; // setter fires the scroll handler
+ok(checked === false && api.logsFollow === false, 'reader scroll-up unchecks the follow box');
+ok(pendingTimers() === 0, 'scroll-up stops the timer');
 pump(3);
-ok(pane.scrollTop === userTop, 'stopped timer does not keep scrolling');
-ok(api.logsFollow === true && checked === true, 'checkbox stays on after a scroll-up (checkbox is the only control)');
+ok(pane.scrollTop === userTop, 'unchecked auto-scroll does not keep scrolling');
 
-// 4. New lines after the scroll-up restart the timer (per spec) and it
-// catches up to the tail again.
+// 7. New lines while unchecked must NOT scroll (appends never force-scroll).
 api.ingestChunk({ slug: 'hub', text: 'y'.repeat(300) });
-ok(pendingTimers() === 1, 'new lines restart the timer after a scroll-up');
-pump(50);
-ok(pendingTimers() === 0 && pane.nearBottom, 'timer catches up after a scroll-up');
+ok(pendingTimers() === 0, 'new lines do not start the timer while unchecked');
+pump(3);
+ok(pane.scrollTop === userTop, 'unchecked: appends never move the viewport');
 
-// 5. Checkbox off: no timer, chunks never scroll the pane.
-const follow = els.logsFollow;
+// 8. Scrolling all the way back to the bottom RE-CHECKS the box.
+pane.scrollTop = pane.maxScroll; // setter fires the scroll handler
+ok(checked === true && api.logsFollow === true, 'scrolling to the bottom re-checks the box');
+api.ingestChunk({ slug: 'hub', text: 'live ' + 'c'.repeat(300) });
+ok(pendingTimers() === 1, 'live tailing continues after a bottom re-check');
+pump(2000);
+ok(pendingTimers() === 0 && pane.atBottom, 'timer catches up after the re-check');
+
+// 9. Scroll-up while NO timer is running (idle at the tail) still unchecks —
+//    a later append must never restart scrolling under a reading reader.
+//    Only the exact bottom re-checks; near-bottom is not enough.
+api.ingestChunk({ slug: 'hub', text: 'd'.repeat(300) });
+pump(2000); // settle at the bottom, timer stops
+const idleTop = pane.maxScroll - 40;
+pane.scrollTop = idleTop;
+ok(checked === false && pendingTimers() === 0, 'scroll-up while idle unchecks the box');
+pane.scrollTop = idleTop + 20; // down-wiggle, still short of the bottom
+ok(checked === false, 'a down-wiggle short of the bottom does not re-check');
+api.ingestChunk({ slug: 'hub', text: 'e'.repeat(300) });
+ok(pendingTimers() === 0 && pane.scrollTop === idleTop + 20, 'unchecked: appends never restart the timer');
+pane.scrollTop = pane.maxScroll; // all the way back to the bottom
+ok(checked === true, 'scrolling to the very bottom re-checks the box');
+
+// 10. Manually toggling the box: off stops everything; on jumps back to the
+//     tail and live-tails from there.
+pane.scrollTop = pane.maxScroll - 30; // scroll up again → unchecks
+ok(checked === false, 'scroll-up unchecks before the manual toggle test');
+follow.checked = false;
+follow.fire('change');
+ok(api.logsFollow === false && pendingTimers() === 0, 'manual checkbox off stops everything');
+follow.checked = true;
+follow.fire('change');
+ok(api.logsFollow === true && checked === true, 'manual re-check re-arms auto-scroll');
+ok(pane.atBottom, 're-checking the box jumps back to the tail');
+api.ingestChunk({ slug: 'hub', text: 'f'.repeat(300) });
+ok(pendingTimers() === 1, 'live tailing continues after a manual re-check');
+pump(2000);
+ok(pendingTimers() === 0 && pane.atBottom, 'timer catches up after the manual re-check');
+
+// 11. Checkbox off: no timer, chunks never scroll the pane.
 follow.checked = false;
 follow.fire('change');
 ok(api.logsFollow === false && pendingTimers() === 0, 'checkbox off stops the timer');
@@ -350,12 +420,35 @@ api.ingestChunk({ slug: 'hub', text: 'w'.repeat(300) });
 pump(10);
 ok(pane.scrollTop === offTop && pendingTimers() === 0, 'checkbox off: manual scrolling, no auto-scroll');
 
-// 6. Checkbox back on: the timer restarts and walks to the tail.
+// 12. Tick drift guard: if the reader moves the pane between ticks (scroll
+//     event not yet dispatched), the next tick stands down instead of
+//     fighting — and the scroll event then unchecks the box.
+follow.checked = true;
+follow.fire('change'); // re-arm + snap to the tail
+api.ingestChunk({ slug: 'hub', text: 'g'.repeat(300) });
+pump(2);
+pane._scrollTop = pane.scrollTop - 40; // bypass the setter: no scroll event yet
+pump(1);
+ok(pendingTimers() === 0, 'tick detects reader drift and stands down');
+pane.fire('scroll');
+ok(checked === false, 'reader scroll-up still unchecks after the drift');
+
+// 13. Backfill catch-up vs the reader: a scroll-up mid-backfill unchecks (and
+//     ends the catch-up); later backfill chunks never snap or scroll.
+follow.checked = true;
+follow.fire('change'); // re-arm + snap to the tail
+api.setLogsFilter('hub'); // fresh stream → catch-up mode again, pane cleared
+ok(api.logsCatchup === true, 'filter change re-arms the backfill catch-up');
+api.ingestChunk({ slug: 'hub', text: 'backfill ' + 'h'.repeat(300) });
+ok(pendingTimers() === 0 && pane.atBottom, 'fresh backfill snaps to the bottom');
+const midTop = pane.maxScroll - 40;
+pane.scrollTop = midTop;
+ok(checked === false && api.logsCatchup === false, 'scroll-up mid-backfill unchecks and ends the catch-up');
+api.ingestChunk({ slug: 'hub', text: 'late ' + 'i'.repeat(300) });
+ok(pendingTimers() === 0 && pane.scrollTop === midTop, 'unchecked: later backfill chunks never snap or scroll');
 follow.checked = true;
 follow.fire('change');
-ok(pendingTimers() === 1, 'checkbox on restarts the timer');
-pump(50);
-ok(pendingTimers() === 0 && pane.nearBottom, 'checkbox on catches up to the tail and stops');
+ok(checked === true && pane.atBottom, 're-checking the box pins at the tail');
 
 process.exit(fails ? 1 : 0);
 NODE
