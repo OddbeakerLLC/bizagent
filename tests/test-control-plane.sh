@@ -195,6 +195,17 @@ grep -q "thinking-log" "$ROOT/control-plane/public/app.js" \
   || fail "UI missing live thinking log rendering"
 grep -q "thinking-log" "$ROOT/control-plane/public/styles.css" \
   || fail "UI missing thinking log styles"
+# Thinking smooth-follow: chunks glide (behavior:'smooth'), auto-follow pauses on
+# user scroll-up and resumes at the bottom (logs-page pattern), and the smooth
+# glide itself is guarded so it is never mistaken for a user scroll-up.
+grep -q "behavior: 'smooth'" "$ROOT/control-plane/public/app.js" \
+  || fail "UI missing smooth scrolling for thinking chunks"
+grep -q "followPaused" "$ROOT/control-plane/public/app.js" \
+  || fail "UI missing thinking follow-pause state"
+grep -q "bindThinkingScrollWatchers" "$ROOT/control-plane/public/app.js" \
+  || fail "UI missing thinking scroll watchers"
+grep -q "el.scrollTop = el.scrollHeight" "$ROOT/control-plane/public/app.js" \
+  && fail "UI still hard-snaps the thinking log on chunks"
 # 2. Products list: header + three-line rows (product name / agent name / model).
 grep -q "Products" "$ROOT/control-plane/public/index.html" \
   || fail "rail header is not 'Products'"

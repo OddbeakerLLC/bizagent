@@ -3316,6 +3316,10 @@ function renderMessages(messages) {
       log.setAttribute('data-thinking-ack', String(msg.created_at || ''));
       body.appendChild(label);
       body.appendChild(log);
+      // New turn → follow again from the start (mirrors scrollLogsToBottom);
+      // the fresh log element carries no paused state, and the render's own
+      // snap-to-bottom below clears any root pause via the scroll watcher.
+      bindThinkingScrollWatchers();
     } else if (msg.role === 'status' && msg.kind === 'form-request') {
       body.innerHTML = '';
       body.appendChild(buildFormRequestCard(msg, submittedFormIds(messages).has(msg.form_id)));
@@ -3347,6 +3351,55 @@ function renderMessages(messages) {
 }
 
 // --- Live thinking log (streams in-flight turn output) ---
+// Auto-follow state, mirroring the logs page pattern (logs.js): only auto-scroll
+// while the reader is at/near the bottom; pause the moment they scroll up, and
+// resume when they return to the bottom. Follow state and the smooth-scroll
+// guard live on the element itself (`data-follow-paused` / `__thinkingAutoScroll`)
+// because the log and the messages pane scroll independently and logs are
+// recreated on every message render.
+function isNearBottom(el) {
+  if (!el) return true;
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+}
+
+function followPaused(el) {
+  return !!el && el.dataset.followPaused === '1';
+}
+
+function setFollowPaused(el, paused) {
+  if (el) el.dataset.followPaused = paused ? '1' : '';
+}
+
+function smoothScrollToBottom(el) {
+  if (!el) return;
+  // Smooth scrolling fires intermediate scroll events; mark the element so the
+  // scroll watcher ignores our own glide instead of pausing follow on it.
+  el.__thinkingAutoScroll = true;
+  el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  clearTimeout(el.__thinkingAutoScrollTimer);
+  el.__thinkingAutoScrollTimer = setTimeout(() => { el.__thinkingAutoScroll = false; }, 600);
+}
+
+function bindThinkingScrollWatchers() {
+  if (bindThinkingScrollWatchers.bound) return;
+  bindThinkingScrollWatchers.bound = true;
+  // 'scroll' does not bubble — capture phase sees scrolls on any descendant,
+  // including thinking logs created later in the DOM.
+  document.addEventListener('scroll', (ev) => {
+    const t = ev.target;
+    if (!(t instanceof Element)) return;
+    const isLog = t.hasAttribute('data-thinking-log');
+    const isRoot = t.id === 'messages';
+    if (!isLog && !isRoot) return;
+    if (t.__thinkingAutoScroll) {
+      // Our own glide — only clear the guard once it lands at the bottom.
+      if (isNearBottom(t)) t.__thinkingAutoScroll = false;
+      return;
+    }
+    setFollowPaused(t, !isNearBottom(t));
+  }, true);
+}
+
 function closeThinkingStream() {
   try { if (thinkingSource) thinkingSource.close(); } catch (_) {}
   thinkingSource = null;
@@ -3429,9 +3482,12 @@ function openThinkingStream(convId) {
       if (!el) { closeThinkingStream(); return; }
       el.textContent += msg.text;
       // Auto-scroll the thinking log itself (it has its own overflow area).
-      el.scrollTop = el.scrollHeight;
+      // Follow the logs-page pattern: glide (not snap) only while the reader
+      // hasn't scrolled away; never fight them for scroll position after they
+      // scroll up — resume when they return to the bottom.
+      if (!followPaused(el)) smoothScrollToBottom(el);
       const root = document.getElementById('messages');
-      if (root) root.scrollTop = root.scrollHeight;
+      if (root && !followPaused(root)) smoothScrollToBottom(root);
     }
   };
   thinkingSource.onerror = () => { /* SSE will retry; close on done */ };
