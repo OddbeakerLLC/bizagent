@@ -45,16 +45,54 @@ function isNearBottom(el) {
   return el.scrollHeight - el.scrollTop - el.clientHeight < 48;
 }
 
-// Smooth-scroll follow, mirroring the thinking-tab pattern (app.js): glide via
-// scrollTo({ behavior: 'smooth' }) instead of hard-snapping, and guard the
-// glide's own intermediate scroll events so the pane's scroll handler never
-// mistakes our auto-scroll for a user scroll-up (which would pause follow).
+// Smooth-scroll follow, mirroring the thinking-tab pattern (app.js): glide
+// instead of hard-snapping, and guard the glide's own intermediate scroll
+// events so the pane's scroll handler never mistakes our auto-scroll for a
+// user scroll-up (which would pause follow).
+//
+// Speed: the browser's native behavior:'smooth' glide read far too fast on the
+// streaming log, so the glide is animated here instead, one rAF tick at a
+// time. Each tick moves LOGS_GLIDE_FRACTION of the remaining distance —
+// exactly one quarter of the 0.25 per-tick step a native-style smooth glide
+// covers — i.e. the scroll runs 4x slower while staying smooth. The target is
+// re-read every tick, so chunks arriving mid-glide simply extend it.
+const LOGS_GLIDE_FRACTION = 0.0625; // 0.25 native-style per-tick step / 4
+
+function cancelLogsGlide(el) {
+  if (!el) return;
+  if (el.__logsGlideRaf) {
+    cancelAnimationFrame(el.__logsGlideRaf);
+    el.__logsGlideRaf = 0;
+  }
+  el.__logsGlideTop = null;
+}
+
 function smoothScrollToBottom(el) {
   if (!el) return;
+  cancelLogsGlide(el);
   el.__logsAutoScroll = true;
-  el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   clearTimeout(el.__logsAutoScrollTimer);
-  el.__logsAutoScrollTimer = setTimeout(() => { el.__logsAutoScroll = false; }, 600);
+  const step = () => {
+    el.__logsGlideRaf = 0;
+    const max = Math.max(0, el.scrollHeight - el.clientHeight);
+    const remaining = max - el.scrollTop;
+    if (remaining <= 1) {
+      if (remaining > 0) el.scrollTop = max;
+      el.__logsAutoScroll = false;
+      el.__logsGlideTop = null;
+      return;
+    }
+    el.scrollTop = Math.min(max, el.scrollTop + remaining * LOGS_GLIDE_FRACTION);
+    el.__logsGlideTop = el.scrollTop;
+    el.__logsGlideRaf = requestAnimationFrame(step);
+  };
+  step();
+  // Safety net: never leave the guard stuck (e.g. rAF throttled in a hidden
+  // tab) — the old 600 ms settle timer, widened for the slower glide.
+  el.__logsAutoScrollTimer = setTimeout(() => {
+    cancelLogsGlide(el);
+    el.__logsAutoScroll = false;
+  }, 8000);
 }
 
 function scrollLogsToBottom() {
@@ -256,10 +294,18 @@ function bindLogsPage() {
   if (pane) {
     pane.addEventListener('scroll', () => {
       if (pane.__logsAutoScroll) {
-        // Our own glide — only clear the guard once it lands at the bottom;
-        // never treat intermediate glide events as a user scroll-up.
-        if (isNearBottom(pane)) pane.__logsAutoScroll = false;
-        return;
+        // Our own glide — intermediate events are expected. But if scrollTop
+        // fell below the last position we auto-applied, the reader scrolled
+        // up mid-glide: cancel the glide and treat it as a user scroll-up.
+        if (pane.__logsGlideTop != null && pane.scrollTop < pane.__logsGlideTop - 1) {
+          cancelLogsGlide(pane);
+          pane.__logsAutoScroll = false;
+        } else {
+          // Only clear the guard once the glide lands at the bottom;
+          // never treat intermediate glide events as a user scroll-up.
+          if (isNearBottom(pane)) pane.__logsAutoScroll = false;
+          return;
+        }
       }
       if (!follow) return;
       if (isNearBottom(pane)) {
