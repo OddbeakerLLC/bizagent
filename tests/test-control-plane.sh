@@ -206,24 +206,26 @@ grep -q "bindThinkingScrollWatchers" "$ROOT/control-plane/public/app.js" \
   || fail "UI missing thinking scroll watchers"
 grep -q "el.scrollTop = el.scrollHeight" "$ROOT/control-plane/public/app.js" \
   && fail "UI still hard-snaps the thinking log on chunks"
-# Logs page smooth-follow: the log viewer glides on streamed chunks with a
-# 4x-slower rAF glide (per-tick step = 1/4 of the native-style 0.25 step),
-# never hard-snaps, and the glide's own intermediate scroll events are guarded
-# so they never pause follow (a real user scroll-up mid-glide still cancels it).
-grep -q "LOGS_GLIDE_FRACTION" "$ROOT/control-plane/public/logs.js" \
-  || fail "logs page missing the 4x-slow glide fraction"
+# Logs page smooth-follow: the follow checkbox is the only control. While it is
+# on, a small timer scrolls the pane down one line every ~500ms until it
+# reaches the bottom, then stops; new appends restart the timer and never
+# force-scroll the viewport. No rAF glide, no native smooth scroll, no snap.
+grep -q "LOGS_SCROLL_INTERVAL_MS" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page missing the line-scroll timer interval"
+grep -q "setInterval" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page scroll is not timer-driven"
 grep -q "requestAnimationFrame" "$ROOT/control-plane/public/logs.js" \
-  || fail "logs page glide is not rAF-animated"
+  && fail "logs page still uses a rAF glide instead of the line-scroll timer"
 grep -q "behavior: 'smooth'" "$ROOT/control-plane/public/logs.js" \
-  && fail "logs page still uses native smooth scroll instead of the 4x-slow glide"
+  && fail "logs page still uses native smooth scroll"
 grep -q "__logsAutoScroll" "$ROOT/control-plane/public/logs.js" \
-  || fail "logs page missing smooth-glide guard"
+  && fail "logs page still carries the glide guard machinery"
 grep -q "pane.scrollTop = pane.scrollHeight" "$ROOT/control-plane/public/logs.js" \
   && fail "logs page still hard-snaps the pane on chunks"
-grep -q "20261204-logs-slow-glide" "$ROOT/control-plane/public/logs.html" \
+grep -q "20261204-logs-timer-scroll" "$ROOT/control-plane/public/logs.html" \
   || fail "logs.html missing logs.js cache-bust"
 if command -v node >/dev/null 2>&1; then
-  node --input-type=module - "$ROOT" <<'NODE' || fail "logs smooth-follow behavioral harness failed"
+  node --input-type=module - "$ROOT" <<'NODE' || fail "logs timer-scroll behavioral harness failed"
 import path from 'node:path';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -231,9 +233,10 @@ const root = process.argv[2];
 const src = fs.readFileSync(path.join(root, 'control-plane/public/logs.js'), 'utf8');
 
 // Minimal stub DOM good enough for logs.js: text nodes, a scrollable pane with
-// scrollHeight/scrollTop/clientHeight and listeners. The 4x-slow glide sets
-// scrollTop directly once per rAF tick, so rAF is a manual pump the harness
-// drives frame by frame.
+// scrollHeight/scrollTop/clientHeight and listeners. The line-scroll timer is
+// a manual pump the harness drives tick by tick (one 24px line step per tick —
+// getComputedStyle is absent in the sandbox, so the fallback line height
+// applies deterministically).
 class StubText { constructor(t) { this.textContent = t; this.nodeType = 3; } }
 class StubEl {
   constructor(id) {
@@ -264,12 +267,13 @@ let checked = true;
 Object.defineProperty(els.logsFollow, 'checked', {
   get: () => checked, set: (v) => { checked = !!v; },
 });
-let rafQueue = [];
+let intervals = [];
+let nextIntervalId = 1;
 const sandbox = {
   console,
   setTimeout, clearTimeout,
-  requestAnimationFrame: (fn) => { rafQueue.push(fn); return rafQueue.length; },
-  cancelAnimationFrame: (id) => { rafQueue[id - 1] = null; },
+  setInterval: (fn) => { intervals.push(fn); return nextIntervalId++; },
+  clearInterval: (id) => { intervals[id - 1] = null; },
   EventSource: class { constructor() {} close() {} },
   fetch: () => Promise.resolve({ status: 200, json: async () => ({ agents: [] }) }),
   document: { getElementById: (id) => els[id] || null, createTextNode: (t) => new StubText(t), createElement: () => new StubEl() },
@@ -277,100 +281,81 @@ const sandbox = {
   Node: { TEXT_NODE: 3 },
 };
 vm.createContext(sandbox);
-vm.runInContext(src + '\n;globalThis.__api = { get logsFollow() { return logsFollow; }, get logsUserPaused() { return logsUserPaused; }, maybeAutoscroll, scrollLogsToBottom, paneEl, isNearBottom, ingestChunk, LOGS_GLIDE_FRACTION };', sandbox);
+vm.runInContext(src + '\n;globalThis.__api = { get logsFollow() { return logsFollow; }, maybeAutoscroll, paneEl, isNearBottom, ingestChunk, startLogsScrollTimer, stopLogsScrollTimer, LOGS_SCROLL_INTERVAL_MS };', sandbox);
 const api = sandbox.__api;
 const pane = els.logsPane;
 let fails = 0;
 const ok = (cond, label) => { if (!cond) { fails++; console.error('FAIL: ' + label); } };
-// Run exactly n rAF ticks (one glide step each).
+// Run exactly n timer ticks (one line step each). Interval ids stay stable
+// (the array is never compacted) so clearInterval(id) nulls the right slot.
 const pump = (n) => {
   for (let i = 0; i < n; i++) {
-    const q = rafQueue; rafQueue = [];
-    for (const fn of q) if (fn) fn();
+    const ids = [];
+    for (let j = 0; j < intervals.length; j++) if (intervals[j]) ids.push(j);
+    for (const j of ids) { const fn = intervals[j]; if (fn) fn(); }
   }
 };
-const pendingRaf = () => rafQueue.filter(Boolean).length;
-// Reference glide at the native-style 0.25 per-tick step, from the same state.
-const refFramesToLand = (from, max) => {
-  let pos = from; let n = 0;
-  while (max - pos > 1 && n < 100000) { pos = Math.min(max, pos + (max - pos) * 0.25); n++; }
-  return n;
-};
+const pendingTimers = () => intervals.filter(Boolean).length;
 
 // 1. Boot binds the page (fetch resolves, bindLogsPage runs, stream opens).
 await Promise.resolve(); await Promise.resolve(); await new Promise((r) => setTimeout(r, 5));
 
-// Warm-up chunk establishes the speaker header (its append path autoscrolls too).
-api.ingestChunk({ slug: 'hub', text: 'warm-up' });
-pump(500); // land the warm-up glide completely
+// Warm-up chunk establishes the speaker header; its append path starts the
+// timer, which walks the pane to the bottom one line at a time. (Long enough
+// to overflow the stub pane's 100px clientHeight.)
+api.ingestChunk({ slug: 'hub', text: 'warm-up ' + 'a'.repeat(300) });
+ok(pendingTimers() === 1, 'append starts the line-scroll timer');
+pump(50);
+ok(pendingTimers() === 0, 'timer stops once it reaches the bottom');
+ok(pane.nearBottom, 'timer lands at the bottom');
 
-// 2. Chunk while following: the glide starts, but moves only one quarter of
-// the native-style per-tick step — 4x slower, and definitely not a snap.
+// 2. A chunk while at the bottom restarts the timer; appends never snap.
+const before = pane.scrollTop;
 api.ingestChunk({ slug: 'hub', text: 'x'.repeat(300) });
-const startTop = pane.scrollTop;
-const startRemaining = pane.maxScroll - startTop;
+ok(pendingTimers() === 1, 'new log lines restart a stopped timer');
+ok(pane.scrollTop === before, 'append does not force-scroll the viewport');
 pump(1);
-const firstStep = pane.scrollTop - startTop;
-ok(Math.abs(firstStep - startRemaining * api.LOGS_GLIDE_FRACTION) < 1e-9,
-  'first glide tick moves exactly remaining * 0.0625 (1/4 of the 0.25 native-style step)');
-ok(firstStep < startRemaining * 0.25, 'glide tick is slower than a native-style step');
-ok(pane.scrollTop < pane.maxScroll, 'glide does not snap to the bottom in one tick');
-ok(pendingRaf() === 1, 'glide continues across rAF ticks');
+const step = pane.scrollTop - before;
+ok(step === 24, `each tick scrolls exactly one line (got ${step}px)`);
+ok(pane.scrollTop < pane.maxScroll, 'timer does not jump to the bottom in one tick');
+pump(50);
+ok(pendingTimers() === 0 && pane.nearBottom, 'timer catches up to the tail and stops');
 
-// 3. Frames-to-land is ~4x the native-style reference glide (same distance).
-const refFrames = refFramesToLand(startTop, pane.maxScroll);
-let glideFrames = 0;
-while (pane.__logsAutoScroll && glideFrames < 100000) { pump(1); glideFrames++; }
-ok(!pane.__logsAutoScroll, 'glide lands and clears its guard at the bottom');
-ok(glideFrames > 3.5 * refFrames && glideFrames < 5.5 * refFrames,
-  `glide takes ~4x the reference frames (${glideFrames} vs ${refFrames})`);
-ok(pane.nearBottom, 'glide lands near the bottom');
-
-// 4. Intermediate glide events must not pause follow (the guard).
+// 3. A reader scroll-up while the timer runs stops it (it never fights the
+// reader); the checkbox itself stays on — it is the only control.
 api.ingestChunk({ slug: 'hub', text: 'z'.repeat(300) });
-pump(5); // a few glide ticks, still far from the bottom
-pane.fire('scroll'); // intermediate scroll event from our own glide
-ok(api.logsFollow === true && checked === true && api.logsUserPaused === false,
-  'follow still on mid-glide (intermediate events do not self-pause)');
-
-// 5. A real user scroll-up mid-glide cancels the glide and pauses follow.
-const userTop = pane.__logsGlideTop - 40; // reader scrolled up past our last auto position
+pump(2); // a couple of line steps, still far from the bottom
+const userTop = pane.scrollTop - 40;
 pane.scrollTop = userTop;
 pane.fire('scroll');
-ok(api.logsFollow === false && api.logsUserPaused === true && checked === false,
-  'user scroll-up mid-glide pauses follow and unchecks the box');
-ok(pendingRaf() === 0 && !pane.__logsAutoScroll, 'glide is cancelled by the user scroll-up');
+ok(pendingTimers() === 0, 'user scroll-up stops the timer');
 pump(3);
-ok(pane.scrollTop === userTop, 'cancelled glide does not keep scrolling');
+ok(pane.scrollTop === userTop, 'stopped timer does not keep scrolling');
+ok(api.logsFollow === true && checked === true, 'checkbox stays on after a scroll-up (checkbox is the only control)');
 
-// 6. While paused, new chunks do not scroll the pane.
-const pausedTop = pane.scrollTop;
+// 4. New lines after the scroll-up restart the timer (per spec) and it
+// catches up to the tail again.
 api.ingestChunk({ slug: 'hub', text: 'y'.repeat(300) });
-pump(5);
-ok(pane.scrollTop === pausedTop, 'no autoscroll while the reader is scrolled up');
+ok(pendingTimers() === 1, 'new lines restart the timer after a scroll-up');
+pump(50);
+ok(pendingTimers() === 0 && pane.nearBottom, 'timer catches up after a scroll-up');
 
-// 7. Reader returns to the bottom: follow resumes, checkbox rechecks.
-pane.scrollTop = pane.maxScroll;
-pane.fire('scroll');
-ok(api.logsFollow === true && api.logsUserPaused === false && checked === true,
-  'returning to bottom resumes follow');
-
-// 8. New chunk glides again after resume.
+// 5. Checkbox off: no timer, chunks never scroll the pane.
+const follow = els.logsFollow;
+follow.checked = false;
+follow.fire('change');
+ok(api.logsFollow === false && pendingTimers() === 0, 'checkbox off stops the timer');
+const offTop = pane.scrollTop;
 api.ingestChunk({ slug: 'hub', text: 'w'.repeat(300) });
-pump(1);
-ok(pendingRaf() === 1 && pane.__logsAutoScroll === true, 'autoscroll glides again after resume');
-pump(500);
+pump(10);
+ok(pane.scrollTop === offTop && pendingTimers() === 0, 'checkbox off: manual scrolling, no auto-scroll');
 
-// 9. scrollLogsToBottom (follow re-enable path) also glides at the slow rate.
-pane.scrollTop = Math.max(0, pane.maxScroll - 200);
-pane.fire('scroll');
-api.scrollLogsToBottom();
-const st2 = pane.scrollTop;
-pump(1);
-ok(pane.scrollTop - st2 > 0 && pane.scrollTop - st2 < (pane.maxScroll - st2) * 0.25,
-  'scrollLogsToBottom glides at the 4x-slow rate and re-arms follow');
-ok(api.logsFollow === true, 'scrollLogsToBottom re-arms follow');
-pump(500);
+// 6. Checkbox back on: the timer restarts and walks to the tail.
+follow.checked = true;
+follow.fire('change');
+ok(pendingTimers() === 1, 'checkbox on restarts the timer');
+pump(50);
+ok(pendingTimers() === 0 && pane.nearBottom, 'checkbox on catches up to the tail and stops');
 
 process.exit(fails ? 1 : 0);
 NODE

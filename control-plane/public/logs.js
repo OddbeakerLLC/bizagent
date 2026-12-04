@@ -8,7 +8,8 @@ let logsFilter = FILTER_ALL;
 let logsFiles = [];
 let logsAgents = [];
 let logsFollow = true;
-let logsUserPaused = false;
+let logsScrollTimer = null; // interval id while the line-scroll timer runs
+let logsLastAutoTop = null; // last scrollTop the timer applied (user scroll-up detection)
 let lastSpeaker = '';
 
 function showAuthGate(on) {
@@ -45,69 +46,54 @@ function isNearBottom(el) {
   return el.scrollHeight - el.scrollTop - el.clientHeight < 48;
 }
 
-// Smooth-scroll follow, mirroring the thinking-tab pattern (app.js): glide
-// instead of hard-snapping, and guard the glide's own intermediate scroll
-// events so the pane's scroll handler never mistakes our auto-scroll for a
-// user scroll-up (which would pause follow).
-//
-// Speed: the browser's native behavior:'smooth' glide read far too fast on the
-// streaming log, so the glide is animated here instead, one rAF tick at a
-// time. Each tick moves LOGS_GLIDE_FRACTION of the remaining distance —
-// exactly one quarter of the 0.25 per-tick step a native-style smooth glide
-// covers — i.e. the scroll runs 4x slower while staying smooth. The target is
-// re-read every tick, so chunks arriving mid-glide simply extend it.
-const LOGS_GLIDE_FRACTION = 0.0625; // 0.25 native-style per-tick step / 4
+// Smooth-scroll follow: the follow checkbox is the only control. While it is
+// on, a small timer scrolls the pane down one line every ~500ms until it
+// reaches the bottom, then stops. New log lines restart the timer if it had
+// stopped; appends never force-scroll or yank the viewport. Checkbox off is
+// plain manual scrolling — no auto-scroll at all.
+const LOGS_SCROLL_INTERVAL_MS = 500;
+const LOGS_SCROLL_FALLBACK_LINE = 24; // px, if line-height can't be measured
 
-function cancelLogsGlide(el) {
-  if (!el) return;
-  if (el.__logsGlideRaf) {
-    cancelAnimationFrame(el.__logsGlideRaf);
-    el.__logsGlideRaf = 0;
+function logsLineHeight(el) {
+  try {
+    const lh = parseFloat(getComputedStyle(el).lineHeight);
+    if (Number.isFinite(lh) && lh > 0) return lh;
+  } catch (_err) { /* fall through to the fallback */ }
+  return LOGS_SCROLL_FALLBACK_LINE;
+}
+
+function stopLogsScrollTimer() {
+  if (logsScrollTimer) {
+    clearInterval(logsScrollTimer);
+    logsScrollTimer = null;
   }
-  el.__logsGlideTop = null;
+  logsLastAutoTop = null;
 }
 
-function smoothScrollToBottom(el) {
-  if (!el) return;
-  cancelLogsGlide(el);
-  el.__logsAutoScroll = true;
-  clearTimeout(el.__logsAutoScrollTimer);
-  const step = () => {
-    el.__logsGlideRaf = 0;
-    const max = Math.max(0, el.scrollHeight - el.clientHeight);
-    const remaining = max - el.scrollTop;
-    if (remaining <= 1) {
-      if (remaining > 0) el.scrollTop = max;
-      el.__logsAutoScroll = false;
-      el.__logsGlideTop = null;
-      return;
-    }
-    el.scrollTop = Math.min(max, el.scrollTop + remaining * LOGS_GLIDE_FRACTION);
-    el.__logsGlideTop = el.scrollTop;
-    el.__logsGlideRaf = requestAnimationFrame(step);
-  };
-  step();
-  // Safety net: never leave the guard stuck (e.g. rAF throttled in a hidden
-  // tab) — the old 600 ms settle timer, widened for the slower glide.
-  el.__logsAutoScrollTimer = setTimeout(() => {
-    cancelLogsGlide(el);
-    el.__logsAutoScroll = false;
-  }, 8000);
-}
-
-function scrollLogsToBottom() {
+function startLogsScrollTimer() {
   const pane = paneEl();
-  if (!pane) return;
-  smoothScrollToBottom(pane);
-  logsFollow = true;
-  logsUserPaused = false;
-  const follow = document.getElementById('logsFollow');
-  if (follow) follow.checked = true;
+  if (!pane || logsScrollTimer || !logsFollow) return;
+  if (isNearBottom(pane)) return; // already at the tail
+  logsScrollTimer = setInterval(logsScrollTick, LOGS_SCROLL_INTERVAL_MS);
+}
+
+function logsScrollTick() {
+  const pane = paneEl();
+  if (!pane) { stopLogsScrollTimer(); return; }
+  const max = Math.max(0, pane.scrollHeight - pane.clientHeight);
+  const remaining = max - pane.scrollTop;
+  if (remaining <= 1) {
+    if (remaining > 0) pane.scrollTop = max;
+    stopLogsScrollTimer();
+    return;
+  }
+  pane.scrollTop = Math.min(max, pane.scrollTop + logsLineHeight(pane));
+  logsLastAutoTop = pane.scrollTop;
 }
 
 function maybeAutoscroll() {
-  if (!logsFollow || logsUserPaused) return;
-  smoothScrollToBottom(paneEl());
+  // Appends never force-scroll; they just (re)arm the line-scroll timer.
+  startLogsScrollTimer();
 }
 
 function agentRecord(slug) {
@@ -286,36 +272,18 @@ function bindLogsPage() {
     follow.checked = true;
     follow.addEventListener('change', () => {
       logsFollow = !!follow.checked;
-      logsUserPaused = !logsFollow;
-      if (logsFollow) maybeAutoscroll();
+      if (logsFollow) startLogsScrollTimer();
+      else stopLogsScrollTimer();
     });
   }
   const pane = paneEl();
   if (pane) {
     pane.addEventListener('scroll', () => {
-      if (pane.__logsAutoScroll) {
-        // Our own glide — intermediate events are expected. But if scrollTop
-        // fell below the last position we auto-applied, the reader scrolled
-        // up mid-glide: cancel the glide and treat it as a user scroll-up.
-        if (pane.__logsGlideTop != null && pane.scrollTop < pane.__logsGlideTop - 1) {
-          cancelLogsGlide(pane);
-          pane.__logsAutoScroll = false;
-        } else {
-          // Only clear the guard once the glide lands at the bottom;
-          // never treat intermediate glide events as a user scroll-up.
-          if (isNearBottom(pane)) pane.__logsAutoScroll = false;
-          return;
-        }
-      }
-      if (!follow) return;
-      if (isNearBottom(pane)) {
-        logsUserPaused = false;
-        logsFollow = true;
-        follow.checked = true;
-      } else {
-        logsUserPaused = true;
-        logsFollow = false;
-        follow.checked = false;
+      // The timer's own ticks fire scroll events too; only a scroll-up past
+      // the last auto-applied position is a real reader scroll — stop the
+      // timer so it never fights the reader (new lines restart it).
+      if (logsScrollTimer && logsLastAutoTop != null && pane.scrollTop < logsLastAutoTop - 1) {
+        stopLogsScrollTimer();
       }
     });
   }
