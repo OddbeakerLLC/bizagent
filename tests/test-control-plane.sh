@@ -206,6 +206,130 @@ grep -q "bindThinkingScrollWatchers" "$ROOT/control-plane/public/app.js" \
   || fail "UI missing thinking scroll watchers"
 grep -q "el.scrollTop = el.scrollHeight" "$ROOT/control-plane/public/app.js" \
   && fail "UI still hard-snaps the thinking log on chunks"
+# Logs page smooth-follow: the log viewer glides on streamed chunks (same
+# behavior:'smooth' pattern), never hard-snaps, and the glide's own intermediate
+# scroll events are guarded so they never pause follow.
+grep -q "behavior: 'smooth'" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page missing smooth scrolling on streamed chunks"
+grep -q "__logsAutoScroll" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page missing smooth-glide guard"
+grep -q "pane.scrollTop = pane.scrollHeight" "$ROOT/control-plane/public/logs.js" \
+  && fail "logs page still hard-snaps the pane on chunks"
+grep -q "20261203-logs-smooth-follow" "$ROOT/control-plane/public/logs.html" \
+  || fail "logs.html missing logs.js cache-bust"
+if command -v node >/dev/null 2>&1; then
+  node --input-type=module - "$ROOT" <<'NODE' || fail "logs smooth-follow behavioral harness failed"
+import path from 'node:path';
+import fs from 'node:fs';
+import vm from 'node:vm';
+const root = process.argv[2];
+const src = fs.readFileSync(path.join(root, 'control-plane/public/logs.js'), 'utf8');
+
+// Minimal stub DOM good enough for logs.js: text nodes, a scrollable pane with
+// scrollHeight/scrollTop/clientHeight, listeners, and a scrollTo() that emulates
+// a smooth glide by firing intermediate scroll events before landing.
+class StubText { constructor(t) { this.textContent = t; this.nodeType = 3; } }
+class StubEl {
+  constructor(id) {
+    this.id = id; this.children = []; this.scrollTop = 0; this.clientHeight = 100;
+    this.dataset = {}; this.calls = []; this.listeners = {};
+  }
+  get textContent() { return this.children.map((c) => c.textContent).join(''); }
+  set textContent(v) { this.children = v ? [new StubText(String(v))] : []; }
+  get firstChild() { return this.children[0] || null; }
+  appendChild(n) { this.children.push(n); return n; }
+  removeChild(n) { const i = this.children.indexOf(n); if (i >= 0) this.children.splice(i, 1); }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  fire(type) { for (const fn of this.listeners[type] || []) fn(); }
+  get scrollHeight() { return this.children.reduce((a, c) => a + c.textContent.length, 0); }
+  get nearBottom() { return this.scrollHeight - this.scrollTop - this.clientHeight < 48; }
+  scrollTo(opts) {
+    this.calls.push(opts);
+    const max = Math.max(0, this.scrollHeight - this.clientHeight);
+    const target = Math.min(opts.top, max);
+    // Emulate the browser: several intermediate scroll events, then land.
+    for (const frac of [0.25, 0.5, 0.75]) {
+      this.scrollTop = this.scrollTop + (target - this.scrollTop) * frac;
+      this.fire('scroll');
+    }
+    this.scrollTop = target;
+    this.fire('scroll');
+  }
+}
+const els = {
+  logsPane: new StubEl('logsPane'),
+  logsFollow: new StubEl('logsFollow'),
+  logsFilterSelect: new StubEl('logsFilterSelect'),
+  logsStatus: new StubEl('logsStatus'),
+  logsAuthGate: new StubEl('logsAuthGate'),
+  logsMain: new StubEl('logsMain'),
+  logsAuthLabel: new StubEl('logsAuthLabel'),
+};
+let checked = true;
+Object.defineProperty(els.logsFollow, 'checked', {
+  get: () => checked, set: (v) => { checked = !!v; },
+});
+const sandbox = {
+  console,
+  setTimeout, clearTimeout,
+  EventSource: class { constructor() {} close() {} },
+  fetch: () => Promise.resolve({ status: 200, json: async () => ({ agents: [] }) }),
+  document: { getElementById: (id) => els[id] || null, createTextNode: (t) => new StubText(t), createElement: () => new StubEl() },
+  window: { addEventListener: () => {} },
+  Node: { TEXT_NODE: 3 },
+};
+vm.createContext(sandbox);
+vm.runInContext(src + '\n;globalThis.__api = { get logsFollow() { return logsFollow; }, get logsUserPaused() { return logsUserPaused; }, maybeAutoscroll, scrollLogsToBottom, paneEl, isNearBottom, ingestChunk };', sandbox);
+const api = sandbox.__api;
+const pane = els.logsPane;
+let fails = 0;
+const ok = (cond, label) => { if (!cond) { fails++; console.error('FAIL: ' + label); } };
+
+// 1. Boot binds the page (fetch resolves, bindLogsPage runs, stream opens).
+await Promise.resolve(); await Promise.resolve(); await new Promise((r) => setTimeout(r, 5));
+
+// Warm-up chunk establishes the speaker header (its append path autoscrolls too).
+api.ingestChunk({ slug: 'hub', text: 'warm-up' });
+
+// 2. Chunk while following: glides smoothly, not a snap.
+pane.calls.length = 0;
+api.ingestChunk({ slug: 'hub', text: 'x'.repeat(300) });
+ok(pane.calls.length === 1 && pane.calls[0].behavior === 'smooth', 'chunk glides via scrollTo behavior smooth');
+ok(pane.calls[0].top === pane.scrollHeight, 'glide targets the bottom');
+
+// 3. Intermediate glide events must not pause follow (the guard).
+ok(api.logsFollow === true && checked === true && api.logsUserPaused === false, 'follow still on right after glide starts');
+// (intermediate events already fired inside scrollTo stub — follow survived them)
+ok(pane.__logsAutoScroll !== true || pane.nearBottom, 'glide guard cleared once landed at bottom');
+
+// 4. User scrolls up mid-stream: follow pauses, checkbox unchecks.
+pane.scrollTop = Math.max(0, pane.scrollHeight - pane.clientHeight - 200);
+pane.fire('scroll');
+ok(api.logsFollow === false && api.logsUserPaused === true && checked === false, 'user scroll-up pauses follow and unchecks the box');
+
+// 5. While paused, new chunks do not scroll the pane.
+pane.calls.length = 0;
+api.maybeAutoscroll();
+ok(pane.calls.length === 0, 'no autoscroll while the reader is scrolled up');
+
+// 6. Reader returns to the bottom: follow resumes, checkbox rechecks.
+pane.scrollTop = pane.scrollHeight - pane.clientHeight;
+pane.fire('scroll');
+ok(api.logsFollow === true && api.logsUserPaused === false && checked === true, 'returning to bottom resumes follow');
+
+// 7. New chunk glides again after resume.
+pane.calls.length = 0;
+api.ingestChunk({ slug: 'hub', text: 'y'.repeat(300) });
+ok(pane.calls.length === 1 && pane.calls[0].behavior === 'smooth', 'autoscroll glides again after resume');
+
+// 8. scrollLogsToBottom (follow re-enable path) also glides and re-arms follow.
+pane.calls.length = 0;
+api.scrollLogsToBottom();
+ok(pane.calls.length === 1 && pane.calls[0].behavior === 'smooth' && api.logsFollow === true, 'scrollLogsToBottom glides and re-arms follow');
+
+process.exit(fails ? 1 : 0);
+NODE
+fi
 # 2. Products list: header + three-line rows (product name / agent name / model).
 grep -q "Products" "$ROOT/control-plane/public/index.html" \
   || fail "rail header is not 'Products'"

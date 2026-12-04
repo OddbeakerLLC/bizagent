@@ -45,10 +45,22 @@ function isNearBottom(el) {
   return el.scrollHeight - el.scrollTop - el.clientHeight < 48;
 }
 
+// Smooth-scroll follow, mirroring the thinking-tab pattern (app.js): glide via
+// scrollTo({ behavior: 'smooth' }) instead of hard-snapping, and guard the
+// glide's own intermediate scroll events so the pane's scroll handler never
+// mistakes our auto-scroll for a user scroll-up (which would pause follow).
+function smoothScrollToBottom(el) {
+  if (!el) return;
+  el.__logsAutoScroll = true;
+  el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  clearTimeout(el.__logsAutoScrollTimer);
+  el.__logsAutoScrollTimer = setTimeout(() => { el.__logsAutoScroll = false; }, 600);
+}
+
 function scrollLogsToBottom() {
   const pane = paneEl();
   if (!pane) return;
-  pane.scrollTop = pane.scrollHeight;
+  smoothScrollToBottom(pane);
   logsFollow = true;
   logsUserPaused = false;
   const follow = document.getElementById('logsFollow');
@@ -57,9 +69,7 @@ function scrollLogsToBottom() {
 
 function maybeAutoscroll() {
   if (!logsFollow || logsUserPaused) return;
-  const pane = paneEl();
-  if (!pane) return;
-  pane.scrollTop = pane.scrollHeight;
+  smoothScrollToBottom(paneEl());
 }
 
 function agentRecord(slug) {
@@ -245,6 +255,12 @@ function bindLogsPage() {
   const pane = paneEl();
   if (pane) {
     pane.addEventListener('scroll', () => {
+      if (pane.__logsAutoScroll) {
+        // Our own glide — only clear the guard once it lands at the bottom;
+        // never treat intermediate glide events as a user scroll-up.
+        if (isNearBottom(pane)) pane.__logsAutoScroll = false;
+        return;
+      }
       if (!follow) return;
       if (isNearBottom(pane)) {
         logsUserPaused = false;
