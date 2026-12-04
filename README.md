@@ -108,10 +108,10 @@ The installer's default provider is **Venice**; pick a different one when the in
 | Provider | `BIZAGENT_PROVIDER` value | API key env var | Where to get the key |
 |---|---|---|---|
 | Venice *(default)* | `venice` | `VENICE_API_KEY` | [venice.ai/settings/api](https://venice.ai/settings/api) |
-| Grok (xAI) | `grok` | `XAI_API_KEY` | xAI console |
-| ChatGPT (OpenAI) | `chatgpt` | `OPENAI_API_KEY` | OpenAI platform |
-| Claude (Anthropic) | `claude` | `ANTHROPIC_API_KEY` | Anthropic Console |
-| Gemini (Google) | `gemini` | `GEMINI_API_KEY` | Google AI Studio |
+| Grok (xAI) | `grok` | `XAI_API_KEY` | [console.x.ai](https://console.x.ai/home) |
+| ChatGPT (OpenAI) | `chatgpt` | `OPENAI_API_KEY` | [platform.openai.com](https://platform.openai.com) |
+| Claude (Anthropic) | `claude` | `ANTHROPIC_API_KEY` | [platform.claude.com](https://platform.claude.com) |
+| Gemini (Google) | `gemini` | `GEMINI_API_KEY` | [aistudio.google.com](https://aistudio.google.com/apikey) |
 | Ollama (local) | `ollama` | none needed | runs on your own machine |
 
 ## Install details
