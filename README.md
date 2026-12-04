@@ -57,7 +57,7 @@ You ask the hub for the big picture; it digests every journal and reports back.
 > directory, SSH keys, `.env` files, and more.
 >
 > **Strongly recommended: create a dedicated OS user for BizAgent** — see
-> **Step 1 (optional)** in the Quick Start below. Running as a dedicated user
+> **Recommended: a dedicated OS user** under Install details below. Running as a dedicated user
 > is the single most effective way to contain the risk of an agent making an
 > unintended change to your system.
 
@@ -65,25 +65,60 @@ You ask the hub for the big picture; it digests every journal and reports back.
 
 ## Quick start
 
-Three steps — one command does the work.
+Three steps: get an API key, run one command, open the web UI.
 
-> [!IMPORTANT]
-> **Get your LLM API key *before* you start the install.** The installer will
-> ask you to pick a provider and then prompt for that provider's API key — and
-> it will **not complete until a valid key is entered** (it validates the key
-> with a tiny "hello" request before proceeding). So grab your key now and have
-> it ready at install time to keep the flow friction-free.
->
-> The default provider is **Venice** — get a key at
-> [venice.ai](https://venice.ai/). For other providers see the
-> [provider table](#llm-providers) below. You can also hand the key off
-> non-interactively so the installer never pauses:
-> `curl -fsSL https://raw.githubusercontent.com/OddbeakerLLC/bizagent/main/install.sh | BIZAGENT_API_KEY=... bash`
->
-> (Put the variable on the `bash` side of the pipe — `BIZAGENT_API_KEY=... curl … | bash`
-> applies it to `curl` only, and the installer never sees it.)
+### Step 1 — Get a Venice API key
 
-**Step 1 (optional).** Create a dedicated OS user (strongly recommended):
+BizAgent's default LLM provider is **Venice** ([venice.ai](https://venice.ai/)):
+
+1. Create an account at [venice.ai](https://venice.ai/) (or sign in).
+2. Open **Settings → API keys** at [venice.ai/settings/api](https://venice.ai/settings/api).
+3. Create a new API key and copy it — you will paste it into the installer in the next step. The installer validates the key with a tiny "hello" request and **will not complete until a valid key is entered**, so have it ready.
+
+Prefer a different provider (Grok, ChatGPT, Claude, Gemini, Ollama)? See the [provider table](#llm-providers) below — pick it during install or set `BIZAGENT_PROVIDER`.
+
+### Step 2 — Run the installer
+
+**Linux or macOS** (also works inside WSL on Windows):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/OddbeakerLLC/bizagent/main/install.sh | bash
+```
+
+**Windows** — click the **Start** button, type `PowerShell`, click **Windows PowerShell**, then paste this line and press Enter:
+
+```powershell
+irm https://raw.githubusercontent.com/OddbeakerLLC/bizagent/main/install.ps1 | iex
+```
+
+The Windows one-liner installs WSL + Ubuntu if they are missing and then runs the Linux installer inside Ubuntu — every question (provider, API key) is asked right in the same window. It is safe to re-run any time; if Windows must reboot to finish WSL setup, paste the same line again after the reboot. Full details: [Windows](#windows) below.
+
+The installer installs all runtime dependencies itself (see [Dependencies](#dependencies)), asks you to pick a provider and paste its API key, starts the control plane, and prints your URL. Before every question it clears the screen and prints **"The installer is waiting for your answer."** so dependency output can't bury the prompt.
+
+Non-interactive / headless: hand the key to the installer without prompts — `curl -fsSL https://raw.githubusercontent.com/OddbeakerLLC/bizagent/main/install.sh | BIZAGENT_API_KEY=... bash` (put the variable on the `bash` side of the pipe — `BIZAGENT_API_KEY=... curl … | bash` applies it to `curl` only, and the installer never sees it). On Windows, set `$env:BIZAGENT_API_KEY = '...'` before the one-liner. More: [Headless and non-interactive installs](#headless-and-non-interactive-installs).
+
+### Step 3 — Open the web UI
+
+Open the URL shown in your terminal (or `http://localhost:8787` if it doesn't appear). Create a login, then chat with PTL to finish onboarding (products, projects, prefs). Verify launch readiness anytime with `bash scripts/check-hub-ready.sh`.
+
+## LLM providers
+
+The installer's default provider is **Venice**; pick a different one when the installer asks, or set `BIZAGENT_PROVIDER=<value>` up front. Keys are stored in `.bizagent/env` (mode 600, never committed).
+
+| Provider | `BIZAGENT_PROVIDER` value | API key env var | Where to get the key |
+|---|---|---|---|
+| Venice *(default)* | `venice` | `VENICE_API_KEY` | [venice.ai/settings/api](https://venice.ai/settings/api) |
+| Grok (xAI) | `grok` | `XAI_API_KEY` | xAI console |
+| ChatGPT (OpenAI) | `chatgpt` | `OPENAI_API_KEY` | OpenAI platform |
+| Claude (Anthropic) | `claude` | `ANTHROPIC_API_KEY` | Anthropic Console |
+| Gemini (Google) | `gemini` | `GEMINI_API_KEY` | Google AI Studio |
+| Ollama (local) | `ollama` | none needed | runs on your own machine |
+
+## Install details
+
+### Recommended: a dedicated OS user (Linux)
+
+Optional but strongly recommended:
 
 ```sh
 # Pre-install system dependencies (requires sudo/root) — optional but fastest
@@ -103,6 +138,8 @@ PlantUML so the web UI diagram preview still works. Pre-installing the packages
 above (or granting passwordless `sudo` for the package manager) is still the
 smoothest path.
 
+### Headless and non-interactive installs
+
 > **Headless server (VPS, SSH-only)?** Prefer non-interactive key handoff:
 > `curl -fsSL ... | BIZAGENT_API_KEY=... bash` (writes `.bizagent/env` for the
 > default LLM provider, Venice / `VENICE_API_KEY` unless `BIZAGENT_PROVIDER` is set).
@@ -110,17 +147,13 @@ smoothest path.
 > `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `VENICE_API_KEY`) before install.
 > Browser-only login is not enough for hub turns.
 
-**Step 2.** Run the installer (macOS, Linux, or WSL on Windows):
+### What the installer does
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/OddbeakerLLC/bizagent/main/install.sh | bash
-```
-
-This installs **all runtime dependencies first** if missing — `git`, `python3`,
-`curl`, **Node.js 18+**/`npm`, `cron`, **Java (JRE 17+)**, **Graphviz (`dot`)**, and
+It installs **all runtime dependencies first** if missing — `git`, `python3`,
+`curl`, **Node.js 22+**/`npm`, `cron`, **Java (JRE 17+)**, **Graphviz (`dot`)**, and
 **PlantUML** (jar + wrapper; needed for the web UI diagram preview) — then
 installs the **bizagent-agent** runtime; sets a default LLM provider (override
-with `BIZAGENT_PROVIDER=chatgpt|claude|gemini|…`); **prompts for that
+with `BIZAGENT_PROVIDER=venice|grok|chatgpt|claude|gemini|ollama`); **prompts for that
 provider’s API key** into `.bizagent/env` (mode 600, never committed); writes
 tool path hints (`PLANTUML_SH`, `GRAPHVIZ_DOT`, `JAVA_HOME`) into the same env
 file when user-local tools were used; runs `scripts/check-hub-ready.sh`; starts
@@ -132,6 +165,8 @@ clears the screen and prints **"The installer is waiting for your answer."** so
 dependency output can't bury the prompt. Non-interactive runs
 (`BIZAGENT_NONINTERACTIVE=1`, or no terminal attached) skip this silently.
 
+### Dependencies
+
 | Dependency | Why | Package names (apt / dnf / brew) | User-local fallback |
 |---|---|---|---|
 | git | clone hub + product repos | `git` | — (required via pkg) |
@@ -142,6 +177,8 @@ dependency output can't bury the prompt. Non-interactive runs
 | Java 17+ | PlantUML renderer | `openjdk-17-jre-headless` / `java-17-openjdk-headless` / `openjdk@17` | Temurin JDK → `~/.bizagent/tools/jdk` |
 | Graphviz (`dot`) | PlantUML non-sequence diagrams | `graphviz` | deb-extract or wrapper → `~/.bizagent/tools/` |
 | PlantUML | web UI `.puml` → SVG preview | `plantuml` | jar + `plantuml.sh` → `~/.bizagent/tools/` |
+
+### Optional add-ons
 
 **Optional — console TTS (Kokoro via oddbeaker-tts).** The installer runs
 `scripts/install-oddbeaker-tts.sh` after cloning: installs the shared daemon on
@@ -244,11 +281,9 @@ source override is active.
 
 ### Windows
 
-bizagent schedules its maintenance passes with `cron`, so on Windows you'll need WSL.
-One PowerShell line installs WSL + Ubuntu and then runs the installer inside
-Ubuntu for you. To open PowerShell: click the **Start** button, type
-`PowerShell`, and click **Windows PowerShell**. Then paste this line and press
-Enter:
+BizAgent schedules its maintenance passes with `cron`, so on Windows it runs
+inside WSL. One PowerShell line (from the [Quick start](#quick-start) above)
+installs WSL + Ubuntu and then runs the installer inside Ubuntu for you:
 
 ```powershell
 irm https://raw.githubusercontent.com/OddbeakerLLC/bizagent/main/install.ps1 | iex
@@ -558,12 +593,6 @@ restores it on the target with path/host/port re-binding and a post-move
 verification. See `docs/MIGRATION.md` for what is copied verbatim vs
 regenerated.
 
-### Enterprise server (hosted) installs
-
-`install/install-enterprise.sh` installs BizAgent as an always-on Enterprise
-server: systemd system service, TLS (self-signed or your own cert), console
-auth init, and an enterprise settings profile. See `docs/ENTERPRISE-INSTALL.md`.
-
 ---
 
 ## What PTL asks during setup
@@ -603,7 +632,7 @@ writing them. The installer itself does not add these lines.
 
 Two ways to pre-configure a fresh hub instead of starting from a blank interview:
 
-- **Business-type presets** — PTL asks what kind of business you run; the answer maps to a preset (`templates/business-presets.json`, ~10 verticals) that pre-sets agent roles, approval gates, and feature defaults. Everything stays overridable in `registry.json` → `settings.business_type`. See [`docs/ONBOARDING-BUSINESS-PRESETS.md`](docs/ONBOARDING-BUSINESS-PRESETS.md).
+- **Business-type presets** — PTL asks what kind of business you run; the answer maps to a preset (`templates/business-presets.json`, 8 verticals) that pre-sets agent roles, approval gates, and feature defaults. Everything stays overridable in `registry.json` → `settings.business_type`. See [`docs/ONBOARDING-BUSINESS-PRESETS.md`](docs/ONBOARDING-BUSINESS-PRESETS.md).
 - **Industry templates** — deeper vertical configuration (accounting, law, fitness training, …) shipped as `templates/industries/<slug>.json`: agents, behaviors, system prompts, routines, and privacy guardrails, with customer answers substituted into `{{variables}}` at install time (`install.sh --template <slug> --answers answers.json`). A new vertical is a new JSON file — no code changes. See [`docs/industry-templates.md`](docs/industry-templates.md).
 
 ---
@@ -620,7 +649,8 @@ bizagent/
 ├── install.ps1              Windows one-liner (WSL + Ubuntu bootstrap)
 ├── install/
 │   ├── install.sh             control-plane installer (npm, service, start, browser open)
-│   ├── bizagent-control-plane.service  systemd unit template
+│   ├── bizagent-control-plane.service  systemd user unit template
+│   ├── bizagent-control-plane-system.service  systemd system unit template
 │   └── bizagent-llmapi.service          llmapi systemd user unit template
 ├── scripts/
 │   ├── bizagent-control-plane.js  Node control-plane CLI + write-message
