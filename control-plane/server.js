@@ -2873,6 +2873,13 @@ function start(hubInput) {
     };
     healthTick();
     setInterval(healthTick, 45 * 1000);
+    // GC / event-loop pause observability (2026-12-04 log-viewer stall
+    // investigation): logs gc_pause / event_loop_stall events to
+    // structured.log so multi-second UI stalls can be attributed to Node GC
+    // vs other event-loop blocking. Monitoring only — never tunes GC.
+    try {
+      require("./lib/gc-watch").startGcWatch(config.hub, logEvent);
+    } catch (_err) { /* monitoring must never break boot */ }
   };
   // Listen errors (port busy, permissions, ...) previously fell through to the
   // uncaughtException crash handler, which only writes a structured-log event —

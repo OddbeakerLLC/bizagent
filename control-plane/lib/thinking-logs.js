@@ -7,6 +7,7 @@
  */
 const fs = require("fs");
 const path = require("path");
+const { logEvent } = require("./structured-log");
 
 const THINKING_LOG_RE = /^dispatch-([A-Za-z0-9._-]+)\.log$/;
 const INITIAL_BYTES = 32 * 1024;
@@ -17,6 +18,12 @@ const ALL_TAIL_LINES = 20;
 const TAIL_WINDOW_BYTES = 64 * 1024;
 const POLL_MS = 500;
 const RESCAN_MS = 3000;
+// Slow-tick observability (2026-12-04 log-viewer stall investigation): a
+// stream poll tick that takes >= this long means the tail loop's synchronous
+// fs reads (or anything else on the loop) delayed the SSE feed — logged as
+// `logs_stream_tick_slow` so stalls can be attributed to fs reads vs GC
+// (gc-watch.js) vs other loop blocking.
+const LOGS_TICK_SLOW_MS = Number(process.env.BIZAGENT_LOGS_TICK_SLOW_MS) || 200;
 
 function logsDir(hub) {
   return path.join(path.resolve(hub), "logs");
@@ -203,6 +210,12 @@ function streamThinkingLogs(hub, req, res, filterRaw) {
   };
 
   const tick = () => {
+    // Slow-tick observability: measure the whole poll (rescan + sync reads +
+    // writes) and log ticks that stall the loop. try/finally so early breaks
+    // still record the duration.
+    const tickStartedAt = Date.now();
+    let tickBytes = 0;
+    try {
     rescan(false);
     const matched = filesMatchingFilter(files, filter);
     const burst = filter === "all" ? MAX_BURST_BYTES : CATCHUP_BYTES;
@@ -233,7 +246,24 @@ function streamThinkingLogs(hub, req, res, filterRaw) {
         before = chunk.offset;
         if (!chunk.text) break;
         sendEvent({ file: file.name, slug: file.slug, text: chunk.text });
-        remaining -= Buffer.byteLength(chunk.text);
+        const textBytes = Buffer.byteLength(chunk.text);
+        tickBytes += textBytes;
+        remaining -= textBytes;
+      }
+    }
+    } finally {
+      const tickMs = Date.now() - tickStartedAt;
+      if (tickMs >= LOGS_TICK_SLOW_MS) {
+        try {
+          logEvent(hub, {
+            event: "logs_stream_tick_slow",
+            status: "warn",
+            duration_ms: tickMs,
+            bytes_read: tickBytes,
+            files: filesMatchingFilter(files, filter).length,
+            filter,
+          });
+        } catch (_err) { /* ignore */ }
       }
     }
   };

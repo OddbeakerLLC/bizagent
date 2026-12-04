@@ -71,6 +71,50 @@ const LOGS_LINE_TRAVEL_MS = 350; // ms of auto-scroll travel per line of height
 const LOGS_SCROLL_FALLBACK_LINE = 24; // px, if line-height can't be measured
 const LOGS_CATCHUP_QUIET_MS = 1200; // backfill considered done after this much quiet
 const LOGS_PROGRAMMATIC_MS = 300; // settle window after a programmatic scroll/trim
+// Stall observability (2026-12-04): the operator reported multi-second freezes
+// during long scroll sessions. Both sides can stall and both are detected
+// cheaply here and in the control plane:
+//  - client: a scroll-timer tick firing far later than its interval means this
+//    page's main thread was blocked for about that long (browser GC, a long
+//    task, rendering) — the freeze the reader actually sees; longtask entries
+//    (where supported) record the same block with attribution.
+//  - server: Node GC pauses / event-loop stalls pause the SSE stream instead —
+//    monitored control-plane-side (lib/gc-watch.js, logs_stream_tick_slow).
+// Episodes go to console.warn and a small in-memory ring (window.__logsStalls,
+// last 20) so a freeze can be reported after the fact without devtools open.
+const LOGS_STALL_WARN_MS = 2000;
+let logsLastTickAt = 0;
+
+function recordLogsStall(entry) {
+  try {
+    const ring = (window.__logsStalls = window.__logsStalls || []);
+    ring.push(entry);
+    if (ring.length > 20) ring.shift();
+    console.warn(`logs page stall ~${entry.stall_ms} ms (${entry.kind})`, entry);
+  } catch (_err) { /* monitoring must never break scrolling */ }
+}
+
+(function installLogsLongtaskObserver() {
+  if (typeof PerformanceObserver === 'undefined' || typeof window === 'undefined') return;
+  try {
+    const obs = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        if (entry.duration < LOGS_STALL_WARN_MS) continue;
+        const attribution = (entry.attribution || [])
+          .map((a) => a && a.name)
+          .filter(Boolean)
+          .join(',');
+        recordLogsStall({
+          at: new Date(Date.now() - entry.duration).toISOString(),
+          stall_ms: Math.round(entry.duration),
+          kind: 'longtask',
+          attribution: attribution || undefined,
+        });
+      }
+    });
+    obs.observe({ entryTypes: ['longtask'] });
+  } catch (_err) { /* unsupported: timer-drift detection still covers it */ }
+})();
 
 function logsLineHeight(el) {
   if (logsLineHeightPx > 0) return logsLineHeightPx;
@@ -101,18 +145,34 @@ function stopLogsScrollTimer() {
     logsScrollTimer = null;
   }
   logsLastAutoTop = null;
+  logsLastTickAt = 0; // stale last-tick would read as a huge drift on restart
 }
 
 function startLogsScrollTimer() {
   const pane = paneEl();
   if (!pane || logsScrollTimer || !logsFollow) return;
   if (isNearBottom(pane)) return; // already at the tail
+  logsLastTickAt = 0;
   logsScrollTimer = setInterval(logsScrollTick, logsScrollIntervalMs(pane));
 }
 
 function logsScrollTick() {
   const pane = paneEl();
   if (!pane) { stopLogsScrollTimer(); return; }
+  const now = Date.now();
+  if (logsLastTickAt > 0) {
+    // Main-thread stall detection: the interval fires late by roughly the
+    // time the thread was blocked (browser GC, long task, rendering).
+    const late = now - (logsLastTickAt + logsScrollIntervalMs(pane));
+    if (late >= LOGS_STALL_WARN_MS) {
+      recordLogsStall({
+        at: new Date(now).toISOString(),
+        stall_ms: Math.round(logsScrollIntervalMs(pane) + late),
+        kind: 'timer-drift',
+      });
+    }
+  }
+  logsLastTickAt = now;
   if (logsLastAutoTop != null && Date.now() >= logsProgrammaticUntil
     && Math.abs(pane.scrollTop - logsLastAutoTop) > 1) {
     // The pane moved since our last write — the reader scrolled between

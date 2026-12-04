@@ -235,7 +235,7 @@ grep -q "LOGS_CATCHUP_QUIET_MS" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page missing the initial-backfill catch-up window"
 grep -q "pane.scrollTop = pane.scrollHeight" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page missing the backfill snap-to-bottom"
-grep -q "20261204-logs-scroll-toggle" "$ROOT/control-plane/public/logs.html" \
+grep -q "20261204-logs-stall-watch" "$ROOT/control-plane/public/logs.html" \
   || fail "logs.html missing logs.js cache-bust"
 if command -v node >/dev/null 2>&1; then
   node --input-type=module - "$ROOT" <<'NODE' || fail "logs follow-tail behavioral harness failed"
@@ -5711,5 +5711,87 @@ if (!/scheduleSttReprobe\(\)/.test(onstop[0])) process.exit(1);
 NODE
 [ $? -eq 0 ] || fail "transcribe failures must mark STT down only on transport errors (502/503), and the onstop catch must re-probe via scheduleSttReprobe"
 
+
+# --- GC / event-loop stall observability (2026-12-04 log-viewer stall investigation) ---
+# Monitoring-only instrumentation: gc_pause + event_loop_stall events in
+# structured.log, slow stream ticks logged, client-side stall ring in logs.js.
+grep -q 'startGcWatch' "$ROOT/control-plane/server.js" \
+  || fail "server.js must start gc-watch monitoring after listen"
+grep -q 'entryTypes: \["gc"\]' "$ROOT/control-plane/lib/gc-watch.js" \
+  || fail "gc-watch.js must observe gc entries"
+grep -q 'event_loop_stall' "$ROOT/control-plane/lib/gc-watch.js" \
+  || fail "gc-watch.js must log event_loop_stall"
+grep -q 'logs_stream_tick_slow' "$ROOT/control-plane/lib/thinking-logs.js" \
+  || fail "thinking-logs.js must log slow stream ticks"
+grep -q 'LOGS_STALL_WARN_MS' "$ROOT/control-plane/public/logs.js" \
+  || fail "logs.js must detect client-side main-thread stalls"
+grep -q 'logs-stall-watch' "$ROOT/control-plane/public/logs.html" \
+  || fail "logs.html cache-bust missing for the stall-watch pass"
+# Functional: forced GC + a deliberate 2.2 s event-loop block must both be
+# captured end-to-end into a temp hub's structured.log (real logEvent path).
+node --expose-gc - "$ROOT" <<'NODE'
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const root = process.argv[2];
+const hub = fs.mkdtempSync(path.join(os.tmpdir(), 'gcwatch-'));
+const { startGcWatch } = require(path.join(root, 'control-plane/lib/gc-watch.js'));
+const { logEvent } = require(path.join(root, 'control-plane/lib/log.js'));
+process.env.BIZAGENT_GC_DEBUG = '1'; // forced GCs are ~2 ms — log every pause
+const stop = startGcWatch(hub, logEvent);
+global.gc(); global.gc(); // force collections so gc_pause entries exist
+const junk = [];
+const end = Date.now() + 2500; // block the loop ~2.5 s -> heartbeat fires >= 1.5 s late
+while (Date.now() < end) { junk.push(new Array(10000).fill(0)); if (junk.length > 40000) junk.length = 0; }
+setTimeout(() => {
+  let bad = 0;
+  const need = (cond, label) => { if (!cond) { bad++; console.error('FAIL: ' + label); } };
+  let lines = [];
+  try { lines = fs.readFileSync(path.join(hub, 'logs', 'structured.log'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch (e) { console.error('FAIL: structured.log unreadable: ' + e.message); process.exit(1); }
+  const gcPauses = lines.filter((e) => e.event === 'gc_pause');
+  const stalls = lines.filter((e) => e.event === 'event_loop_stall');
+  need(gcPauses.length > 0, 'no gc_pause event captured');
+  need(gcPauses.every((e) => typeof e.duration_ms === 'number' && typeof e.gc_kind === 'string'), 'gc_pause missing duration_ms/gc_kind');
+  const stall = stalls.find((e) => e.stall_ms >= 2000);
+  need(stall, 'no event_loop_stall >= 2000 ms captured');
+  need(stall && (stall.attributed === 'gc' || stall.attributed === 'other'), 'stall missing attributed verdict');
+  stop();
+  console.log(bad ? 'gc-watch functional FAIL' : 'ok: gc_pause + event_loop_stall captured into structured.log');
+  process.exit(bad ? 1 : 0);
+}, 300);
+NODE
+[ $? -eq 0 ] || fail "gc-watch must capture gc_pause + event_loop_stall into structured.log"
+# Functional: a /api/logs/stream poll tick must be timed, and slow ticks must
+# land in structured.log with bytes/files context (threshold forced to 0).
+node - "$ROOT" <<'NODE'
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const EventEmitter = require('events');
+const root = process.argv[2];
+const hub = fs.mkdtempSync(path.join(os.tmpdir(), 'logstick-'));
+fs.mkdirSync(path.join(hub, 'logs'), { recursive: true });
+fs.writeFileSync(path.join(hub, 'logs', 'dispatch-testagent.log'), 'line one\nline two\n');
+process.env.BIZAGENT_LOGS_TICK_SLOW_MS = '-1'; // negative threshold: log every tick
+const { streamThinkingLogs } = require(path.join(root, 'control-plane/lib/thinking-logs.js'));
+const req = new EventEmitter();
+const res = { writeHead() {}, write() {}, end() {} };
+streamThinkingLogs(hub, req, res, 'all');
+req.emit('close'); // clears the poll interval
+setTimeout(() => {
+  let lines = [];
+  try { lines = fs.readFileSync(path.join(hub, 'logs', 'structured.log'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch (e) { console.error('FAIL: structured.log unreadable: ' + e.message); process.exit(1); }
+  const slow = lines.filter((e) => e.event === 'logs_stream_tick_slow');
+  if (!slow.length) { console.error('FAIL: no logs_stream_tick_slow captured'); process.exit(1); }
+  const e = slow[0];
+  if (typeof e.duration_ms !== 'number' || typeof e.bytes_read !== 'number' || e.filter !== 'all') {
+    console.error('FAIL: slow-tick event missing context: ' + JSON.stringify(e));
+    process.exit(1);
+  }
+  console.log('ok: logs_stream_tick_slow captured with duration/bytes context');
+  process.exit(0);
+}, 100);
+NODE
+[ $? -eq 0 ] || fail "thinking-logs must time stream ticks and log slow ones"
 
 echo "  ok: control-plane"
