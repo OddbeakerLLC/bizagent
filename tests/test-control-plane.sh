@@ -235,7 +235,7 @@ grep -q "LOGS_CATCHUP_QUIET_MS" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page missing the initial-backfill catch-up window"
 grep -q "pane.scrollTop = pane.scrollHeight" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page missing the backfill snap-to-bottom"
-grep -q "20261204-logs-stall-watch" "$ROOT/control-plane/public/logs.html" \
+grep -q "20261205-logs-live-only" "$ROOT/control-plane/public/logs.html" \
   || fail "logs.html missing logs.js cache-bust"
 if command -v node >/dev/null 2>&1; then
   node --input-type=module - "$ROOT" <<'NODE' || fail "logs follow-tail behavioral harness failed"
@@ -5312,6 +5312,14 @@ grep -q '—— ${label} ——' "$ROOT/control-plane/public/logs.js" \
   || fail "logs UI missing speaker header for All view"
 grep -q "lastSpeaker" "$ROOT/control-plane/public/logs.js" \
   || fail "logs UI missing speaker-change tracking"
+# Logs page starts blank (2026-12-05): the client requests the live-only
+# stream (no historical backfill); the server threads the param through.
+grep -q "backfill=0" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page must request the live-only (backfill=0) stream"
+grep -q 'searchParams.get("backfill")' "$SERVER" \
+  || fail "server must pass the backfill param to streamThinkingLogs"
+grep -q "parseBackfillParam" "$ROOT/control-plane/lib/thinking-logs.js" \
+  || fail "thinking-logs missing backfill param parsing"
 
 if ! node - "$ROOT" <<'NODE'
 const fs = require('fs');
@@ -5324,6 +5332,7 @@ const {
   initialOffset,
   listThinkingLogFiles,
   normalizeFilter,
+  parseBackfillParam,
   parseThinkingLogName,
   readChunk,
   startOffsetForFilter,
@@ -5420,6 +5429,30 @@ if (singleOff !== initialOffset(big.length)) {
 if (CATCHUP_BYTES > 512 * 1024) {
   console.error('CATCHUP_BYTES too large for the thinking page', CATCHUP_BYTES);
   process.exit(15);
+}
+// Live-only mode (backfill=0): start offsets are the current file size —
+// no historical tail, only lines appended after the stream opens.
+if (startOffsetForFilter('hub', linesPath, fs.statSync(linesPath).size, false) !== fs.statSync(linesPath).size) {
+  console.error('live-only single-agent offset must be the current file size');
+  process.exit(17);
+}
+if (startOffsetForFilter('all', linesPath, 0, false) !== 0) {
+  console.error('live-only unknown-size offset must be 0');
+  process.exit(18);
+}
+if (startOffsetForFilter('hub', bigPath, big.length, false) !== big.length) {
+  console.error('live-only large-log offset must be the current file size');
+  process.exit(19);
+}
+if (parseBackfillParam('0') !== false || parseBackfillParam('false') !== false
+  || parseBackfillParam('no') !== false || parseBackfillParam('off') !== false) {
+  console.error('parseBackfillParam must treat 0/false/no/off as live-only');
+  process.exit(20);
+}
+if (parseBackfillParam(undefined) !== true || parseBackfillParam('') !== true
+  || parseBackfillParam('1') !== true || parseBackfillParam('0 ') !== false) {
+  console.error('parseBackfillParam default must keep the historical backfill');
+  process.exit(21);
 }
 NODE
 then
@@ -5845,8 +5878,8 @@ grep -q 'logs_stream_tick_slow' "$ROOT/control-plane/lib/thinking-logs.js" \
   || fail "thinking-logs.js must log slow stream ticks"
 grep -q 'LOGS_STALL_WARN_MS' "$ROOT/control-plane/public/logs.js" \
   || fail "logs.js must detect client-side main-thread stalls"
-grep -q 'logs-stall-watch' "$ROOT/control-plane/public/logs.html" \
-  || fail "logs.html cache-bust missing for the stall-watch pass"
+grep -q 'logs-live-only' "$ROOT/control-plane/public/logs.html" \
+  || fail "logs.html cache-bust missing for the live-only pass"
 # Functional: forced GC + a deliberate 2.2 s event-loop block must both be
 # captured end-to-end into a temp hub's structured.log (real logEvent path).
 node --expose-gc - "$ROOT" <<'NODE'
@@ -5913,5 +5946,69 @@ setTimeout(() => {
 }, 100);
 NODE
 [ $? -eq 0 ] || fail "thinking-logs must time stream ticks and log slow ones"
+
+# Functional (2026-12-05): backfill=0 streams must start blank — no historical
+# text on open — and deliver only lines appended after the stream opened. The
+# default (no param) must still backfill, so the old behavior is not lost.
+node - "$ROOT" <<'NODE'
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const EventEmitter = require('events');
+const root = process.argv[2];
+const hub = fs.mkdtempSync(path.join(os.tmpdir(), 'logslive-'));
+fs.mkdirSync(path.join(hub, 'logs'), { recursive: true });
+const logPath = path.join(hub, 'logs', 'dispatch-live.log');
+fs.writeFileSync(logPath, 'historical line\n');
+const { streamThinkingLogs } = require(path.join(root, 'control-plane/lib/thinking-logs.js'));
+function openStream(backfillRaw) {
+  const req = new EventEmitter();
+  const events = [];
+  const res = {
+    writeHead() {},
+    write(chunk) {
+      const m = /^data: (.*)\n\n$/.exec(String(chunk));
+      if (m) events.push(JSON.parse(m[1]));
+    },
+    end() {},
+  };
+  streamThinkingLogs(hub, req, res, 'all', backfillRaw);
+  return { req, events };
+}
+const live = openStream('0');
+const historicalNow = live.events.filter((e) => e.text && e.text.includes('historical'));
+if (historicalNow.length) {
+  console.error('FAIL: backfill=0 stream sent historical text on open');
+  process.exit(1);
+}
+setTimeout(() => {
+  const historicalLater = live.events.filter((e) => e.text && e.text.includes('historical'));
+  if (historicalLater.length) {
+    console.error('FAIL: backfill=0 stream sent historical text on a later tick');
+    process.exit(2);
+  }
+  fs.appendFileSync(logPath, 'live line\n');
+  setTimeout(() => {
+    const delivered = live.events.filter((e) => e.text && e.text.includes('live line'));
+    if (!delivered.length) {
+      console.error('FAIL: backfill=0 stream did not deliver the new live line');
+      process.exit(3);
+    }
+    live.req.emit('close');
+    const backfill = openStream(undefined);
+    setTimeout(() => {
+      backfill.req.emit('close');
+      const historical = backfill.events.filter((e) => e.text && e.text.includes('historical'));
+      if (!historical.length) {
+        console.error('FAIL: default stream (no backfill param) lost the historical tail');
+        process.exit(4);
+      }
+      console.log('ok: backfill=0 starts blank + delivers live lines; default still backfills');
+      process.exit(0);
+    }, 100);
+  }, 700);
+}, 100);
+NODE
+[ $? -eq 0 ] || fail "thinking-logs live-only stream must start blank and deliver new lines"
 
 echo "  ok: control-plane"

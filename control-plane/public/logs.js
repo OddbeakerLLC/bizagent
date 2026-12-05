@@ -62,8 +62,9 @@ function isAtBottom(el) {
 // runs only while it is checked. The reader's own scrolls keep it in sync:
 // scrolling up unchecks it, scrolling all the way back to the bottom re-checks
 // it (auto-scroll's own writes are recognized and never toggle anything).
-// On load (and on filter changes) the initial backfill snaps straight to the
-// bottom — no line-by-line catch-up trickle. While checked, a pixel-step
+// The stream starts blank — no historical backfill (`backfill=0`); on a fresh
+// stream the catch-up window snaps the first live burst straight to the
+// bottom. While checked, a pixel-step
 // timer advances the pane 1 px every n ms (n = 350 / line height, so one line
 // of travel per ~350 ms) until it reaches the bottom, then stops; new log
 // lines restart the timer. Checkbox off is plain manual scrolling.
@@ -400,11 +401,11 @@ function openLogsStream() {
   }
   stopLogsScrollTimer();
   endLogsCatchup();
-  logsCatchup = true; // fresh stream: the backfill snaps straight to the bottom
+  logsCatchup = true; // fresh stream: the pane starts empty (no backfill) and the first live burst snaps to the bottom
   if (!pane) return;
   const qs = logsFilter && logsFilter !== FILTER_ALL
-    ? `?filter=${encodeURIComponent(logsFilter)}`
-    : '?filter=all';
+    ? `?filter=${encodeURIComponent(logsFilter)}&backfill=0`
+    : '?filter=all&backfill=0';
   logsSource = new EventSource(`/api/logs/stream${qs}`);
   logsSource.onmessage = (ev) => {
     let msg;

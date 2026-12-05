@@ -922,7 +922,7 @@ async function handleApi(config, req, res) {
 
   // --- Fleet thinking logs (dispatch-*.log only; live-tail like viewlog all, stdout) ---
   if (url.pathname === "/api/logs/stream" && req.method === "GET") {
-    return streamThinkingLogs(config.hub, req, res, url.searchParams.get("filter"));
+    return streamThinkingLogs(config.hub, req, res, url.searchParams.get("filter"), url.searchParams.get("backfill"));
   }
 
   // --- Hard-stop a specific agent turn (click running status light) ---

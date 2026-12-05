@@ -126,6 +126,17 @@ function initialOffset(size) {
   return n > INITIAL_BYTES ? n - INITIAL_BYTES : 0;
 }
 
+/**
+ * Parse the stream's `backfill` query param. Absent/anything unrecognized
+ * keeps the historical backfill (last-20 lines for `all`, last INITIAL_BYTES
+ * for a single-agent filter). `0`/`false`/`no`/`off` = live-only: the stream
+ * starts at the current end of every file and delivers only new lines.
+ */
+function parseBackfillParam(raw) {
+  const v = String(raw == null ? "" : raw).trim().toLowerCase();
+  return !(v === "0" || v === "false" || v === "no" || v === "off");
+}
+
 /** Byte offset of the last `maxLines` lines, or 0 if the file is smaller. */
 function tailLineOffset(filePath, maxLines) {
   const n = Math.max(1, Number(maxLines) || ALL_TAIL_LINES);
@@ -156,7 +167,10 @@ function tailLineOffset(filePath, maxLines) {
   return st.size - window;
 }
 
-function startOffsetForFilter(filter, filePath, size) {
+function startOffsetForFilter(filter, filePath, size, backfill = true) {
+  // Live-only mode: start at the current end of the file — no historical
+  // backfill, only lines appended from here on.
+  if (!backfill) return Math.max(0, Number(size) || 0);
   if (filter === "all") return tailLineOffset(filePath, ALL_TAIL_LINES);
   const n = Number(size);
   if (Number.isFinite(n) && n > 0) return initialOffset(n);
@@ -168,8 +182,9 @@ function startOffsetForFilter(filter, filePath, size) {
  * SSE live-tail of dispatch-*.log. Auth is the caller's job.
  * @returns {null} keep the HTTP response open
  */
-function streamThinkingLogs(hub, req, res, filterRaw) {
+function streamThinkingLogs(hub, req, res, filterRaw, backfillRaw) {
   const filter = normalizeFilter(filterRaw);
+  const backfill = parseBackfillParam(backfillRaw);
   res.writeHead(200, {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache",
@@ -221,7 +236,7 @@ function streamThinkingLogs(hub, req, res, filterRaw) {
     const burst = filter === "all" ? MAX_BURST_BYTES : CATCHUP_BYTES;
     for (const file of matched) {
       if (!offsets.has(file.name)) {
-        offsets.set(file.name, startOffsetForFilter(filter, file.path, file.size));
+        offsets.set(file.name, startOffsetForFilter(filter, file.path, file.size, backfill));
       }
       let before = offsets.get(file.name);
       let remaining = burst;
@@ -237,7 +252,7 @@ function streamThinkingLogs(hub, req, res, filterRaw) {
           break;
         }
         if (chunk.rotated) {
-          before = startOffsetForFilter(filter, file.path, 0);
+          before = startOffsetForFilter(filter, file.path, 0, backfill);
           offsets.set(file.name, before);
           remaining -= 1;
           continue;
@@ -285,6 +300,7 @@ module.exports = {
   initialOffset,
   listThinkingLogFiles,
   normalizeFilter,
+  parseBackfillParam,
   parseThinkingLogName,
   publicFileList,
   readChunk,
