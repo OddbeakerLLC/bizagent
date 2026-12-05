@@ -1247,6 +1247,66 @@ NODE
     fail "conversation API path safety or user inbox relay failed"
   fi
 
+  # Regression (2026-12-05 CP crash): a user-inbox file that vanishes between
+  # the inbox listing and the archive rename must not throw ENOENT out of
+  # readUserInboxMessages — the uncaught exception killed the whole CP.
+  if ! node - "$ROOT" "$TMP" <<'NODE'
+const root = process.argv[2];
+const hub = process.argv[3];
+const fs = require('fs');
+const path = require('path');
+const {
+  archiveUserInboxMessage,
+  readUserInboxMessages,
+  userInbox,
+} = require(`${root}/control-plane/lib/conversations`);
+fs.rmSync(userInbox(hub), { recursive: true, force: true });
+fs.mkdirSync(userInbox(hub), { recursive: true });
+
+// 1. archiveUserInboxMessage on an already-archived (missing) source: quiet no-op.
+const gone = path.join(userInbox(hub), '2026-12-05-hub-console-reply.md');
+archiveUserInboxMessage(hub, gone); // must not throw
+if (fs.existsSync(gone)) process.exit(1);
+
+// 2. Full relay pass where the file vanishes between listing and read
+//    (simulates a concurrent tick archiving it first).
+fs.writeFileSync(gone, `---
+from: hub
+to: user
+date: 2026-12-05
+subject: reply
+---
+
+hello
+`);
+const origRead = fs.readFileSync;
+let raced = false;
+fs.readFileSync = function (p, ...args) {
+  if (!raced && String(p) === gone) {
+    raced = true;
+    fs.unlinkSync(gone); // concurrent tick archived it
+    const err = new Error(`ENOENT: no such file or directory, open '${p}'`);
+    err.code = 'ENOENT';
+    throw err;
+  }
+  return origRead.call(fs, p, ...args);
+};
+let result;
+try {
+  result = readUserInboxMessages(hub);
+} finally {
+  fs.readFileSync = origRead;
+}
+if (!raced) process.exit(2);
+if (!result || (result.relayed ?? result) !== 0) process.exit(3);
+
+// 3. A real ENOENT from rename (source missing, archive dir present) stays quiet.
+archiveUserInboxMessage(hub, gone);
+NODE
+  then
+    fail "user inbox archive ENOENT race must not crash"
+  fi
+
   # CP stamps conversation_id on hub→user route when console chat is open
   if ! node - "$ROOT" "$TMP2" <<'NODE'
 const root = process.argv[2];

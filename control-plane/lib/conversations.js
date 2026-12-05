@@ -865,7 +865,16 @@ function stampConversationId(text, conversationId) {
 }
 
 function userInboxFingerprint(file) {
-  const stat = fs.statSync(file);
+  let stat;
+  try {
+    stat = fs.statSync(file);
+  } catch (err) {
+    // File vanished between the inbox listing and this stat (same TOCTOU
+    // window as the archive rename) — report a never-delivered fingerprint
+    // instead of crashing the CP; the caller's ENOENT guards handle the rest.
+    if (err && err.code === 'ENOENT') return { file: path.basename(file), size: -1, mtimeMs: -1 };
+    throw err;
+  }
   return {
     file: path.basename(file),
     size: stat.size,
@@ -906,7 +915,16 @@ function markdownBody(text) {
 function archiveUserInboxMessage(hub, file) {
   const archive = path.join(userInbox(hub), 'archive');
   ensureDir(archive);
-  fs.renameSync(file, path.join(archive, path.basename(file)));
+  try {
+    fs.renameSync(file, path.join(archive, path.basename(file)));
+  } catch (err) {
+    // TOCTOU: the file may have vanished between the inbox listing and this
+    // rename (concurrent tick, double read, already archived). A missing
+    // source is "already archived", not a crash — the 2026-12-05 CP outage
+    // was an uncaught ENOENT here killing the whole control plane.
+    if (err && err.code === 'ENOENT' && !fs.existsSync(file)) return;
+    throw err;
+  }
 }
 
 function normalizeForSimilarity(s) {
@@ -954,7 +972,15 @@ function readUserInboxMessages(hub) {
   const ids = [];
   for (const name of fs.readdirSync(inbox).filter((entry) => entry.endsWith('.md')).sort()) {
     const file = path.join(inbox, name);
-    const text = fs.readFileSync(file, 'utf8');
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (err) {
+      // Same TOCTOU window as the archive rename below: the file was listed
+      // but vanished before it could be read. Skip it — never crash the CP.
+      if (err && err.code === 'ENOENT') continue;
+      throw err;
+    }
     const from = frontmatterValue(text, 'from');
     const conversationId = frontmatterValue(text, 'conversation_id');
     if (!wasUserInboxDelivered(hub, file) || from !== 'hub' || !conversationId || !getConversation(hub, conversationId)) {
@@ -1051,6 +1077,7 @@ module.exports = {
   MAX_BOUND_PRODUCTS,
   activeConversationFile,
   appendMessage,
+  archiveUserInboxMessage, // exported for tests (ENOENT race regression)
   assertValidConversationId,
   boundConversationsForProduct,
   conversationKind,
