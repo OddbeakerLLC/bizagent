@@ -170,6 +170,106 @@ function renderInline(text) {
   return s;
 }
 
+/**
+ * Safety net for hard-wrapped markdown (agents that still wrap paragraphs or
+ * bullet items at ~72-80 columns): join consecutive non-empty lines that belong
+ * to the same block back into one physical line, so the renderer soft-wraps to
+ * the display width instead of painting a break at every wrap column.
+ * Respects: code fences (```), display math ($$ and \[..\]), tables, headings,
+ * list markers, blockquotes, thematic breaks, and intentional hard breaks
+ * (trailing 2+ spaces or a trailing backslash stay line breaks).
+ * A plain line directly after a list item is a lazy continuation (CommonMark)
+ * and is appended to that item, so a wrapped bullet no longer breaks the list.
+ */
+function isUnwrapBlockStart(line) {
+  const t = String(line || '').trim();
+  if (t === '') return true;
+  if (/^```/.test(t)) return true; // fenced code (open or close)
+  if (/^#{1,6}\s/.test(t)) return true; // ATX heading
+  if (/^>/.test(t)) return true; // blockquote
+  if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(t)) return true; // thematic break
+  if (t.includes('|')) return true; // table row (conservative: never join)
+  if (/^[-*+]\s+/.test(t) || /^\d+\.\s+/.test(t)) return true; // list item
+  if (/^\$\$/.test(t)) return true; // display math opener/closer
+  if (/^\\\[/.test(t)) return true; // \[ display math opener
+  return false;
+}
+
+function unwrapHardWraps(lines) {
+  const out = [];
+  let fence = false; // inside ``` code fence
+  let math = false; // inside $$ or \[ ... $$\] display block
+  for (const raw of lines) {
+    const line = String(raw || '');
+    const t = line.trim();
+    if (fence) {
+      out.push(line);
+      if (/^```/.test(t)) fence = false;
+      continue;
+    }
+    if (/^```/.test(t)) {
+      fence = true;
+      out.push(line);
+      continue;
+    }
+    if (math) {
+      out.push(line);
+      if (t === '$$' || /\$\$$/.test(t) || /\\\]\s*$/.test(t)) math = false;
+      continue;
+    }
+    if (t === '') {
+      out.push(line);
+      continue;
+    }
+    if (/^\$\$/.test(t)) {
+      // Single-line $$...$$ passes through; a bare opener starts a math block.
+      math = !(/\$\$.*\$\$/.test(t) || (t.length > 2 && /\$\$$/.test(t)));
+      out.push(line);
+      continue;
+    }
+    if (/^\\\[/.test(t)) {
+      math = !/\\\]\s*$/.test(t);
+      out.push(line);
+      continue;
+    }
+    if (!out.length) {
+      out.push(line);
+      continue;
+    }
+    const prev = out[out.length - 1];
+    const prevTrim = prev.trim();
+    if (prevTrim === '') {
+      out.push(line);
+      continue;
+    }
+    const hardBreak = /\s{2,}$/.test(prev) || /\\$/.test(prevTrim);
+    if (isUnwrapBlockStart(raw)) {
+      // A heading/list/table/quote/fence line always starts its own block.
+      out.push(line);
+      continue;
+    }
+    if (isUnwrapBlockStart(prev)) {
+      // prev starts a block. A plain line after a list item is a lazy
+      // continuation (CommonMark): append it to that item so a wrapped
+      // bullet stays one item. After any other block start, new paragraph.
+      if (/^([-*+]\s+|\d+\.\s+)/.test(prevTrim)) {
+        out[out.length - 1] = prev.replace(/\s+$/, '') + ' ' + t;
+      } else {
+        out.push(line);
+      }
+      continue;
+    }
+    if (hardBreak) {
+      // prev keeps an intentional hard break (2+ spaces -> <br>, or backslash).
+      out.push(line);
+      continue;
+    }
+    // Plain paragraph continuation: join into one physical line.
+    out[out.length - 1] = prev.replace(/\s+$/, '') + ' ' + t;
+  }
+  return out;
+}
+
 function renderMarkdown(text, messageKey) {
   // Hub TTS markers (speak path reads raw body before render):
   // 1) Preferred: fenced ```tts block — rendered as a labeled "Summary"
@@ -179,7 +279,7 @@ function renderMarkdown(text, messageKey) {
     .replace(/<tts-summary\b[^>]*>([\s\S]*?)<\/tts-summary>/gi, '$1')
     .replace(/<\/?tts-summary\b[^>]*>/gi, '')
     .replace(/\r\n/g, '\n');
-  const lines = cleaned.split('\n');
+  const lines = unwrapHardWraps(cleaned.split('\n'));
   const htmlParts = [];
   let paragraphBuffer = [];
   // Nested lists: stack of { type: 'ul'|'ol', items: [{ text, children: listNode[] }] }

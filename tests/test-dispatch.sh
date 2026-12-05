@@ -23,6 +23,10 @@ grep -q "tryLock" "$ROOT/control-plane/lib/dispatcher.js" \
   || fail "dispatcher missing per-agent lock"
 grep -q "buildAgentTurnPrompt" "$ROOT/control-plane/lib/dispatcher.js" \
   || fail "dispatcher missing product-agent turn injection"
+# Markdown no-hard-wrap rule must also be in the turn-prompt fallback standing
+# text (used when an agent's .dispatch.md is missing).
+grep -q "never hard-wrap text at a column width" "$ROOT/control-plane/lib/hub-memory.js" \
+  || fail "hub-memory.js turn-prompt fallback missing markdown no-hard-wrap rule"
 
 if ! command -v node >/dev/null 2>&1; then
   echo "  ok: bizagent-dispatch.sh wrapper (live dispatch skipped; node not installed)"

@@ -2894,6 +2894,60 @@ if (!emph.includes('<em>real emphasis</em>') || !emph.includes('<strong>bold</st
   console.error('legitimate underscore emphasis broken:', emph); process.exit(166);
 }
 
+// Hard-wrapped markdown safety net (2026-12-05): paragraphs and bullet items
+// written one fragment per physical line are joined back into single lines so
+// the renderer soft-wraps instead of painting a break at the wrap column.
+const unwrapped = sandbox.renderMarkdown(
+  'Line one of a paragraph\nwrapped at column 72 here.\n\nSecond paragraph.'
+);
+if (!unwrapped.includes('<p>Line one of a paragraph wrapped at column 72 here.</p>')
+    || !unwrapped.includes('<p>Second paragraph.</p>')) {
+  console.error('hard-wrapped paragraph not unwrapped:', unwrapped); process.exit(181);
+}
+const wrappedBullet = sandbox.renderMarkdown(
+  '- one long item that was\n  wrapped at the column\n- next item'
+);
+if (!wrappedBullet.includes('<li>one long item that was wrapped at the column</li>')
+    || !wrappedBullet.includes('<li>next item</li>')
+    || wrappedBullet.includes('<p>wrapped at the column</p>')) {
+  console.error('wrapped bullet item not joined into one item:', wrappedBullet); process.exit(182);
+}
+const wrappedOl = sandbox.renderMarkdown('1. first item wrapped\n   here\n2. second');
+if (!wrappedOl.includes('<li>first item wrapped here</li>') || !wrappedOl.includes('>second</li>')) {
+  console.error('wrapped numbered item not joined:', wrappedOl); process.exit(183);
+}
+// Intentional hard breaks survive: trailing 2+ spaces still renders <br>.
+const hardBreak = sandbox.renderMarkdown('first line  \nsecond line');
+if (!hardBreak.includes('first line  <br>second line')) {
+  console.error('intentional two-space hard break lost:', hardBreak); process.exit(184);
+}
+// Code fences, tables, and headings are never joined across.
+const fenceSafe = sandbox.renderMarkdown('text before\n```\ncode  line1\nline2\n```\nafter');
+if (!fenceSafe.includes('<pre><code>code  line1\nline2</code></pre>')
+    || !fenceSafe.includes('<p>text before</p>') || !fenceSafe.includes('<p>after</p>')) {
+  console.error('code fence content mangled by unwrap:', fenceSafe); process.exit(185);
+}
+const tableSafe = sandbox.renderMarkdown('| a | b |\n| --- | --- |\n| 1 | 2 |');
+if (!tableSafe.includes('<table>') || !tableSafe.includes('<td>1</td>')) {
+  console.error('table mangled by unwrap:', tableSafe); process.exit(186);
+}
+const headingSafe = sandbox.renderMarkdown('para text\n## Heading\nmore');
+if (!headingSafe.includes('<p>para text</p>') || !headingSafe.includes('<h2>Heading</h2>')
+    || !headingSafe.includes('<p>more</p>')) {
+  console.error('heading/paragraph boundary mangled by unwrap:', headingSafe); process.exit(187);
+}
+// Nested lists keep their indentation (unwrap must not trim structural lines).
+const nestSafe = sandbox.renderMarkdown('- parent\n  - child\n  - child2\n- sibling');
+if (!nestSafe.includes('<li>parent<ul><li>child</li><li>child2</li></ul></li>')
+    || !nestSafe.includes('<li>sibling</li>')) {
+  console.error('nested list indentation broken by unwrap:', nestSafe); process.exit(188);
+}
+// The tts summary fence passes through untouched.
+const ttsSafe = sandbox.renderMarkdown('```tts\nSentence one. Sentence two.\n```\nbody');
+if (!ttsSafe.includes('<div class="spoken-aside-body">Sentence one. Sentence two.</div>')) {
+  console.error('tts fence mangled by unwrap:', ttsSafe); process.exit(189);
+}
+
 // TTS markdown fence: ```tts renders as a labeled spoken-summary aside; speaks ≤2 sentences.
 const ttsFence = sandbox.renderMarkdown('```tts\nSpoken one. Spoken two.\n```\n\n## Body\n\nMore detail.');
 if (!ttsFence.includes('<div class="spoken-aside">')
@@ -4327,6 +4381,12 @@ if (!/outbox-first|Answer first/i.test(prompt)) {
 if (/Keep that file compact\. Compress older turns/i.test(prompt)) {
   console.error('slim prompt still asks LLM to compress session');
   process.exit(3);
+}
+// Markdown formatting rule (2026-12-05): the always-on prompt must tell the hub
+// to write paragraphs and list items as single physical lines (no hard-wrapping).
+if (!/never hard-wrap/i.test(prompt) || !/one physical line per paragraph/i.test(prompt)) {
+  console.error('slim prompt missing markdown no-hard-wrap rule');
+  process.exit(8);
 }
 // Budget allows slim always-on prompt + compact playbooks/consult rule (~8KB).
 // The prompt embeds the absolute hub root path, whose length varies with the

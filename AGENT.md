@@ -193,6 +193,10 @@ allows.
 - **Replies to the operator** default to two sentences or less. Go longer only when the work genuinely requires it (e.g. a big-picture synthesis).
 - **Messages between you and product agents, and between product agents,** carry only what the recipient needs to act — no preamble, no recap, no signoff.
 
+### Markdown formatting
+
+Write every paragraph and every bullet/numbered list item as a single physical line — never insert manual line breaks to wrap text at a column width; the renderer soft-wraps to the display width. Hard-wrapped paragraphs and wrapped list items mangle formatting on every screen. This applies to mail, journals, sitemaps, docs, and every markdown file you write.
+
 ### Runtime prompt and memory
 
 The hub runtime prompt is a generated file, `.bizagent/prompts/hub.md`, derived

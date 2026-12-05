@@ -97,6 +97,8 @@ Blocking: <add this line only when on a critical path>
 
 Brevity: no preamble, recap, or signoff. One outbox file per logical completion.
 
+Markdown formatting: write every paragraph and every bullet/numbered list item as a single physical line — never insert manual line breaks to wrap text at a column width; the renderer soft-wraps to the display width. Hard-wrapped paragraphs and wrapped list items mangle formatting on every screen. This applies to mail, journals, sitemaps, docs, and every markdown file you write.
+
 ## Deferred wake (poll-after)
 
 When you need to check something later (long train job, external process) without blocking the turn, schedule a one-shot wake — do **not** hand-edit timer state under `.bizagent/`:

@@ -26,5 +26,11 @@ grep -q "sitemap.md" "$T/agent.md.template" \
 # Dispatch must force agent.md as standing constitution
 grep -q "agent.md" "$T/dispatch.md.template" \
   || fail "dispatch.md.template missing agent.md reference"
+# Markdown formatting rule (2026-12-05): paragraphs + list items stay one
+# physical line; agents must never hard-wrap markdown at a column width.
+grep -q "never insert manual line breaks to wrap text at a column width" "$T/agent.md.template" \
+  || fail "agent.md.template missing markdown no-hard-wrap rule"
+grep -q "never insert manual line breaks to wrap text at a column width" "$T/dispatch.md.template" \
+  || fail "dispatch.md.template missing markdown no-hard-wrap rule"
 
 echo "  ok: templates"
