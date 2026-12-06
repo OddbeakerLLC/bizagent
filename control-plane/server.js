@@ -94,6 +94,7 @@ const {
   updateConversationProducts,
   writeHubInboxMessage,
 } = require("./lib/conversations");
+const { openRoom, closeRoom } = require("./lib/rooms");
 const {
   clearDispatchState,
   dispatchPendingAgents,
@@ -2073,6 +2074,39 @@ async function handleApi(config, req, res) {
     const body = await parseBody(req);
     const conv = updateConversationProducts(config.hub, id, body.products);
     if (!conv) return send(res, 404, { error: "conversation not found" });
+    didChangeState();
+    return send(res, 200, conv);
+  }
+
+  // Multi-agent chat rooms (Tier 2) — spec docs/2026-12-05-multi-agent-chat-rooms.md.
+  // PUT opens/reconfigures the room bound to a conversation (chair, participant
+  // list, purpose line, round budget, deadline); POST .../close closes it
+  // (read-only by convention — the router quarantines new room mail after this).
+  const roomMatch = url.pathname.match(/^\/api\/conversations\/([^/]+)\/room$/);
+  if (roomMatch && req.method === "PUT") {
+    const id = decodeURIComponent(roomMatch[1]);
+    const body = await parseBody(req);
+    try {
+      const conv = openRoom(config.hub, id, {
+        chair: body.chair,
+        participants: body.participants,
+        purpose: body.purpose,
+        roundBudget: body.round_budget,
+        deadline: body.deadline,
+      });
+      if (!conv) return send(res, 404, { error: "conversation not found" });
+      didChangeState();
+      return send(res, 200, conv);
+    } catch (err) {
+      return send(res, 400, { error: err.message || "invalid room" });
+    }
+  }
+  const roomCloseMatch = url.pathname.match(/^\/api\/conversations\/([^/]+)\/room\/close$/);
+  if (roomCloseMatch && req.method === "POST") {
+    const id = decodeURIComponent(roomCloseMatch[1]);
+    const body = await parseBody(req);
+    const conv = closeRoom(config.hub, id, { outcome: body.outcome, artifact: body.artifact });
+    if (!conv) return send(res, 404, { error: "conversation not found or not a room" });
     didChangeState();
     return send(res, 200, conv);
   }

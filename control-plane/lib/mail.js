@@ -14,6 +14,14 @@ const {
 } = require('./conversations');
 const { logEvent, appendLog } = require('./log');
 const { newFormId, parseFormRequestMessage } = require('./forms');
+const {
+  ALL_ROOM_KINDS,
+  ROOM_BROADCAST_KINDS,
+  ROOM_CHAIR_KINDS,
+  ROOM_HUB_KINDS,
+  ROOM_RECIPIENT,
+  getRoom,
+} = require('./rooms');
 
 function frontmatterValue(text, key) {
   const match = text.match(new RegExp(`^${key}:\\s*(.+?)\\s*$`, 'm'));
@@ -276,6 +284,95 @@ function isMultiRecipient(to) {
 }
 
 /**
+ * Rewrite only the frontmatter `to:` line (fan-out copies address one
+ * participant each; the body and every other header stay byte-identical).
+ */
+function rewriteFrontmatterTo(text, toSlug) {
+  const match = String(text).match(/^(---\r?\n)([\s\S]*?)(\r?\n---)(\r?\n?)/);
+  if (!match) return text;
+  const header = match[2].replace(/^to:.*$/m, `to: ${toSlug}`);
+  return `${match[1]}${header}${match[3]}${match[4]}${text.slice(match[0].length)}`;
+}
+
+/**
+ * Multi-agent chat rooms (Tier 2) — spec docs/2026-12-05-multi-agent-chat-rooms.md §3/§8.
+ * Room mail carries `to: room` plus a `room:` header (the conversation id) and
+ * a room `kind:`. Routing by kind:
+ * - broadcast kinds (room-open / floor-speech / ruling / room-close) fan out to
+ *   every participant + the chair (sender excluded) — one copy per inbox;
+ * - hand-raise / motion-conclude go to the chair alone;
+ * - room-summary goes to the hub (the single agent→hub summary for the room);
+ * - floor-grant is point-to-point and must be addressed to its recipient
+ *   directly (`to: <slug>`), so `to: room` for it is a misuse → quarantine;
+ * - unknown kinds / unknown rooms / closed rooms are quarantined, never
+ *   silently dropped or delivered.
+ * Every delivered copy is stamped with the room's conversation_id so the
+ * traffic threads into the room chat. Consumes the outbox file on success.
+ * Always handles `to: room` (it is not a real inbox — falling through would
+ * warn forever), except when no room header is present at all.
+ */
+function handleRoomOutbox(hub, { file, text, from }) {
+  const roomId = frontmatterValue(text, 'room');
+  if (!roomId) {
+    // `to: room` without a room header can never be routed — quarantine it
+    // instead of leaving it in the outbox (same philosophy as missing-to).
+    quarantineOutboxFile(hub, file, 'room:missing-header');
+    return { handled: true, delivered: 0 };
+  }
+  const kind = frontmatterValue(text, 'kind');
+  const found = getRoom(hub, roomId);
+  if (!found) {
+    quarantineOutboxFile(hub, file, 'room:unknown-room');
+    return { handled: true, delivered: 0 };
+  }
+  const { conv, room } = found;
+  if (room.status === 'closed') {
+    quarantineOutboxFile(hub, file, 'room:closed');
+    return { handled: true, delivered: 0 };
+  }
+  if (!ALL_ROOM_KINDS.has(kind)) {
+    quarantineOutboxFile(hub, file, `room:unknown-kind:${kind || '(none)'}`);
+    return { handled: true, delivered: 0 };
+  }
+
+  const deliver = (toSlug) => {
+    const dest = safeInboxFor(hub, toSlug);
+    if (!dest) return false;
+    ensureDir(dest);
+    const copy = stampConversationId(rewriteFrontmatterTo(text, toSlug), conv.id);
+    writeContentUnique(dest, path.basename(file), copy);
+    return true;
+  };
+
+  let delivered = 0;
+  if (ROOM_BROADCAST_KINDS.has(kind)) {
+    // "All" includes the chair (it must see floor speeches to rule on them);
+    // the sender already has its own copy.
+    const recipients = [...new Set([...room.participants, room.chair])].filter((p) => p !== from);
+    for (const p of recipients) {
+      if (deliver(p)) delivered += 1;
+    }
+  } else if (ROOM_CHAIR_KINDS.has(kind)) {
+    if (deliver(room.chair)) delivered += 1;
+  } else if (ROOM_HUB_KINDS.has(kind)) {
+    if (deliver('hub')) delivered += 1;
+  } else {
+    // Direct kinds (floor-grant): the recipient must be addressed by name.
+    quarantineOutboxFile(hub, file, 'room:direct-kind-needs-recipient');
+  }
+
+  if (delivered > 0) fs.unlinkSync(file);
+  logEvent(hub, {
+    event: 'room_route',
+    kind,
+    room: conv.id,
+    from: from || '',
+    delivered,
+  });
+  return { handled: true, delivered };
+}
+
+/**
  * Single-slug recipients only: [a-zA-Z0-9_-]+. Anything else (path tricks,
  * empty after multi-to strip) is unrouteable.
  */
@@ -376,6 +473,18 @@ function routeOutboxes(hub) {
         }
         // No originating conversation — fall through to normal routing so the
         // hub turn (or user inbox) can recover the request.
+      }
+
+      // Multi-agent chat rooms (Tier 2): `to: room` + `room: <conversation id>`
+      // routes by kind — broadcast kinds fan out to every participant, chair
+      // kinds go to the chair alone, room-summary goes to hub. Always handled
+      // (room is not a real inbox); see handleRoomOutbox above.
+      if (to === ROOM_RECIPIENT) {
+        const roomResult = handleRoomOutbox(hub, { file, text, from });
+        if (roomResult.handled) {
+          delivered += roomResult.delivered;
+          continue;
+        }
       }
 
       if (to === 'user' && !canRouteToUser(hub, outbox)) {
@@ -583,6 +692,9 @@ function writeOutboxMessage(hub, opts = {}) {
   // `requesting_agent:` credits the real requester on form-request cards and
   // routes the response pointer mail to that agent's inbox (not the sender's).
   const requestingAgent = opts.requestingAgent != null ? String(opts.requestingAgent).trim() : '';
+  // `room:` binds the message to a multi-agent chat room (conversation id);
+  // with `to: room` the router fans the message out by kind (see rooms.js).
+  const room = opts.room != null ? String(opts.room).trim() : '';
   const header = [
     '---',
     `from: ${from}`,
@@ -590,6 +702,7 @@ function writeOutboxMessage(hub, opts = {}) {
     `date: ${date}`,
     `subject: ${subject}`,
     kind ? `kind: ${kind}` : '',
+    room ? `room: ${room}` : '',
     requestingAgent && VALID_SLUG.test(requestingAgent) ? `requesting_agent: ${requestingAgent}` : '',
     conversationId ? `conversation_id: ${conversationId}` : '',
     '---',
