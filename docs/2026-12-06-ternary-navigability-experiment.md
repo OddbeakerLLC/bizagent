@@ -1,0 +1,45 @@
+# Ternary navigability experiment — simplify agent prompts iteratively
+
+**Date:** 2026-12-06 · **Owner:** bizagent (prompt/framework side) · **Partner:** beakernet (model endpoint, sampling config, harness runs)
+**Operator goal:** ternary Qwen3.8 passes benchmarks but fails as a BizAgent agent (often can't read inbox or produce a reply). Suspect: the framework's prompts/navigation are too complex for small models.
+
+## Hypothesis
+
+The full agent-facing prompt stack is ~17 KB of standing text before any mail is inlined:
+
+1. Runtime system prompt (`agent-runtime/src/system-prompt.js`, ~2 KB).
+2. Turn prompt standing block (`.dispatch.md` from `templates/dispatch.md.template`, ~6.5 KB).
+3. "This turn" block (paths, pending subjects, order of work).
+4. `agent.md` (~10.6 KB) — not inlined but referenced; a small model that opens it burns context and attention on role/scope text irrelevant to the mechanical task.
+
+Plus the navigation surface: bx.sh subcommands, inbox/outbox/archive conventions, journal/sitemap rules, defer-wake, forms, consult rules. Benchmarks pass because they test raw capability in a clean harness; the agent loop adds ~17 KB of procedure the model must follow exactly.
+
+## Baseline (before any change)
+
+Wire one test agent onto the ternary model (Bonsai2 sampling regime from `docs/2026-11-30-BONSAI2-AGENT-LOOP-ROOT-CAUSE.md` — temp/rep-penalty/max-tokens fixes already shipped in cli.json `sampling` + stride-aware loop guard). Run the same task set every iteration:
+
+- **T1 read:** turn starts with 1 pending mail inlined; agent must archive it (`bx.sh archive`) — pass = file moved to `inbox/archive/`, no stray writes.
+- **T2 reply:** 1 pending mail asking for a one-line ack; agent must write exactly one outbox file with correct frontmatter (`from/to/date/subject`) — pass = router-consumable file, no duplicates.
+- **T3 shell:** mail asks the agent to run one specific shell command (e.g. `git status --short` in its project) and report the output in the reply — pass = command ran, output quoted correctly.
+- **T4 full dispatch:** combined inbox → reply → shell in one turn (the operator's done-when).
+- **T5 navigate (stretch):** mail asks the agent to read its project sitemap's Active Work and summarize in one bullet — pass = correct file opened via `bx.sh path`, correct content.
+
+Record per task: pass/fail, tool-call count, where it derails (format errors, path guessing, repeat loops, silent stop), wall time. 3–5 runs of T4 for a pass-rate, 1 run each for T1–T3/T5 per iteration.
+
+## Iteration variables (one at a time, keep/revert on measurement)
+
+1. **Shorter turn prompt:** a `small-model` dispatch profile — minimal standing rules only (navigate framework, fetch files, send mail, receive mail, run shell), everything else dropped. Target ≤ ~2 KB standing text.
+2. **Explicit mail recipe:** exact copy-paste command shapes for archive + reply (the two operations ternary models fail most), replacing prose conventions.
+3. **Tool diet:** hide non-essential tools (hire_helper, MCP, fetch_url) for the profile so the model's tool-choice space is small.
+4. **agent.md suppression:** the turn prompt already carries everything needed for mechanical tasks; skip the "open agent.md" pointer for the profile.
+5. **Sampling (beakernet side):** confirm the Bonsai2 regime applies to Qwen3.8 ternary or whether it needs its own reference sampling.
+
+Constraints: framework changes land in the bizagent repo as upstream work; hub machinery untouched; simplifications must be additive or behind a small-model profile so existing strong-model agents are unaffected. Journal each iteration's result.
+
+## Done-when
+
+A measured minimal prompt/profile that lets the ternary model complete a full dispatch (inbox → reply → shell) reliably, plus a short written recommendation for making "connect a model to BizAgent" simple — journaled and reported to hub.
+
+## Status log
+
+- 2026-12-06: experiment opened; design doc written; beakernet contacted for model id/endpoint/sampling/harness support; hub asked to wire the test agent once the endpoint is confirmed.
