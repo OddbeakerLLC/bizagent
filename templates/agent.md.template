@@ -72,6 +72,8 @@ When unsure whether an action is in scope: **do the minimal safe step** and ask 
    Hand-written `outbox/` files are OK if they match the message format below exactly.
 6. **Archive** each handled inbox message to `inbox/archive/` immediately after acting on it.
 
+**Path helper:** prefer `scripts/bx.sh` over hand-building hub paths — `bx.sh inbox <slug>`, `bx.sh read|archive <slug> <mail-file>`, `bx.sh reply <conversation-id> (--body "…" | --body-file F)`, `bx.sh session <conversation-id>`, `bx.sh path <slug> inbox|outbox|archive|journal|docs|root` (`hub` is a valid slug; no args prints usage).
+
 ## Responsibilities
 
 - Own implementation and maintenance for the projects above.

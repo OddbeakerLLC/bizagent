@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# bx.sh — BizAgent front-door helper: agents pass short identifiers only,
+# never absolute paths. Resolves every path from the hub root (parent of
+# scripts/), so it works from any cwd and removes the long-path typo surface
+# (".binagent", "/home-bizagent", "inbox-archive") that triggers repetition
+# loops in small/ternary models.
+#
+# Usage:
+#   bx.sh inbox <slug>                 list pending mail (slug "hub" = hub inbox)
+#   bx.sh read <slug> <mail-file>      print one message
+#   bx.sh archive <slug> <mail-file>   move handled mail to inbox/archive/
+#   bx.sh reply <conversation-id> (--body "TEXT" | --body-file PATH [--force])
+#                                      write the reserved operator-reply body
+#                                      (--force overwrites a non-empty body)
+#   bx.sh session <conversation-id>    print this chat's session-memory path
+#   bx.sh path <slug> <what>           print a path: inbox|outbox|archive|journal|docs|root
+#                                      (slug "hub" allowed for hub-level paths)
+#
+# Exit codes: 0 ok, 1 usage error, 2 unknown slug/id, 3 missing file.
+set -eu
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HUB="$(cd "$SCRIPT_DIR/.." && pwd)"
+REGISTRY="$HUB/registry.json"
+
+usage() {
+  # Print the leading comment block (every line after the shebang up to the
+  # first non-comment line) — robust against header edits, no hardcoded range.
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+  exit 1
+}
+
+fail() { local msg="$1" code="${2:-1}"; echo "bx: $msg" >&2; exit "$code"; }
+
+# Validate a slug: must exist in registry.json products, or be "hub".
+# Without node, fall back to "the agent directory exists" as the check.
+valid_slug() {
+  local slug="$1"
+  [ "$slug" = "hub" ] && return 0
+  if ! command -v node >/dev/null 2>&1; then
+    [ -d "$HUB/agents/$slug" ]
+    return $?
+  fi
+  node -e '
+    const r = require(process.argv[1]);
+    const slugs = (r.products || []).map(p => p.slug);
+    process.exit(slugs.includes(process.argv[2]) ? 0 : 1);
+  ' "$REGISTRY" "$slug" 2>/dev/null
+}
+
+agent_dir() {
+  local slug="$1"
+  valid_slug "$slug" || fail "unknown slug '$slug' (check registry.json)" 2
+  local d="$HUB/agents/$slug"
+  [ -d "$d" ] || fail "no agent directory for '$slug'" 2
+  echo "$d"
+}
+
+# Base dir whose "inbox" subdirectory holds mail for a slug.
+mail_base() {
+  if [ "$1" = "hub" ]; then echo "$HUB"; else agent_dir "$1"; fi
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  inbox)
+    [ $# -eq 1 ] || usage
+    d="$(mail_base "$1")"
+    ls -1 "$d/inbox" 2>/dev/null | grep -v -e '^archive$' -e '^quarantine$' || echo "(no pending mail)"
+    ;;
+  read)
+    [ $# -eq 2 ] || usage
+    case "$2" in */*) fail "invalid mail file name: $2" 1 ;; esac
+    d="$(mail_base "$1")"
+    f="$d/inbox/$2"
+    [ -f "$f" ] || fail "no such mail: $2" 3
+    cat "$f"
+    ;;
+  archive)
+    [ $# -eq 2 ] || usage
+    case "$2" in */*) fail "invalid mail file name: $2" 1 ;; esac
+    d="$(mail_base "$1")"
+    f="$d/inbox/$2"
+    [ -f "$f" ] || fail "no such mail: $2" 3
+    mkdir -p "$d/inbox/archive"
+    mv "$f" "$d/inbox/archive/$2"
+    echo "archived: $2"
+    ;;
+  reply)
+    [ $# -ge 2 ] || usage
+    cid="$1"; shift
+    [ -n "$cid" ] || usage
+    body=""; bodyfile=""; force=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --body)      [ $# -ge 2 ] || usage; body="$2"; shift 2 ;;
+        --body-file) [ $# -ge 2 ] || usage; bodyfile="$2"; shift 2 ;;
+        --force)     force=1; shift ;;
+        *)           usage ;;
+      esac
+    done
+    # Sanitize the conversation id exactly like the control plane's
+    # safeConversationFileStem (hub-turn-safety.js) so the file we write is
+    # the file the CP reads back.
+    cid_safe="$(printf '%s' "$cid" | sed 's/[^a-zA-Z0-9._-]/_/g' | cut -c1-120)"
+    [ -n "$cid_safe" ] || cid_safe="unknown"
+    dest="$HUB/.bizagent/pending-replies/$cid_safe.body.md"
+    mkdir -p "$HUB/.bizagent/pending-replies"
+    if [ -n "$body" ] && [ -z "$bodyfile" ]; then
+      content="$body"
+    elif [ -n "$bodyfile" ] && [ -z "$body" ]; then
+      [ -f "$bodyfile" ] || fail "no such body file: $bodyfile" 3
+      content="$(cat "$bodyfile")"
+    else
+      usage
+    fi
+    # Never clobber a pending body that already has content (e.g. a reply
+    # written earlier this turn or left by an interrupted turn) — the CP
+    # truncates the file at turn start, so non-empty means real content.
+    if [ -s "$dest" ] && [ -z "$force" ]; then
+      fail "reply body already has content for '$cid' — use --force to overwrite" 1
+    fi
+    printf '%s\n' "$content" > "$dest"
+    echo "reply written: $dest"
+    ;;
+  session)
+    [ $# -eq 1 ] || usage
+    f="$HUB/.bizagent/sessions/$1.md"
+    [ -f "$f" ] || fail "no session file for '$1'" 3
+    echo "$f"
+    ;;
+  path)
+    [ $# -eq 2 ] || usage
+    slug="$1"; what="$2"
+    valid_slug "$slug" || fail "unknown slug '$slug'" 2
+    case "$what" in
+      inbox)   [ "$slug" = "hub" ] && echo "$HUB/inbox" || echo "$HUB/agents/$slug/inbox" ;;
+      outbox)  [ "$slug" = "hub" ] && echo "$HUB/outbox" || echo "$HUB/agents/$slug/outbox" ;;
+      archive) [ "$slug" = "hub" ] && echo "$HUB/inbox/archive" || echo "$HUB/agents/$slug/inbox/archive" ;;
+      journal) [ "$slug" = "hub" ] && echo "$HUB/journal" || echo "$HUB/agents/$slug/.agent/journal" ;;
+      docs)    echo "$HUB/docs" ;;
+      root)    echo "$HUB" ;;
+      *)       fail "unknown path kind '$what' (inbox|outbox|archive|journal|docs|root)" 1 ;;
+    esac
+    ;;
+  *)
+    usage
+    ;;
+esac
