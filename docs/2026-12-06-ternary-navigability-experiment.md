@@ -43,3 +43,4 @@ A measured minimal prompt/profile that lets the ternary model complete a full di
 ## Status log
 
 - 2026-12-06: experiment opened; design doc written; beakernet contacted for model id/endpoint/sampling/harness support; hub asked to wire the test agent once the endpoint is confirmed.
+- 2026-12-06 (baseline run): endpoint live (`qwen38-27b-ternary-hiq`); hub wired the `ternary-test` agent; baseline executed on the real dispatcher (17 launches, 22:25–23:09Z). Results in `docs/2026-12-06-ternary-baseline-results.md`: T1 PASS, T2 PASS, T4 0/3, T3 0/~10 — dominant derail is the `bx.sh archive/read` mail-file argument form (full path vs bare basename), plus hallucinated subcommands and project-path guessing. Full results mailed to beakernet (harness wiring) and hub.
