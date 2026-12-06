@@ -186,7 +186,7 @@ function deriveHubRuntimePrompt(hub) {
     '### Product-agent mail',
     '',
     '`scripts/write-message.sh --to <slug> --from hub --subject "…" --body "…"`',
-    'Mail/paths: prefer `scripts/bx.sh` (inbox/read/archive/reply/session/path; no args = usage) over hand-built hub paths.',
+    'NEVER hand-build or guess hub paths — ALWAYS `scripts/bx.sh` for mail/session/path access (inbox/read/archive/reply/session/path; no args = usage).',
     'Interims only for unbounded delays (brief then full, same `conversation_id`).',
     'Deferred wake: `scripts/defer.sh --to <slug|hub> --in 15m --body "…"` → `kind: defer-wake`; wakes inherit this chat\'s conversation_id (override `--conversation-id`).',
     '',

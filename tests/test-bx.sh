@@ -90,9 +90,14 @@ out="$(env PATH="$FAKEBIN" bash "$TMP/scripts/bx.sh" inbox alpha 2>/dev/null || 
 env PATH="$FAKEBIN" bash "$TMP/scripts/bx.sh" inbox nosuch 2>/dev/null && fail "no-node fallback should reject unknown slug" || [ $? -eq 2 ] || fail "no-node unknown slug exit code"
 
 # prompt wiring: templates + AGENT.md + hub runtime prompt instruct bx.sh use
+# (2026-12-06: hard rule — soft "prefer" wording regressed; assert the NEVER/ALWAYS phrasing)
 grep -q 'scripts/bx.sh' "$ROOT/templates/agent.md.template" || fail "agent.md.template missing bx.sh rule"
 grep -q 'scripts/bx.sh' "$ROOT/templates/dispatch.md.template" || fail "dispatch.md.template missing bx.sh rule"
 grep -q 'scripts/bx.sh' "$ROOT/AGENT.md" || fail "AGENT.md missing bx.sh rule"
 grep -q 'scripts/bx.sh' "$ROOT/control-plane/lib/hub-memory.js" || fail "deriveHubRuntimePrompt missing bx.sh rule"
+for f in "$ROOT/templates/agent.md.template" "$ROOT/templates/dispatch.md.template" "$ROOT/AGENT.md" "$ROOT/control-plane/lib/hub-memory.js"; do
+  grep -q 'NEVER hand-build' "$f" || fail "$f missing hard NEVER-hand-build bx.sh rule"
+  grep -q 'ALWAYS' "$f" || fail "$f missing hard ALWAYS-use-bx.sh rule"
+done
 
 echo "ok: bx"

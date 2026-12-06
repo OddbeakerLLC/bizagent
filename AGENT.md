@@ -197,9 +197,9 @@ allows.
 
 Write every paragraph and every bullet/numbered list item as a single physical line — never insert manual line breaks to wrap text at a column width; the renderer soft-wraps to the display width. Hard-wrapped paragraphs and wrapped list items mangle formatting on every screen. This applies to mail, journals, sitemaps, docs, and every markdown file you write.
 
-### Path helper (bx.sh)
+### Path helper (bx.sh) — hard rule
 
-Prefer `scripts/bx.sh` over hand-building absolute hub paths for mail, session, and location lookups: `bx.sh inbox <slug>`, `bx.sh read|archive <slug> <mail-file>`, `bx.sh reply <conversation-id> (--body "…" | --body-file F)`, `bx.sh session <conversation-id>`, and `bx.sh path <slug> inbox|outbox|archive|journal|docs|root` (`hub` is a valid slug; run with no arguments for usage). It resolves every path from the hub root and works from any cwd.
+NEVER hand-build or guess hub paths (no ls/glob from guessed absolute paths). ALWAYS use `scripts/bx.sh` for mail/session/path access: `bx.sh inbox <slug>`, `bx.sh read|archive <slug> <mail-file>`, `bx.sh reply <conversation-id> (--body "…" | --body-file F)`, `bx.sh session <conversation-id>`, and `bx.sh path <slug> inbox|outbox|archive|journal|docs|root` (`hub` is a valid slug; run with no arguments for usage). It resolves every path from the hub root and works from any cwd.
 
 ### Runtime prompt and memory
 
