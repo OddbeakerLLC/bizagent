@@ -1,6 +1,6 @@
 # Spec: Multi-Agent Chat Rooms (Chair + Hand-Raise Protocol)
 
-Status: draft v1 for operator review (2026-12-05). Not implemented.
+Status: adopted; Tier 2 implemented 2026-12-05 (commit `82f2a77`) — room state + kind tables in `control-plane/lib/rooms.js`, `to: room` fan-out routing in `control-plane/lib/mail.js`, API routes `PUT /api/conversations/:id/room` and `POST /api/conversations/:id/room/close`, tests `tests/test-rooms.sh`. Not built: console room UI, CP-enforced round/deadline timers, Tier 3.
 Owner: `bizagent` (upstream framework work — rooms and turn-taking are control-plane changes).
 Origin: operator discussion 2026-12-05, this chat (`2026-12-04-nothing-in-particular-4d1265`).
 Related: `docs/2026-12-04-office-manager-design.md` (chief-of-staff preset — the org-chart use case).

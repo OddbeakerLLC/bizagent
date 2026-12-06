@@ -196,6 +196,8 @@ by the server after relay into the matching conversation. One left _unactioned_
 past the configured threshold is auto-archived by the nightly run as cleanup.
 Replies are new files — there are no threads.
 
+Multi-agent **chat rooms** (Tier 2, 2026-12-05) extend the same mail path to N participants: a conversation can carry room state (chair, participants, purpose, status, round budget/deadline), and the router accepts the special recipient `to: room` with a `room:` header (the conversation id) — broadcast kinds (`room-open`, `floor-speech`, `ruling`, `room-close`) fan out one copy per participant plus the chair, chair-only kinds (`hand-raise`, `motion-conclude`) deliver to the chair alone, and `room-summary` delivers to the hub. Misaddressed room mail (unknown room, closed room, unknown kind, direct kind without a recipient) is quarantined with an explicit reason rather than silently dropped. Protocol and governance rules: `docs/2026-12-05-multi-agent-chat-rooms.md`.
+
 File-based messaging was chosen over a database or git-commit log because it is
 trivially auditable (every message is a file you can open), needs no
 infrastructure, and is easy for both humans and agents to inspect and debug.
