@@ -2828,6 +2828,26 @@ function noteCleanTurnExit(hub, slug) {
     clearRepeatLoopState(hub, slug);
     return null;
   }
+  // Progress signal (2026-12-06 ternary-test relaunch loop): a clean turn that
+  // archived SOME of its dispatched mail made progress — the remainder is a new
+  // situation, not a repeat. Markers for archived mail are only dropped at the
+  // next markMailDispatched, so a stale marker for a now-gone file here means
+  // this turn did archive something. Clear the counters so the recovery sweep
+  // may still re-dispatch the remainder quickly.
+  const pendingBasenames = new Set(pending.map((f) => path.basename(f)));
+  if (handled.some((item) => item && item.file && !pendingBasenames.has(item.file))) {
+    clearRepeatLoopState(hub, slug);
+    return null;
+  }
+  const key = pending.map((f) => path.basename(f)).sort().join('|');
+  const prev = readRepeatLoopState(hub, slug);
+  // No-op counter: consecutive clean exits over this exact unchanged pending
+  // set, counted regardless of mail age. The periodic recovery sweep
+  // (startup-recovery.js) stops re-queueing a slug once noop >= 1 — a
+  // completed clean turn over unchanged mail must not be re-fired every sweep
+  // (2026-12-06: 22 relaunches in 50 min on one unarchived mail). The
+  // count/hold logic below keeps its own mail-age grace.
+  const noop = prev && prev.key === key && !prev.held ? Number(prev.noop || 0) + 1 : 1;
   // CR 2026-11-21 exemption: supported flows deliberately leave mail pending
   // across clean turns — multi-turn tasks and defer-wake reminders. Don't
   // count a clean exit as a repeat while every pending mail is still young
@@ -2842,20 +2862,24 @@ function noteCleanTurnExit(hub, slug) {
       return false;
     }
   });
-  if (allExempt) return null;
-  const key = pending.map((f) => path.basename(f)).sort().join('|');
-  const prev = readRepeatLoopState(hub, slug);
   if (prev && prev.held) {
     // Already held — keep the hold, just note the continued repetition.
     const state = { ...prev, count: Number(prev.count || 0) + 1, updatedAt: nowIso() };
     writeRepeatLoopState(hub, slug, state);
     return state;
   }
+  if (allExempt) {
+    // Exempt from the hold counter, but still record the no-op so the
+    // recovery sweep will not re-fire this completed turn.
+    const state = { slug, key, count: 0, noop, held: false, acknowledged: false, updatedAt: nowIso() };
+    writeRepeatLoopState(hub, slug, state);
+    return null;
+  }
   const count = prev && prev.key === key ? Number(prev.count || 0) + 1 : 1;
   if (count >= 3) {
     return setRepeatLoopHold(hub, slug, key);
   }
-  const state = { slug, key, count, held: false, acknowledged: false, updatedAt: nowIso() };
+  const state = { slug, key, count, noop, held: false, acknowledged: false, updatedAt: nowIso() };
   writeRepeatLoopState(hub, slug, state);
   return state;
 }

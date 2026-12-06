@@ -115,6 +115,50 @@ const kept = JSON.parse(fs.readFileSync(stateFile, "utf8")).handled
 assert(Math.floor(Date.now() / 1000) - kept.dispatchedAt < 1800,
   "operator-stop markers are not re-queued");
 
+// --- 4b. Recovery sweep must not re-fire a completed clean turn -------------
+// 2026-12-06 ternary-test incident: the sweep expired markers for ANY
+// unarchived mail every ~10 ticks, so a turn that ended cleanly without
+// archiving re-fired forever (22 relaunches in 50 min). After a clean no-op
+// exit (noop >= 1 in repeat-loop state) the sweep must leave the markers —
+// the mail then waits out the normal lease and the repeat-loop detector owns
+// it. A crashed turn (no clean exit → no noop) must still requeue.
+const loopSlug = "looper";
+fs.mkdirSync(path.join(hub, "agents", loopSlug, "inbox"), { recursive: true });
+const loopMail = path.join(hub, "agents", loopSlug, "inbox", "loop.md");
+fs.writeFileSync(loopMail, "---\nfrom: hub\nto: looper\nsubject: loop me\n---\nbody\n");
+dispatcher.markMailDispatched(hub, loopSlug, [loopMail], 1800, 1800);
+// Simulate the clean no-op turn exit (same pending set, nothing archived).
+dispatcher.noteCleanTurnExit(hub, loopSlug);
+recovery.runRecoverySweep(config, dispatcher);
+const heldMarker = JSON.parse(fs.readFileSync(path.join(hub, ".bizagent", "dispatch-state", loopSlug + ".json"), "utf8"))
+  .handled.find((i) => i.file === "loop.md");
+assert(Math.floor(Date.now() / 1000) - heldMarker.dispatchedAt < 1800,
+  "sweep does not re-queue a completed clean turn over unchanged mail");
+// Crash case: no clean exit → no noop state → sweep requeues again.
+fs.rmSync(path.join(hub, ".bizagent", "repeat-loop", loopSlug + ".json"), { force: true });
+recovery.runRecoverySweep(config, dispatcher);
+const requeuedMarker = JSON.parse(fs.readFileSync(path.join(hub, ".bizagent", "dispatch-state", loopSlug + ".json"), "utf8"))
+  .handled.find((i) => i.file === "loop.md");
+assert(Math.floor(Date.now() / 1000) - requeuedMarker.dispatchedAt >= 1800,
+  "sweep still re-queues an interrupted (crashed) dispatch");
+// Progress case: agent archived one of two mails → sweep requeues the rest.
+fs.rmSync(path.join(hub, ".bizagent", "dispatch-state", loopSlug + ".json"), { force: true });
+const loopMail2 = path.join(hub, "agents", loopSlug, "inbox", "loop2.md");
+fs.writeFileSync(loopMail2, "---\nfrom: hub\nto: looper\nsubject: loop two\n---\nbody\n");
+dispatcher.markMailDispatched(hub, loopSlug, [loopMail, loopMail2], 1800, 1800);
+dispatcher.noteCleanTurnExit(hub, loopSlug); // no-op over both → noop=1
+fs.mkdirSync(path.join(hub, "agents", loopSlug, "inbox", "archive"), { recursive: true });
+fs.renameSync(loopMail2, path.join(hub, "agents", loopSlug, "inbox", "archive", "loop2.md")); // progress
+dispatcher.noteCleanTurnExit(hub, loopSlug); // progress clears the counter
+recovery.runRecoverySweep(config, dispatcher);
+const progressMarker = JSON.parse(fs.readFileSync(path.join(hub, ".bizagent", "dispatch-state", loopSlug + ".json"), "utf8"))
+  .handled.find((i) => i.file === "loop.md");
+assert(Math.floor(Date.now() / 1000) - progressMarker.dispatchedAt >= 1800,
+  "sweep re-queues remaining mail after partial progress");
+fs.rmSync(path.join(hub, "agents", loopSlug), { recursive: true, force: true });
+fs.rmSync(path.join(hub, ".bizagent", "repeat-loop", loopSlug + ".json"), { force: true });
+fs.rmSync(path.join(hub, ".bizagent", "dispatch-state", loopSlug + ".json"), { force: true });
+
 // --- 5. Crash handlers: uncaughtException checkpoints then exits 1 ----------
 const { execFileSync } = require("child_process");
 const crashHub = fs.mkdtempSync(path.join(os.tmpdir(), "crash-handler-"));

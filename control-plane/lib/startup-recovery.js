@@ -114,6 +114,19 @@ function runRecoverySweep(config, dispatcher) {
       if (dispatcher.isAgentActive(hub, slug, config.lockLeaseSecs)) continue;
       // Operator stop intentionally holds markers — never re-queue those.
       if (dispatcher.wasOperatorStopped(hub, slug)) continue;
+      // 2026-12-06 ternary-test relaunch loop: this sweep used to expire
+      // markers for ANY unarchived mail, so a turn that ended cleanly without
+      // archiving was re-fired on every sweep (22 relaunches in 50 min on one
+      // mail; the repeat-loop detector never counted because the mail stayed
+      // under its 30-min grace). Only requeue when the last clean turn over
+      // this exact pending set made progress or the turn did not end cleanly
+      // (crash / kill) — noteCleanTurnExit clears the no-op counter on
+      // progress and on fresh/changed mail, so legit partial progress still
+      // re-dispatches quickly and crash recovery is unchanged.
+      try {
+        const rl = dispatcher.readRepeatLoopState(hub, slug);
+        if (rl && (rl.held || Number(rl.noop || 0) >= 1)) continue;
+      } catch (_err) { /* best-effort */ }
       try {
         const stateFile = path.join(appDir(hub), 'dispatch-state', `${slug}.json`);
         const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));

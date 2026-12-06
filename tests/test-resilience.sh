@@ -151,7 +151,23 @@ fs.writeFileSync(youngMail, "---\nfrom: hub\nto: ba\nsubject: multi-turn task\n-
 d.markMailDispatched(hub, "ba", [youngMail], 3600, 60);
 assert.equal(d.noteCleanTurnExit(hub, "ba"), null, "young pending mail is exempt from repeat counting");
 assert.equal(d.noteCleanTurnExit(hub, "ba"), null, "still exempt on the next clean exit");
-assert.equal(d.readRepeatLoopState(hub, "ba"), null, "no repeat state written for exempt mail");
+// 2026-12-06: exempt mail still records the no-op (noop counter) so the
+// recovery sweep stops re-firing the completed turn — but count stays 0.
+let exemptState = d.readRepeatLoopState(hub, "ba");
+assert.ok(exemptState && exemptState.noop === 2 && exemptState.count === 0 && !exemptState.held,
+  `exempt mail records noop without counting toward the hold (got ${JSON.stringify(exemptState)})`);
+// Progress signal: archiving one of two dispatched mails clears the no-op
+// counter (the remainder is a new situation the sweep may re-dispatch).
+const secondMail = path.join(inbox, "2026-11-21-second.md");
+fs.writeFileSync(secondMail, "---\\nfrom: hub\\nto: ba\\nsubject: second\\n---\\nbody\\n");
+d.markMailDispatched(hub, "ba", [youngMail, secondMail], 3600, 60);
+d.noteCleanTurnExit(hub, "ba"); // no-op over both → noop=1
+fs.renameSync(secondMail, path.join(inbox, "archive", "2026-11-21-second.md")); // agent archived one
+assert.equal(d.noteCleanTurnExit(hub, "ba"), null, "partial progress clears the no-op counter");
+assert.equal(d.readRepeatLoopState(hub, "ba"), null, "progress reset the repeat state");
+fs.renameSync(path.join(inbox, "archive", "2026-11-21-second.md"), secondMail);
+fs.rmSync(path.join(inbox, "2026-11-21-second.md"), { force: true });
+fs.rmSync(path.join(hub, ".bizagent", "repeat-loop", "ba.json"), { force: true });
 // Grace expires: the same mail, now old, counts again.
 ageMail(youngMail);
 d.markMailDispatched(hub, "ba", [youngMail], 3600, 60);
