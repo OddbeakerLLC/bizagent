@@ -85,6 +85,52 @@ grep -q -- "--from alpha" "$TMP/agents/alpha/.dispatch.md" \
 grep -q "did not just write" "$TMP/agents/alpha/.dispatch.md" \
   || fail "dispatch prompt missing stale-body-file rule"
 
+# --- Small-model dispatch profile (2026-12-06 ternary navigability, iter 1) ---
+# Registry products with "small_model": true render the minimal standing block
+# (~2 KB) instead of the full dispatch template; agents without the flag are
+# unaffected. ensureDispatchPrompt must also work without an explicit registry
+# arg (loads registry.json itself).
+TMP2="$(mktemp -d)"
+trap 'rm -rf "$TMP" "$TMP2"' EXIT
+mkdir -p "$TMP2/agents/beta/inbox" "$TMP2/agents/gamma" "$TMP2/templates" "$TMP2/logs"
+cp "$ROOT/templates/dispatch.md.template" "$TMP2/templates/"
+cp "$ROOT/templates/dispatch.small-model.md.template" "$TMP2/templates/"
+cat > "$TMP2/registry.json" <<'JSON'
+{ "products": [
+  { "slug": "beta", "name": "Beta", "provider": "grok", "small_model": true,
+    "projects": [{ "name": "beta-proj", "path": "../dev/beta-proj" }] },
+  { "slug": "gamma", "name": "Gamma", "provider": "grok", "projects": [] }
+] }
+JSON
+node -e "
+const d = require('$ROOT/control-plane/lib/dispatcher');
+d.ensureDispatchPrompt('$TMP2', 'beta');
+d.ensureDispatchPrompt('$TMP2', 'gamma');
+" || fail "ensureDispatchPrompt threw"
+[ -f "$TMP2/agents/beta/.dispatch.md" ] || fail "small-model dispatch prompt not generated"
+grep -q "## Your projects" "$TMP2/agents/beta/.dispatch.md" || fail "small-model prompt missing projects section"
+grep -q -- "- beta-proj — ../dev/beta-proj" "$TMP2/agents/beta/.dispatch.md" || fail "small-model prompt missing rendered project line"
+if grep -q "{{projects}}\|{{slug}}" "$TMP2/agents/beta/.dispatch.md"; then
+  fail "small-model prompt contains unsubstituted placeholders"
+fi
+if grep -q "kind: defer-wake" "$TMP2/agents/beta/.dispatch.md"; then
+  fail "small-model prompt leaked full-template ops content"
+fi
+size=$(wc -c < "$TMP2/agents/beta/.dispatch.md")
+[ "$size" -le 2200 ] || fail "small-model standing block too large: $size bytes (target <= ~2 KB)"
+grep -q "kind: defer-wake" "$TMP2/agents/gamma/.dispatch.md" || fail "standard agent lost the full dispatch template"
+if grep -q "## Your projects" "$TMP2/agents/gamma/.dispatch.md"; then
+  fail "standard agent wrongly rendered the small-model template"
+fi
+# Missing small template falls back to the standard template (no launch break).
+rm "$TMP2/templates/dispatch.small-model.md.template"
+node -e "
+const d = require('$ROOT/control-plane/lib/dispatcher');
+d.ensureDispatchPrompt('$TMP2', 'beta');
+" || fail "ensureDispatchPrompt threw with small template missing"
+grep -q "kind: defer-wake" "$TMP2/agents/beta/.dispatch.md" || fail "missing small template did not fall back to standard"
+rm -rf "$TMP2"
+
 # --- 30-min lock-lease double-dispatch fix (2026-09-07) ---
 # (a) live pid + age>lease must NOT steal; (b) dead pid may reclaim;
 # (c) same mail not re-dispatched while running; (d) stop kills without lock;

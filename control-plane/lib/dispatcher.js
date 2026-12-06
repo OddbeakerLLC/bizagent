@@ -741,10 +741,17 @@ function notifyAgentExitFromLogs(hub, slug, exitCode) {
   // retries automatically (operator report 2026-10-21, "green light" bug).
   // Non-transient failures (model missing / auth / context overflow) must NOT
   // retry-loop — the mail stays held for the operator instead (2026-11-21).
+  // Retryable failures repeat-count too (2026-12-06 relaunch cap): 3 failed
+  // turns over the same pending mail trip the repeat-loop hold instead of
+  // retrying forever.
   if (!isNonTransientKind(failedKind)) {
-    try {
-      backoffFailedDispatch(hub, slug, agentRetrySecs(hub));
-    } catch (_err) { /* ignore */ }
+    let failedHold = false;
+    try { failedHold = !!(noteFailedTurnExit(hub, slug) || {}).held; } catch (_err) { /* ignore */ }
+    if (!failedHold) {
+      try {
+        backoffFailedDispatch(hub, slug, agentRetrySecs(hub));
+      } catch (_err) { /* ignore */ }
+    }
   }
 }
 
@@ -1165,16 +1172,48 @@ function promptFileFor(hub, slug) {
   return path.join(hub, 'agents', slug, '.dispatch.md');
 }
 
-function ensureDispatchPrompt(hub, slug) {
-  const target = promptFileFor(hub, slug);
-  const template = path.join(hub, 'templates', 'dispatch.md.template');
-  if (!fs.existsSync(template)) throw new Error(`missing dispatch prompt template: ${template}`);
-  const text = fs.readFileSync(template, 'utf8')
+// Small-model dispatch profile (2026-12-06 ternary navigability experiment,
+// iteration 1): registry products may opt in with "small_model": true and get
+// a minimal standing block (~2 KB) instead of the full dispatch template.
+// Additive — agents without the flag render exactly as before.
+const SMALL_MODEL_TEMPLATE = 'dispatch.small-model.md.template';
+
+function renderDispatchTemplate(hub, slug, templateName, product) {
+  const template = path.join(hub, 'templates', templateName);
+  if (!fs.existsSync(template)) {
+    if (templateName !== SMALL_MODEL_TEMPLATE) {
+      throw new Error(`missing dispatch prompt template: ${template}`);
+    }
+    // Small-model template missing (older install) — fall back to standard.
+    return renderDispatchTemplate(hub, slug, 'dispatch.md.template', product);
+  }
+  const projects = Array.isArray(product && product.projects) ? product.projects : [];
+  const projectLines = projects
+    .map((p) => (p && p.name ? `- ${String(p.name)} — ${String(p.path || '')}` : ''))
+    .filter(Boolean)
+    .join('\n') || '(none)';
+  return fs.readFileSync(template, 'utf8')
     .replace(/\{\{slug\}\}/g, slug)
     .replace(/\{\{PRODUCT_SLUG\}\}/g, slug)
     .replace(/\{\{agent_md\}\}/g, `agents/${slug}/agent.md`)
     .replace(/\{\{inbox\}\}/g, `agents/${slug}/inbox`)
-    .replace(/\{\{outbox\}\}/g, `agents/${slug}/outbox`);
+    .replace(/\{\{outbox\}\}/g, `agents/${slug}/outbox`)
+    .replace(/\{\{projects\}\}/g, projectLines)
+    .replace(/\{\{hub_root\}\}/g, hub);
+}
+
+function ensureDispatchPrompt(hub, slug, registry) {
+  const target = promptFileFor(hub, slug);
+  let reg = registry;
+  if (!reg) {
+    try { reg = loadRegistry(hub); } catch (_err) { reg = null; }
+  }
+  const product = reg && Array.isArray(reg.products)
+    ? reg.products.find((p) => p && p.slug === slug)
+    : null;
+  const useSmallModel = !!(product && product.small_model === true);
+  const templateName = useSmallModel ? SMALL_MODEL_TEMPLATE : 'dispatch.md.template';
+  const text = renderDispatchTemplate(hub, slug, templateName, product);
   // Always refresh from template so ops blurb updates (e.g. defer-wake) reach agents.
   fs.writeFileSync(target, text);
   return target;
@@ -1730,7 +1769,7 @@ function launchAgent(config, slug, model = '', cliName = '') {
   const agentLog = path.join(hub, 'logs', `dispatch-${slug}.log`);
   const agentStderr = path.join(hub, 'logs', `dispatch-${slug}.stderr`);
   // Ensure standing .dispatch.md exists; launch uses ephemeral turn with mail inject.
-  ensureDispatchPrompt(hub, slug);
+  ensureDispatchPrompt(hub, slug, config.registry);
   logEvent(hub, {
     event: 'dispatch_start',
     slug: slug,
@@ -1857,9 +1896,13 @@ function launchAgent(config, slug, model = '', cliName = '') {
       // the full lease (operator report 2026-10-21). Non-transient
       // failures hold instead of retry-looping (2026-11-21 incident review).
       if (!isNonTransientKind(failedKind)) {
-        try {
-          backoffFailedDispatch(config.hub, slug, dispatchRetrySecs(config));
-        } catch (_err) { /* ignore */ }
+        let failedHold = false;
+        try { failedHold = !!(noteFailedTurnExit(hub, slug) || {}).held; } catch (_err) { /* ignore */ }
+        if (!failedHold) {
+          try {
+            backoffFailedDispatch(config.hub, slug, dispatchRetrySecs(config));
+          } catch (_err) { /* ignore */ }
+        }
       }
     }
   });
@@ -2885,6 +2928,91 @@ function noteCleanTurnExit(hub, slug) {
 }
 
 /**
+ * Called after a FAILED exit (code !== 0) whose failure kind is retryable —
+ * the dispatcher is about to re-dispatch the same pending mail after the
+ * failure backoff. Count consecutive failed turns over the same unchanged
+ * pending set and trip the same repeat-loop hold at 3. This closes the last
+ * unbounded relaunch loop (2026-12-06 ternary-test: 17 relaunches on one mail;
+ * the clean-exit detector only sees code-0 turns, and a turn that crashes or
+ * is loop-guarded out exits non-zero and retried forever at ~1/min). Strong-
+ * model agents are unaffected: three consecutive failed turns over the same
+ * mail is a broken loop under any model, and the hold asks the operator
+ * instead of burning launches. defer-wake mail is exempt (deliberate re-fire
+ * fuel); mail-age grace does NOT apply — a fast crash loop burns launches no
+ * matter how young the mail is.
+ */
+const REPEAT_LOOP_FAIL_LIMIT = 3;
+// The in-CP child 'exit' handler and the wrapper's log-based notify can both
+// report the SAME failed turn within seconds — count one turn, not two.
+const REPEAT_FAIL_DEDUP_MSECS = 30 * 1000;
+
+function noteFailedTurnExit(hub, slug) {
+  let pending = [];
+  try { pending = pendingMail(hub, slug); } catch (_err) { return null; }
+  if (!pending.length) {
+    clearRepeatLoopState(hub, slug);
+    return null;
+  }
+  const handled = readDispatchState(hub, slug);
+  const allDispatched = pending.every((file) => {
+    try {
+      const fp = dispatchFingerprint(file);
+      return handled.some((item) => sameFingerprint(item, fp));
+    } catch (_err) {
+      return false;
+    }
+  });
+  if (!allDispatched) {
+    // Fresh/changed mail — not a repeat of the same failing turn.
+    clearRepeatLoopState(hub, slug);
+    return null;
+  }
+  const allDeferred = pending.every((file) => {
+    try {
+      const kindLine = fs.readFileSync(file, 'utf8').match(/^kind:\s*(.+?)\s*$/m);
+      return !!(kindLine && kindLine[1].trim() === 'defer-wake');
+    } catch (_err) {
+      return false;
+    }
+  });
+  if (allDeferred) return null;
+  const key = pending.map((f) => path.basename(f)).sort().join('|');
+  const prev = readRepeatLoopState(hub, slug);
+  if (prev && prev.held) {
+    // Already held — keep the hold, just note the continued repetition.
+    const state = { ...prev, count: Number(prev.count || 0) + 1, updatedAt: nowIso() };
+    writeRepeatLoopState(hub, slug, state);
+    return state;
+  }
+  const now = Date.now();
+  if (
+    prev && prev.key === key && prev.lastFailTs
+    && now - Number(prev.lastFailTs) < REPEAT_FAIL_DEDUP_MSECS
+  ) {
+    return null; // duplicate notification of the same failed turn
+  }
+  const fails = prev && prev.key === key ? Number(prev.fails || 0) + 1 : 1;
+  if (fails >= REPEAT_LOOP_FAIL_LIMIT) {
+    const state = setRepeatLoopHold(hub, slug, key);
+    writeRepeatLoopState(hub, slug, { ...state, fails, lastFailTs: now });
+    return state;
+  }
+  const state = {
+    slug,
+    key,
+    count: 0,
+    fails,
+    noop: prev && prev.key === key ? Number(prev.noop || 0) : 0,
+    held: false,
+    acknowledged: false,
+    lastFailTs: now,
+    updatedAt: nowIso(),
+  };
+  writeRepeatLoopState(hub, slug, state);
+  return state;
+}
+
+/**
  * Operator resolution for a repeat-loop hold:
  *   skip  — archive the pending mail (the loop stops; work is discarded)
  *   retry — clear the hold + markers so the mail re-dispatches once more
@@ -3350,6 +3478,7 @@ module.exports = {
   readRepeatLoopState,
   setRepeatLoopHold,
   noteCleanTurnExit,
+  noteFailedTurnExit,
   resolveRepeatLoop,
   staleLockList,
   forceClearStaleLock,

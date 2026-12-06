@@ -159,6 +159,53 @@ fs.rmSync(path.join(hub, "agents", loopSlug), { recursive: true, force: true });
 fs.rmSync(path.join(hub, ".bizagent", "repeat-loop", loopSlug + ".json"), { force: true });
 fs.rmSync(path.join(hub, ".bizagent", "dispatch-state", loopSlug + ".json"), { force: true });
 
+// --- 4c. Failed-turn relaunch cap -------------------------------------------
+// 2026-12-06 ternary-test: a turn that FAILED (non-zero exit, retryable kind)
+// re-dispatched the same mail after the 60 s failure backoff forever — the
+// clean-exit repeat-loop detector never sees non-zero exits. Three consecutive
+// failed turns over the same unchanged pending mail must trip the same hold.
+const failSlug = "failer";
+fs.mkdirSync(path.join(hub, "agents", failSlug, "inbox"), { recursive: true });
+const failMail = path.join(hub, "agents", failSlug, "inbox", "fail.md");
+fs.writeFileSync(failMail, "---\nfrom: hub\nto: failer\nsubject: fail me\n---\nbody\n");
+const failStatePath = path.join(hub, ".bizagent", "repeat-loop", failSlug + ".json");
+const bumpFail = () => {
+  const s = JSON.parse(fs.readFileSync(failStatePath, "utf8"));
+  s.lastFailTs = Date.now() - 60000; // defeat the dual-notify dedup window
+  fs.writeFileSync(failStatePath, JSON.stringify(s));
+};
+dispatcher.markMailDispatched(hub, failSlug, [failMail], 1800, 1800);
+let fst = dispatcher.noteFailedTurnExit(hub, failSlug);
+assert(fst && !fst.held && fst.fails === 1, "first failed turn counts 1, no hold");
+bumpFail();
+fst = dispatcher.noteFailedTurnExit(hub, failSlug);
+assert(fst && !fst.held && fst.fails === 2, "second failed turn counts 2, no hold");
+bumpFail();
+fst = dispatcher.noteFailedTurnExit(hub, failSlug);
+assert(fst && fst.held, "third failed turn trips the repeat-loop hold");
+// Duplicate notification of the same turn (in-CP exit + wrapper log notify)
+// must not double-count.
+fs.rmSync(failStatePath, { force: true });
+dispatcher.markMailDispatched(hub, failSlug, [failMail], 1800, 1800);
+fst = dispatcher.noteFailedTurnExit(hub, failSlug);
+assert(fst && fst.fails === 1 && !fst.held, "fresh failure counts 1");
+fst = dispatcher.noteFailedTurnExit(hub, failSlug); // duplicate within dedup window
+assert(fst === null, "duplicate failed-turn notification inside the dedup window is ignored");
+// Changed mail resets the counter (new situation, not a repeat).
+fs.writeFileSync(failMail, "---\nfrom: hub\nto: failer\nsubject: fail me v2\n---\nbody\n");
+fst = dispatcher.noteFailedTurnExit(hub, failSlug);
+assert(fst === null, "changed pending mail clears the failure counter");
+// defer-wake mail is deliberate re-fire fuel — never counted.
+fs.rmSync(failStatePath, { force: true });
+const deferMail = path.join(hub, "agents", failSlug, "inbox", "wake.md");
+fs.writeFileSync(deferMail, "---\nfrom: failer\nto: failer\nkind: defer-wake\nsubject: wake\n---\nbody\n");
+dispatcher.markMailDispatched(hub, failSlug, [deferMail], 1800, 1800);
+fst = dispatcher.noteFailedTurnExit(hub, failSlug);
+assert(fst === null, "defer-wake mail is exempt from the failure counter");
+fs.rmSync(path.join(hub, "agents", failSlug), { recursive: true, force: true });
+fs.rmSync(failStatePath, { force: true });
+fs.rmSync(path.join(hub, ".bizagent", "dispatch-state", failSlug + ".json"), { force: true });
+
 // --- 5. Crash handlers: uncaughtException checkpoints then exits 1 ----------
 const { execFileSync } = require("child_process");
 const crashHub = fs.mkdtempSync(path.join(os.tmpdir(), "crash-handler-"));
