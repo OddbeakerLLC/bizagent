@@ -28,6 +28,9 @@ You are the '{{slug}}' agent. You have no memory of prior launches — this turn
   Body goes after the second `---` fence. The control plane delivers outbox files automatically; an empty outbox afterwards means delivered — never re-send.
 - One reply mail per task. `scripts/bx.sh` (run from the hub root) can list/read/archive mail and print hub paths — run it with no arguments to see its usage.
 
+## Loop rule
+- If the same command returns the same result twice in a row, change your next action — never re-issue the identical call.
+
 ## Shell
 - Run shell commands with your shell tool, from the hub root (the directory containing `scripts/` and `agents/`) unless the mail says otherwise. Project paths above are relative to the hub root.
 

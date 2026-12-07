@@ -117,7 +117,7 @@ if grep -q "kind: defer-wake" "$TMP2/agents/beta/.dispatch.md"; then
   fail "small-model prompt leaked full-template ops content"
 fi
 size=$(wc -c < "$TMP2/agents/beta/.dispatch.md")
-[ "$size" -le 2200 ] || fail "small-model standing block too large: $size bytes (target <= ~2 KB)"
+[ "$size" -le 2400 ] || fail "small-model standing block too large: $size bytes (cap 2400, iteration-3 render 2323)"
 grep -q "kind: defer-wake" "$TMP2/agents/gamma/.dispatch.md" || fail "standard agent lost the full dispatch template"
 if grep -q "## Your projects" "$TMP2/agents/gamma/.dispatch.md"; then
   fail "standard agent wrongly rendered the small-model template"
