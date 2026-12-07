@@ -7,8 +7,14 @@
 #
 # Usage:
 #   bx.sh inbox <slug>                 list pending mail (slug "hub" = hub inbox)
-#   bx.sh read <slug> <mail-file>      print one message
-#   bx.sh archive <slug> <mail-file>   move handled mail to inbox/archive/
+#   bx.sh read <slug> [mail-file]      print one message (no filename = the
+#                                      single pending mail)
+#   bx.sh archive <slug> [mail-file]   move handled mail to inbox/archive/
+#                                      (no filename = the single pending mail;
+#                                      nothing pending = success, nothing to
+#                                      do; a filename may be an exact name or
+#                                      a unique substring — ambiguity is
+#                                      refused with the candidate list)
 #                                      (read/archive accept a unique substring
 #                                      match of the filename — small models
 #                                      truncate or garble long names; exact
@@ -66,6 +72,11 @@ mail_base() {
   if [ "$1" = "hub" ]; then echo "$HUB"; else agent_dir "$1"; fi
 }
 
+# List pending mail filenames for a base dir (top-level inbox entries only).
+pending_names() {
+  ls -1 "$1/inbox" 2>/dev/null | grep -v -e '^archive$' -e '^quarantine$' || true
+}
+
 # Resolve a mail-file argument against <base>/inbox. Exact filename wins;
 # otherwise a UNIQUE substring match is accepted — small models frequently
 # truncate or garble long mail filenames, and an identical failing retry is
@@ -94,18 +105,41 @@ case "$cmd" in
     ls -1 "$d/inbox" 2>/dev/null | grep -v -e '^archive$' -e '^quarantine$' || echo "(no pending mail)"
     ;;
   read)
-    [ $# -eq 2 ] || usage
+    [ $# -ge 1 ] && [ $# -le 2 ] || usage
     d="$(mail_base "$1")"
-    f="$d/inbox/$(resolve_mail "$d" "$2")"
+    name="${2:-}"
+    if [ -z "$name" ]; then
+      names="$(pending_names "$d")"
+      n="$(printf '%s\n' "$names" | grep -c . || true)"
+      if [ "$n" -eq 0 ]; then fail "no pending mail to read" 3; fi
+      if [ "$n" -gt 1 ]; then
+        fail "multiple mails pending — pass an exact filename; pending: $(printf '%s' "$names" | tr '\n' ' ')" 3
+      fi
+      name="$names"
+    fi
+    f="$d/inbox/$(resolve_mail "$d" "$name")"
     cat "$f"
     ;;
   archive)
-    [ $# -eq 2 ] || usage
+    [ $# -ge 1 ] && [ $# -le 2 ] || usage
     d="$(mail_base "$1")"
-    # Idempotence guard: archiving an already-archived mail (exact name) is a
-    # no-op success, not an error — otherwise a re-archive retry derives.
-    if [ -f "$d/inbox/archive/$2" ]; then echo "already archived: $2"; exit 0; fi
-    name="$(resolve_mail "$d" "$2")"
+    if [ $# -eq 1 ]; then
+      # No filename: archive THE single pending mail. Zero pending is success
+      # (the desired end state — never an error to re-check); several pending
+      # needs an exact name so the wrong mail is never archived.
+      names="$(pending_names "$d")"
+      n="$(printf '%s\n' "$names" | grep -c . || true)"
+      if [ "$n" -eq 0 ]; then echo "no pending mail — nothing to archive"; exit 0; fi
+      if [ "$n" -gt 1 ]; then
+        fail "multiple mails pending — pass an exact filename; pending: $(printf '%s' "$names" | tr '\n' ' ')" 3
+      fi
+      name="$names"
+    else
+      # Idempotence guard: archiving an already-archived mail (exact name) is
+      # a no-op success, not an error — otherwise a re-archive retry derives.
+      if [ -f "$d/inbox/archive/$2" ]; then echo "already archived: $2"; exit 0; fi
+      name="$(resolve_mail "$d" "$2")"
+    fi
     mkdir -p "$d/inbox/archive"
     mv "$d/inbox/$name" "$d/inbox/archive/$name"
     echo "archived: $name"

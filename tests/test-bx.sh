@@ -61,6 +61,22 @@ bx archive alpha third-note >/dev/null || fail "archive third-note match failed"
 out="$(bx archive alpha 2026-12-07-hub-second-message.md)"
 [ "$out" = "already archived: 2026-12-07-hub-second-message.md" ] || fail "re-archive should be an idempotent no-op"
 
+# no-filename forms: single pending mail resolves; zero pending succeeds on archive
+printf -- '---\nfrom: hub\nto: alpha\ndate: 2026-12-07\nsubject: only mail\n---\n\nOnly body.\n' > "$TMP/agents/alpha/inbox/2026-12-07-hub-only-mail.md"
+grep -q 'subject: only mail' <(bx read alpha) || fail "read with no filename should print the single pending mail"
+bx archive alpha >/dev/null || fail "archive with no filename should archive the single pending mail"
+[ -f "$TMP/agents/alpha/inbox/archive/2026-12-07-hub-only-mail.md" ] || fail "no-filename archive file missing"
+out="$(bx archive alpha)"
+[ "$out" = "no pending mail — nothing to archive" ] || fail "archive with empty inbox should be a no-op success"
+bx read alpha 2>/dev/null && fail "read with empty inbox should fail" || [ $? -eq 3 ] || fail "read empty inbox exit code"
+printf -- '---\nfrom: hub\nto: alpha\ndate: 2026-12-07\nsubject: mail a\n---\n\nA.\n' > "$TMP/agents/alpha/inbox/2026-12-07-hub-mail-a.md"
+printf -- '---\nfrom: hub\nto: alpha\ndate: 2026-12-07\nsubject: mail b\n---\n\nB.\n' > "$TMP/agents/alpha/inbox/2026-12-07-hub-mail-b.md"
+out="$(bx archive alpha 2>&1 || true)"
+case "$out" in *'multiple mails pending'*) : ;; *) fail "archive with several pending should refuse without a filename" ;; esac
+bx archive alpha 2026-12-07-hub-mail-a.md >/dev/null || fail "archive exact among several failed"
+bx archive alpha >/dev/null || fail "archive no-filename after one remains failed"
+[ -f "$TMP/agents/alpha/inbox/archive/2026-12-07-hub-mail-b.md" ] || fail "no-filename archive picked the remaining mail"
+
 # reply: body, overwrite guard, --force, body-file, id sanitization
 bx reply conv-1 --body "hello" >/dev/null || fail "reply --body failed"
 [ "$(cat "$TMP/.bizagent/pending-replies/conv-1.body.md")" = "hello" ] || fail "reply body content wrong"

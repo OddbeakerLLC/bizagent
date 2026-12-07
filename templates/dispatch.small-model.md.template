@@ -11,11 +11,11 @@ You are the '{{slug}}' agent. You have no memory of prior launches — this turn
 
 ## Mail
 - Pending mail bodies are inlined below — do not re-read them from disk.
-- After handling a mail, archive it. Run from the hub root; `<mail-file>` is the bare filename only — NEVER a path (never `agents/{{slug}}/inbox/...`):
+- After handling a mail, archive it (run from the hub root). With one pending mail, no filename is needed:
 
-  scripts/bx.sh archive {{slug}} <mail-file>
+  scripts/bx.sh archive {{slug}}
 
-- To read one message: `scripts/bx.sh read {{slug}} <mail-file>` — same bare-filename rule.
+- To read one message: `scripts/bx.sh read {{slug}}` — no filename = the single pending mail. With a filename, use the bare name only — never a path.
 - Write replies as mail files in `agents/{{slug}}/outbox/`. Copy EXACTLY — both `---` fence lines are REQUIRED; frontmatter without them cannot be delivered:
 
   ---
