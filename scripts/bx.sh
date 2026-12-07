@@ -9,6 +9,11 @@
 #   bx.sh inbox <slug>                 list pending mail (slug "hub" = hub inbox)
 #   bx.sh read <slug> <mail-file>      print one message
 #   bx.sh archive <slug> <mail-file>   move handled mail to inbox/archive/
+#                                      (read/archive accept a unique substring
+#                                      match of the filename — small models
+#                                      truncate or garble long names; exact
+#                                      match always wins, ambiguity is refused
+#                                      with the candidate list)
 #   bx.sh reply <conversation-id> (--body "TEXT" | --body-file PATH [--force])
 #                                      write the reserved operator-reply body
 #                                      (--force overwrites a non-empty body)
@@ -61,6 +66,26 @@ mail_base() {
   if [ "$1" = "hub" ]; then echo "$HUB"; else agent_dir "$1"; fi
 }
 
+# Resolve a mail-file argument against <base>/inbox. Exact filename wins;
+# otherwise a UNIQUE substring match is accepted — small models frequently
+# truncate or garble long mail filenames, and an identical failing retry is
+# worse than a tolerant match (same normalization the protocol-v2 verbs use).
+# Prints the resolved filename; exits 3 with an actionable message when the
+# match is missing or ambiguous, so the next call is a different action.
+resolve_mail() {
+  local d="$1" name="$2" hits n
+  case "$name" in */*) fail "invalid mail file name: $name" 1 ;; esac
+  [ -n "$name" ] || fail "no such mail: $name" 3
+  if [ -f "$d/inbox/$name" ]; then printf '%s\n' "$name"; return 0; fi
+  hits="$(cd "$d/inbox" 2>/dev/null && ls -1 2>/dev/null | grep -v -e '^archive$' -e '^quarantine$' | grep -F -- "$name")" || hits=""
+  n="$(printf '%s\n' "$hits" | grep -c . || true)"
+  if [ "$n" -eq 1 ]; then printf '%s\n' "$hits"; return 0; fi
+  if [ "$n" -gt 1 ]; then
+    fail "ambiguous mail match for '$name' — candidates: $(printf '%s' "$hits" | tr '\n' ' ')" 3
+  fi
+  fail "no such mail: $name (run: scripts/bx.sh inbox <slug> to list exact filenames)" 3
+}
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
   inbox)
@@ -70,21 +95,20 @@ case "$cmd" in
     ;;
   read)
     [ $# -eq 2 ] || usage
-    case "$2" in */*) fail "invalid mail file name: $2" 1 ;; esac
     d="$(mail_base "$1")"
-    f="$d/inbox/$2"
-    [ -f "$f" ] || fail "no such mail: $2" 3
+    f="$d/inbox/$(resolve_mail "$d" "$2")"
     cat "$f"
     ;;
   archive)
     [ $# -eq 2 ] || usage
-    case "$2" in */*) fail "invalid mail file name: $2" 1 ;; esac
     d="$(mail_base "$1")"
-    f="$d/inbox/$2"
-    [ -f "$f" ] || fail "no such mail: $2" 3
+    # Idempotence guard: archiving an already-archived mail (exact name) is a
+    # no-op success, not an error — otherwise a re-archive retry derives.
+    if [ -f "$d/inbox/archive/$2" ]; then echo "already archived: $2"; exit 0; fi
+    name="$(resolve_mail "$d" "$2")"
     mkdir -p "$d/inbox/archive"
-    mv "$f" "$d/inbox/archive/$2"
-    echo "archived: $2"
+    mv "$d/inbox/$name" "$d/inbox/archive/$name"
+    echo "archived: $name"
     ;;
   reply)
     [ $# -ge 2 ] || usage

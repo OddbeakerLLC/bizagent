@@ -45,6 +45,22 @@ bx archive alpha 2026-12-06-hub-test.md >/dev/null || fail "archive alpha failed
 [ -f "$TMP/agents/alpha/inbox/archive/2026-12-06-hub-test.md" ] || fail "archived file missing"
 bx archive alpha nope.md 2>/dev/null && fail "archive missing should fail" || [ $? -eq 3 ] || fail "archive missing exit code"
 
+# tolerant mail-file matching: exact wins; unique substring accepted; ambiguous refused
+printf -- '---\nfrom: hub\nto: alpha\ndate: 2026-12-07\nsubject: second mail\n---\n\nSecond body.\n' > "$TMP/agents/alpha/inbox/2026-12-07-hub-second-message.md"
+printf -- '---\nfrom: hub\nto: alpha\ndate: 2026-12-07\nsubject: third mail\n---\n\nThird body.\n' > "$TMP/agents/alpha/inbox/2026-12-07-hub-third-note.md"
+grep -q 'subject: second mail' <(bx read alpha 2026-12-07-hub-second-message.md) || fail "read exact failed"
+grep -q 'subject: second mail' <(bx read alpha second-message) || fail "read unique-substring match failed"
+bx read alpha hub 2>/dev/null && fail "ambiguous match should fail" || [ $? -eq 3 ] || fail "ambiguous match exit code"
+out="$(bx read alpha hub 2>&1 || true)"
+case "$out" in *'candidates:'*) : ;; *) fail "ambiguous match should list candidates" ;; esac
+out="$(bx read alpha zzz-nothing 2>&1 || true)"
+case "$out" in *'bx.sh inbox'*) : ;; *) fail "no-match error should point at bx.sh inbox" ;; esac
+bx archive alpha second-message >/dev/null || fail "archive unique-substring match failed"
+[ -f "$TMP/agents/alpha/inbox/archive/2026-12-07-hub-second-message.md" ] || fail "tolerant archive file missing"
+bx archive alpha third-note >/dev/null || fail "archive third-note match failed"
+out="$(bx archive alpha 2026-12-07-hub-second-message.md)"
+[ "$out" = "already archived: 2026-12-07-hub-second-message.md" ] || fail "re-archive should be an idempotent no-op"
+
 # reply: body, overwrite guard, --force, body-file, id sanitization
 bx reply conv-1 --body "hello" >/dev/null || fail "reply --body failed"
 [ "$(cat "$TMP/.bizagent/pending-replies/conv-1.body.md")" = "hello" ] || fail "reply body content wrong"
