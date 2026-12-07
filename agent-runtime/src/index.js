@@ -98,6 +98,29 @@ const LOOP_NUDGE_TEXT =
   'Do NOT repeat it. Re-read the last tool result, pick a different approach, or if the work ' +
   'is done/blocked, stop and summarize.';
 
+/**
+ * Deterministic result-injection for repeated tool calls (2026-12-07, live
+ * ternary dispatches): a weak model re-issues the identical call even after a
+ * user-message nudge, burning the turn until the guard kills it. When the
+ * guard fires (nudge/escalate), the repeated call is NOT executed again — the
+ * tool result slot itself carries the correction, in result position where the
+ * model actually reads it. The previous identical call's result is already in
+ * the conversation, so no information is lost.
+ */
+function loopGuardToolResult({ name, argsJson }) {
+  return JSON.stringify({
+    success: false,
+    loop_guard: true,
+    repeated_tool: name,
+    repeated_args: argsJson,
+    error:
+      `Loop guard: this exact ${name} call was already executed and its result is above — repeating it changes nothing. ` +
+      'Do NOT issue this same call again. Take a DIFFERENT next action now: act on the results you already have ' +
+      '(write the file / send the reply / archive the mail), try a different approach, ' +
+      'or if the work is done or blocked, stop calling tools and summarize.',
+  });
+}
+
 // Stride-aware cycle detection (2026-11-30): the consecutive-identical guard
 // above only catches period-1 repeats, so period-2/3 cycles (read A, read B,
 // ls, repeat — Mark's production loop) slipped past it. Mirrors the engine's
@@ -480,8 +503,6 @@ if (require.main === module) {
                 (guardPeriod > 1 ? ` (period-${guardPeriod})` : '') +
                 ` — escalating: temperature raised to ${escalatedTemp} for the retry`,
             );
-            messages.push({ role: 'user', content: LOOP_ESCALATE_TEXT });
-            guardNudgedThisResponse = true;
           } else if (guardAction === 'nudge') {
             nudgeCount = 1;
             console.log(
@@ -491,11 +512,32 @@ if (require.main === module) {
                   : `identical tool call repeated ${identicalStreak}x`) +
                 ' — nudging model',
             );
+          }
+
+          // Deterministic interception (2026-12-07): a nudged/escalated call is
+          // a repeat — do not execute it again. The correction rides in the
+          // tool-result slot (result position beats a bare user nudge for weak
+          // models); the real result of this exact call is already above.
+          if (guardAction === 'nudge' || guardAction === 'escalate') {
+            messages.push({
+              tool_call_id: toolCall.id,
+              role: 'tool',
+              content: loopGuardToolResult({
+                name,
+                argsJson: JSON.stringify(args).slice(0, 300),
+              }),
+            });
             messages.push({
               role: 'user',
-              content: guardPeriod > 1 ? LOOP_STRIDE_NUDGE_TEXT : LOOP_NUDGE_TEXT,
+              content:
+                guardAction === 'escalate'
+                  ? LOOP_ESCALATE_TEXT
+                  : guardPeriod > 1
+                    ? LOOP_STRIDE_NUDGE_TEXT
+                    : LOOP_NUDGE_TEXT,
             });
             guardNudgedThisResponse = true;
+            continue;
           }
 
           if (args.__parse_error) {
@@ -608,8 +650,8 @@ if (require.main === module) {
           messages.push({
             role: 'user',
             content: forceSummarize
-              ? 'Loop guard: the tool loop was ended after repeated loop-guard escalations. Stop using tools. Summarize what you completed, what is left, and any blockers.'
-              : 'You hit the tool iteration limit. Stop using tools. Summarize what you completed, what is left, and any blockers.',
+              ? 'Loop guard: the tool loop was ended after repeated loop-guard escalations. Stop using tools. Summarize what you completed, what is left, and any blockers. Be strictly honest: base the summary ONLY on tool results you actually observed in this conversation — if you did not see a successful tool result for a step, report that step as NOT done. Never claim work you did not observe.'
+              : 'You hit the tool iteration limit. Stop using tools. Summarize what you completed, what is left, and any blockers. Be strictly honest: base the summary ONLY on tool results you actually observed in this conversation — never claim work you did not observe.',
           });
           const final = await chatCompletion(
             client,

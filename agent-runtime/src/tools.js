@@ -590,6 +590,42 @@ async function executeToolCall(toolCall) {
   }
 
   let result;
+  // Argument validation (2026-12-07, live ternary dispatches): weak models
+  // sometimes emit a tool call with a required parameter missing (observed:
+  // write_file with no path → raw TypeError "paths[0] must be of type string",
+  // which the model cannot interpret). Fail with an actionable, tool-shaped
+  // error instead so the model can self-correct.
+  const REQUIRED_TOOL_PARAMS = {
+    glob_files: ['pattern'],
+    grep_search: ['pattern'],
+    read_file: ['path'],
+    write_file: ['path', 'content'],
+    search_replace: ['path', 'old_string', 'new_string'],
+    delete_file: ['path'],
+    execute_shell_command: ['command'],
+    fetch_url: ['url'],
+    journal_search: ['query'],
+    hire_helper: ['kind', 'justification', 'prompt', 'done_when'],
+  };
+  const required = REQUIRED_TOOL_PARAMS[toolCall.function.name];
+  if (required) {
+    const missing = required.filter(
+      (p) =>
+        args[p] === undefined ||
+        args[p] === null ||
+        (typeof args[p] === 'string' && args[p].trim() === ''),
+    );
+    if (missing.length) {
+      return {
+        success: false,
+        error:
+          `${toolCall.function.name} requires parameter(s) ${required.map((p) => `'${p}'`).join(', ')} — ` +
+          `missing or empty: ${missing.join(', ')}. ` +
+          'Retry the same tool call with valid JSON arguments that include every required parameter.',
+        missing_params: missing,
+      };
+    }
+  }
   switch (toolCall.function.name) {
     case 'list_directory':
       result = await listDirectoryTool(args.path);
