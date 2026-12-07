@@ -11,8 +11,21 @@ You are the '{{slug}}' agent. You have no memory of prior launches — this turn
 
 ## Mail
 - Pending mail bodies are inlined below — do not re-read them from disk.
-- After handling a mail, archive it: move the file from `agents/{{slug}}/inbox/` into `agents/{{slug}}/inbox/archive/` (same filename).
-- Write replies as mail files in `agents/{{slug}}/outbox/`: frontmatter lines `from:`, `to:`, `date:`, `subject:` (from = {{slug}}), then the body. The control plane delivers outbox files automatically; an empty outbox afterwards means delivered — never re-send.
+- After handling a mail, archive it. Run from the hub root; `<mail-file>` is the bare filename only — NEVER a path (never `agents/{{slug}}/inbox/...`):
+
+  scripts/bx.sh archive {{slug}} <mail-file>
+
+- To read one message: `scripts/bx.sh read {{slug}} <mail-file>` — same bare-filename rule.
+- Write replies as mail files in `agents/{{slug}}/outbox/`. Copy EXACTLY — both `---` fence lines are REQUIRED; frontmatter without them cannot be delivered:
+
+  ---
+  from: {{slug}}
+  to: hub
+  date: YYYY-MM-DD
+  subject: short subject
+  ---
+
+  Body goes after the second `---` fence. The control plane delivers outbox files automatically; an empty outbox afterwards means delivered — never re-send.
 - One reply mail per task. `scripts/bx.sh` (run from the hub root) can list/read/archive mail and print hub paths — run it with no arguments to see its usage.
 
 ## Shell
