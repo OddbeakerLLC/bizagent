@@ -26,7 +26,6 @@ You are the '{{slug}}' agent. You have no memory of prior launches — this turn
   ---
 
   Body goes after the second `---` fence. The control plane delivers outbox files automatically; an empty outbox afterwards means delivered — never re-send.
-- Write the COMPLETE reply mail in ONE write_file — fences + frontmatter + body together; never write frontmatter-only then patch.
 - One reply mail per task. `scripts/bx.sh` (run from the hub root) can list/read/archive mail and print hub paths — run it with no arguments to see its usage.
 
 ## Loop rule
