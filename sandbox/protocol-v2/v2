@@ -1,0 +1,215 @@
+#!/usr/bin/env node
+'use strict';
+// v2 — scripted mail verbs for the protocol-v2 sandbox (spec:
+// docs/2026-12-07-protocol-v2-spec.md). Three verbs only: send / read / done.
+//
+// Design rules implemented here:
+//  - The filename is the envelope: <epoch-ms>--<from>--<to>--<topic>.md
+//  - Body = first line subject, blank line, plain content. No YAML headers.
+//  - Validate and correct arguments instead of failing (tolerant-arg default).
+//  - `read` auto-archives: there is no separate archive step to get wrong.
+//
+// The dispatcher copies this file into the workspace root at launch, so the
+// agent runs it as `./v2 <verb> ...` with cwd = workspace root. The sender
+// identity comes from V2_AGENT (set by the dispatcher).
+
+const fs = require('fs');
+const path = require('path');
+
+const ROOT = __dirname; // workspace root (this file is copied there)
+const AGENTS = path.join(ROOT, 'agents');
+const SELF = String(process.env.V2_AGENT || '').trim();
+
+function out(msg) { process.stdout.write(String(msg) + '\n'); }
+function fail(msg) { out('v2: ' + msg); process.exit(2); }
+
+// Read piped stdin (empty when nothing is piped — never an error).
+function readStdin() {
+  try {
+    const fd = 0;
+    const chunks = [];
+    const buf = Buffer.alloc(65536);
+    for (;;) {
+      let n;
+      try { n = fs.readSync(fd, buf, 0, buf.length, null); } catch (e) { break; }
+      if (n === null || n === 0) break;
+      chunks.push(buf.slice(0, n));
+      if (chunks.length > 64) break; // 4 MB ceiling — sandbox mail is small
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  } catch (e) {
+    return '';
+  }
+}
+
+// Tolerant slug: paths -> basename, strip @/extension/scheme noise,
+// lowercase, collapse non-alphanumerics to dashes, cap length.
+function slugify(s) {
+  return (String(s || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(Boolean)
+    .pop() || '')
+    .replace(/^@/, '')
+    .replace(/\.md$/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+}
+
+// One physical subject line (newlines collapsed to spaces).
+function subjectLine(s) {
+  return String(s || '').replace(/\s+/g, ' ').trim();
+}
+
+// Pull flag-style args out of a mixed positional/flag arg list so both
+// `./v2 send hub topic Subject text` and `./v2 send --to hub --topic topic
+// --subject "Subject text"` work. Returns {positional, flags}.
+function parseArgs(args, flagNames) {
+  const flags = {};
+  const positional = [];
+  const short = { '-t': 'to', '-p': 'topic', '-s': 'subject', '-m': 'subject' };
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    let matched = false;
+    for (const name of flagNames) {
+      if (a === '--' + name || short[a] === name) {
+        flags[name] = flags[name] || [];
+        flags[name].push(String(args[++i] == null ? '' : args[i]));
+        matched = true;
+        break;
+      }
+      const eq = '--' + name + '=';
+      if (a.startsWith(eq)) {
+        flags[name] = flags[name] || [];
+        flags[name].push(a.slice(eq.length));
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) positional.push(a);
+  }
+  return { positional, flags };
+}
+
+function cmdSend(args) {
+  if (!SELF) fail('V2_AGENT is not set (the dispatcher sets it). Cannot send without a sender.');
+  const { positional, flags } = parseArgs(args, ['to', 'topic', 'subject']);
+  let to = slugify((flags.to && flags.to[0]) || positional[0] || '');
+  let topic = slugify((flags.topic && flags.topic[0]) || positional[1] || '');
+  // Positional contract: send <to> <topic> <subject words...>. If the model
+  // gave only one positional, treat it as the subject and derive the topic.
+  let subjectWords;
+  if (positional.length >= 3) subjectWords = positional.slice(2);
+  else if (positional.length === 2) subjectWords = [positional[1]];
+  else subjectWords = [];
+  const subject = subjectLine((flags.subject || []).join(' ') || subjectWords.join(' '));
+  if (!to) {
+    fail('send needs a recipient. Usage: ./v2 send <to> <topic> <subject line>   (body on stdin, optional). Example: ./v2 send hub report "Answer ready" < work/answer.txt');
+  }
+  if (!topic) topic = slugify(subject) || 'message';
+  const subjectFinal = subject || topic;
+  const body = readStdin().replace(/\s+$/, '');
+  const dir = path.join(AGENTS, to, 'inbox');
+  fs.mkdirSync(dir, { recursive: true });
+  const name = Date.now() + '--' + slugify(SELF) + '--' + to + '--' + topic + '.md';
+  const content = subjectFinal + '\n\n' + (body ? body + '\n' : '');
+  fs.writeFileSync(path.join(dir, name), content);
+  out('sent: ' + name);
+}
+
+function inboxFiles(inbox) {
+  return fs.readdirSync(inbox).filter((f) => f.endsWith('.md')).sort();
+}
+
+// Small levenshtein for fuzzy matching garbled filenames (the digit-corruption
+// derail: models mistype digits inside long names, then loop on the bad form).
+function lev(a, b) {
+  const m = a.length, n = b.length;
+  if (!m) return n;
+  if (!n) return m;
+  let prev = new Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return prev[n];
+}
+
+function fuzzyPick(files, want) {
+  let best = null, bestDist = Infinity, ties = 0;
+  for (const f of files) {
+    const d = lev(f, want);
+    if (d < bestDist) { bestDist = d; best = f; ties = 1; }
+    else if (d === bestDist) ties++;
+  }
+  // Accept only a clearly-closest match within a small distance.
+  if (best && bestDist <= Math.max(3, Math.floor(want.length * 0.15)) && ties === 1) return best;
+  return null;
+}
+
+function cmdRead(args) {
+  if (!SELF) fail('V2_AGENT is not set (the dispatcher sets it). Cannot read without an identity.');
+  const inbox = path.join(AGENTS, SELF, 'inbox');
+  const readDir = path.join(AGENTS, SELF, 'read');
+  fs.mkdirSync(inbox, { recursive: true });
+  fs.mkdirSync(readDir, { recursive: true });
+  const files = inboxFiles(inbox);
+  if (!files.length) { out('inbox empty'); return; }
+  let pick = null;
+  if (args.length) {
+    // Tolerant target: full path, basename, prefix, substring, or a slightly
+    // garbled form of any of them.
+    const raw = String(args.join(' ')).trim().replace(/\\/g, '/');
+    const base = raw.split('/').pop().replace(/\.md$/i, '');
+    const cands = files.map((f) => ({ f, stem: f.replace(/\.md$/i, '') }));
+    const hit = cands.find((c) => c.f === base || c.stem === base) ||
+            cands.find((c) => c.stem.startsWith(base) || base.startsWith(c.stem)) ||
+            cands.find((c) => c.f.includes(base) || base.includes(c.stem));
+    pick = hit ? hit.f : (function () {
+      const stem = fuzzyPick(cands.map((c) => c.stem), base);
+      return stem ? cands.find((c) => c.stem === stem).f : null;
+    })();
+    if (!pick) {
+      out('v2: no mail matches "' + base + '". Inbox has:');
+      for (const f of files) out('  ' + f);
+      process.exit(2);
+    }
+  } else {
+    pick = files[0]; // oldest first — FIFO, no choice to get wrong
+  }
+  const src = path.join(inbox, pick);
+  out('== ' + pick + ' ==');
+  out(fs.readFileSync(src, 'utf8').trim());
+  fs.renameSync(src, path.join(readDir, pick));
+  out('');
+  out('(archived — it will not be read again)');
+}
+
+function cmdDone(args) {
+  const summary = subjectLine(args.join(' ')) || readStdin().replace(/\s+/g, ' ').trim();
+  fs.writeFileSync(path.join(ROOT, 'DONE'), (summary || 'done') + '\n');
+  out('done recorded: ' + (summary || 'done'));
+}
+
+function usage() {
+  out('v2 — the only mail commands you need:');
+  out('  ./v2 send <to> <topic> <subject line>    body comes from stdin (pipe it) or is empty');
+  out('  ./v2 read [mail-file]                    prints the next (or named) message and archives it');
+  out('  ./v2 done <summary>                      finish the run');
+  out('Filenames, routing, and formats are handled for you — no flags, no YAML.');
+}
+
+const verb = String(process.argv[2] || '').toLowerCase().replace(/^--?/, '');
+const rest = process.argv.slice(3);
+if (!verb || verb === 'help') { usage(); process.exit(verb ? 0 : 2); }
+if (verb === 'send') cmdSend(rest);
+else if (verb === 'read') cmdRead(rest);
+else if (verb === 'done') cmdDone(rest);
+else fail('unknown verb "' + verb + '". The three verbs are: send / read / done. Example: ./v2 send hub report "Answer ready" < work/answer.txt');
