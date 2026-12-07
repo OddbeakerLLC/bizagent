@@ -16,7 +16,7 @@ You are the '{{slug}}' agent. You have no memory of prior launches — this turn
   scripts/bx.sh archive {{slug}} <mail-file>
 
 - To read one message: `scripts/bx.sh read {{slug}} <mail-file>` — same bare-filename rule.
-- Write replies as mail files in `agents/{{slug}}/outbox/`. Copy EXACTLY — both `---` fence lines are REQUIRED; frontmatter without them cannot be delivered:
+- Write the COMPLETE reply mail in ONE write_file — fences + frontmatter + body together; never write frontmatter-only then patch. Reply files go in `agents/{{slug}}/outbox/`. Copy EXACTLY — both `---` fence lines are REQUIRED:
 
   ---
   from: {{slug}}
@@ -25,8 +25,8 @@ You are the '{{slug}}' agent. You have no memory of prior launches — this turn
   subject: short subject
   ---
 
-  Body goes after the second `---` fence. The control plane delivers outbox files automatically; an empty outbox afterwards means delivered — never re-send.
-- One reply mail per task. `scripts/bx.sh` (run from the hub root) can list/read/archive mail and print hub paths — run it with no arguments to see its usage.
+  Body after the second fence. The control plane delivers outbox files automatically; empty outbox = delivered — never re-send.
+- One reply mail per task. `scripts/bx.sh` can list/read/archive mail and print hub paths — run it with no arguments to see its usage.
 
 ## Loop rule
 - If the same command returns the same result twice in a row, change your next action — never re-issue the identical call.
