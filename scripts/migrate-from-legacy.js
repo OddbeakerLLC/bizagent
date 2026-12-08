@@ -52,6 +52,15 @@ const migrations = [
   { src: '.bizagent/sessions.json', dst: '.bizagent/sessions.json', required: false },
   { src: '.bizagent/hub-session.md', dst: '.bizagent/hub-session.md', required: false },
   { src: '.bizagent/conversations', dst: '.bizagent/conversations', required: false },
+  // Mail-rework state (scripts audit 2026-12-08): deferred wakes (legacy timer
+  // state + v2 poller files), form requests/responses, and the v2 mail
+  // conversation-id sidecar. Losing these silently drops scheduled wakes and
+  // pending forms on a migrated hub.
+  { src: '.bizagent/defer', dst: '.bizagent/defer', required: false },
+  { src: '.bizagent/deferred', dst: '.bizagent/deferred', required: false },
+  { src: '.bizagent/form-requests', dst: '.bizagent/form-requests', required: false },
+  { src: '.bizagent/forms', dst: '.bizagent/forms', required: false },
+  { src: '.bizagent/mail-cids.json', dst: '.bizagent/mail-cids.json', required: false },
 ];
 
 function copyItem(srcPath, dstPath) {

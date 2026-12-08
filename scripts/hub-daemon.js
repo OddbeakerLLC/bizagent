@@ -44,6 +44,7 @@ const {
   buildHubTurnPrompt,
   ensureHubRuntimeCwd,
   ensureHubRuntimePrompt,
+  mailMeta,
 } = require(path.join(libRoot, 'hub-memory'));
 const { logEvent } = require(path.join(libRoot, 'log'));
 const ollamaFallback = require(path.join(libRoot, 'ollama-fallback'));
@@ -66,9 +67,13 @@ function getRecentHubInboxMessage(hub) {
   }
   for (const name of names) {
     try {
+      // Format-aware (mailMeta): v2 filename-is-the-envelope mail carries the
+      // conversation id in the route-time sidecar; legacy mail in the
+      // frontmatter. A raw frontmatter regex would silently find nothing
+      // under v2.
       const text = fs.readFileSync(path.join(dir, name), 'utf8');
-      const m = text.match(/^conversation_id:\s*(.+?)\s*$/m);
-      if (m) return m[1].trim();
+      const cid = mailMeta(hub, path.join(dir, name), text).conversationId;
+      if (cid) return cid;
     } catch (_e) { /* skip */ }
   }
   return '';

@@ -430,6 +430,19 @@ if behaviors:
 agent_tpl = open(agent_tpl_path, encoding="utf-8").read()
 dispatch_tpl = open(dispatch_tpl_path, encoding="utf-8").read()
 
+# Send destination (scripts audit 2026-12-08): under the v2 mail layout there is
+# ONE hub-wide outbox (per-agent outboxes are not scanned by the router), so
+# {{outbox}} must render the hub outbox there. Legacy keeps the per-agent outbox.
+mail_v2 = False
+try:
+    with open(os.path.join(hub, "registry.json"), encoding="utf-8") as f:
+        mail_v2 = (json.load(f).get("settings") or {}).get("mail_v2") is True
+except Exception:
+    pass
+
+def outbox_dir(pslug):
+    return "outbox" if mail_v2 else "agents/%s/outbox" % pslug
+
 for p in products:
     pslug = p["slug"]
     adir = os.path.join(hub, "agents", pslug)
@@ -444,6 +457,7 @@ for p in products:
               .replace("{{AGENT_NAME}}", p["agent_name"])
               .replace("{{AUTONOMY_LEVEL}}", p["autonomy"])
               .replace("{{CROSS_PRODUCT_EDGES}}", "None")
+              .replace("{{outbox}}", outbox_dir(pslug))
               .replace("{{PROJECT_LIST}}",
                        "- `client-data` — data/%s (customer business records; "
                        "local-only, never pushed to any remote)" % pslug))
@@ -460,7 +474,7 @@ for p in products:
                 .replace("{{PRODUCT_SLUG}}", pslug)
                 .replace("{{agent_md}}", "agents/%s/agent.md" % pslug)
                 .replace("{{inbox}}", "agents/%s/inbox" % pslug)
-                .replace("{{outbox}}", "agents/%s/outbox" % pslug))
+                .replace("{{outbox}}", outbox_dir(pslug)))
     with open(dispatch_md_path, "w", encoding="utf-8") as f:
         f.write(dispatch)
     ok("agents/%s/.dispatch.md written" % pslug)

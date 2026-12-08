@@ -1025,8 +1025,49 @@ grep -q "seed-first-run" "$ROOT/install/install.sh" \
   || fail "installer does not call seed-first-run.sh"
 grep -q "seed-first-run" "$ROOT/install.sh" \
   || fail "root install.sh does not call seed-first-run.sh"
-grep -q "install-first-run" "$ROOT/scripts/seed-first-run.sh" \
-  || fail "seed-first-run.sh does not write install-first-run inbox seed"
+grep -q "write-message" "$ROOT/scripts/seed-first-run.sh" \
+  || fail "seed-first-run.sh must queue the seed via the format-aware mail writer"
+# Scripts audit (2026-12-08): mail-writing scripts must go through the
+# format-aware writer (writeOutboxMessage) — hand-written frontmatter files
+# are quarantined unread under the v2 filename-is-the-envelope layout, and
+# per-agent outboxes are not scanned there (single hub-wide outbox).
+grep -q "write-message" "$ROOT/scripts/weekly-refresh.sh" \
+  || fail "weekly-refresh.sh must queue mail via the format-aware mail writer"
+! grep -q 'cat > "$outbox/' "$ROOT/scripts/weekly-refresh.sh" \
+  || fail "weekly-refresh.sh still hand-writes outbox files"
+grep -q "mailMeta" "$ROOT/scripts/hub-daemon.js" \
+  || fail "hub-daemon.js must read hub-inbox conversation ids format-aware (mailMeta)"
+grep -q "mailMeta" "$ROOT/control-plane/server.js" \
+  || fail "server.js syncUserInbox must read conversation ids format-aware (mailMeta)"
+! grep -q 'match(/\^conversation_id' "$ROOT/scripts/hub-daemon.js" \
+  || fail "hub-daemon.js still parses raw frontmatter conversation_id"
+grep -q "recordMailConversationId(hub, written.basename, conversationId)" "$ROOT/control-plane/lib/conversations.js" \
+  || fail "writeHubInboxMessage v2 branch must record the conversation id sidecar entry"
+# Send-destination conformance (scripts audit 2026-12-08): under v2 there is ONE
+# hub-wide outbox — every surface that tells agents where to send must resolve
+# to it when settings.mail_v2 is on, and to the per-agent outbox under legacy.
+grep -q "mailV2Enabled(hub) ? 'outbox'" "$ROOT/control-plane/lib/dispatcher.js" \
+  || fail "renderDispatchTemplate must render {{outbox}} as the hub-wide outbox under v2"
+grep -q "mailV2Enabled" "$ROOT/scripts/factory-reset.sh" \
+  || fail "factory-reset.sh dispatch regen must be mail-format aware ({{outbox}})"
+grep -q "outbox_dir" "$ROOT/scripts/apply-template.sh" \
+  || fail "apply-template.sh must render {{outbox}} format-aware (agent.md + .dispatch.md)"
+grep -q "mail_v2_flag" "$ROOT/scripts/bx.sh" \
+  || fail "bx.sh path <slug> outbox must resolve the hub-wide outbox under v2"
+grep -q "mail_v2 === true" "$ROOT/agent-runtime/src/directory-path.js" \
+  || fail "directory_path outbox kind must resolve the hub-wide outbox under v2"
+grep -q "{{outbox}}" "$ROOT/templates/agent.md.template" \
+  || fail "agent.md.template must use the {{outbox}} placeholder (no hardcoded per-agent outbox)"
+! grep -q "agents/{{slug}}/outbox" "$ROOT/templates/dispatch.small-model.md.template" \
+  || fail "small-model dispatch template must use {{outbox}} (format-aware render)"
+grep -q '"\*--\$slug--hub\.md"' "$ROOT/scripts/weekly-refresh.sh" \
+  || fail "weekly-refresh.sh reply detection must also scan the v2 hub-wide outbox"
+grep -q '"\*--hub--\$slug\.md"' "$ROOT/scripts/weekly-refresh.sh" \
+  || fail "weekly-refresh.sh request archiving must match the v2 envelope filename"
+grep -q "'.bizagent/deferred'" "$ROOT/scripts/migrate-from-legacy.js" \
+  || fail "migrate-from-legacy.js must carry the v2 deferred-mail state"
+grep -q "'.bizagent/mail-cids.json'" "$ROOT/scripts/migrate-from-legacy.js" \
+  || fail "migrate-from-legacy.js must carry the v2 conversation-id sidecar"
 
 if command -v node >/dev/null 2>&1; then
   node --check "$SERVER" || fail "server.js syntax check failed"

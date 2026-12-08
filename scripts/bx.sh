@@ -59,6 +59,16 @@ valid_slug() {
   ' "$REGISTRY" "$slug" 2>/dev/null
 }
 
+# v2 mail layout flag (filename-is-the-envelope): one hub-wide outbox, no
+# per-agent outboxes. 0/absent node = legacy layout. Used by `path <slug> outbox`.
+mail_v2_flag() {
+  command -v node >/dev/null 2>&1 || { echo 0; return; }
+  node -e '
+    const m = require(process.argv[1]);
+    process.stdout.write(m.mailV2Enabled(process.argv[2]) ? "1" : "0");
+  ' "$SCRIPT_DIR/../control-plane/lib/mail-format.js" "$HUB" 2>/dev/null || echo 0
+}
+
 agent_dir() {
   local slug="$1"
   valid_slug "$slug" || fail "unknown slug '$slug' (check registry.json)" 2
@@ -193,7 +203,9 @@ case "$cmd" in
     valid_slug "$slug" || fail "unknown slug '$slug'" 2
     case "$what" in
       inbox)   [ "$slug" = "hub" ] && echo "$HUB/inbox" || echo "$HUB/agents/$slug/inbox" ;;
-      outbox)  [ "$slug" = "hub" ] && echo "$HUB/outbox" || echo "$HUB/agents/$slug/outbox" ;;
+      outbox)  if [ "$slug" = "hub" ]; then echo "$HUB/outbox"
+               elif [ "$(mail_v2_flag)" = "1" ]; then echo "$HUB/outbox"
+               else echo "$HUB/agents/$slug/outbox"; fi ;;
       archive) [ "$slug" = "hub" ] && echo "$HUB/inbox/archive" || echo "$HUB/agents/$slug/inbox/archive" ;;
       journal) [ "$slug" = "hub" ] && echo "$HUB/journal" || echo "$HUB/agents/$slug/.agent/journal" ;;
       docs)    echo "$HUB/docs" ;;

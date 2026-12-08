@@ -1015,6 +1015,7 @@ module.exports = {
   listAgentPendingInboxFiles,
   listPendingInboxFiles,
   lookupArchivedConversationId,
+  mailMeta,
   pickPendingConversationId,
   recoverPendingConversationIds,
   resetHubSession,

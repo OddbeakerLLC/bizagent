@@ -162,7 +162,7 @@ const {
   conversationIdsFromSafetyResults,
   setOnConversationMutated,
 } = require("./lib/hub-turn-safety");
-const { ensureHubRuntimePrompt } = require("./lib/hub-memory");
+const { ensureHubRuntimePrompt, mailMeta } = require("./lib/hub-memory");
 const {
   ttsHealth,
   ttsSynthesize,
@@ -558,9 +558,11 @@ function syncUserInbox(config) {
       .filter((f) => f.endsWith('.md'))
       .map((f) => {
         try {
-          const t = fs.readFileSync(path.join(inbox, f), 'utf8');
-          const m = t.match(/^conversation_id:\s*(\S+)/m);
-          return m ? m[1] : null;
+          // Format-aware (mailMeta): v2 mail keeps the conversation id in the
+          // route-time sidecar, legacy mail in the frontmatter.
+          const p = path.join(inbox, f);
+          const t = fs.readFileSync(p, 'utf8');
+          return mailMeta(config.hub, p, t).conversationId || null;
         } catch (_) { return null; }
       })
       .filter(Boolean);

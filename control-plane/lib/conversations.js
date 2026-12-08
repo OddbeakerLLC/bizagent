@@ -10,6 +10,7 @@ const {
   mailV2Enabled,
   parseMailBody,
   parseMailFilename,
+  recordMailConversationId,
   writeMailFile,
 } = require('./mail-format');
 
@@ -603,6 +604,10 @@ function writeHubInboxMessage(hub, content, conversationId, opts = {}) {
       subject: 'console message',
       body,
     });
+    // The legacy header carried conversation_id in the frontmatter; under v2
+    // the id lives in the route-time sidecar — record it so hub-inbox
+    // consumers (hub-daemon, syncUserInbox) keep the conversation binding.
+    if (conversationId) recordMailConversationId(hub, written.basename, conversationId);
     logEvent(hub, {
       event: 'write_hub_inbox',
       conversation_id: conversationId,

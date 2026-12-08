@@ -14,7 +14,7 @@ const {
   pickPendingConversationId,
 } = require('./hub-memory');
 const { pendingMail, quarantineInboxMail, writeOutboxMessage } = require('./mail');
-const { mailSubjectFrom, parseMailBody, parseMailFilename } = require('./mail-format');
+const { mailSubjectFrom, parseMailBody, parseMailFilename, mailV2Enabled } = require('./mail-format');
 const safeMode = require('./safe-mode');
 const { logEvent, logLatency, logError, appendLog } = require('./log');
 const {
@@ -1211,12 +1211,17 @@ function renderDispatchTemplate(hub, slug, templateName, product) {
     .map((p) => (p && p.name ? `- ${String(p.name)} — ${String(p.path || '')}` : ''))
     .filter(Boolean)
     .join('\n') || '(none)';
+  // Send destination (scripts audit 2026-12-08): under the v2 filename-is-the-envelope
+  // layout there is ONE hub-wide outbox and per-agent outboxes are not scanned —
+  // {{outbox}} must point agents where the router actually reads. Legacy keeps the
+  // per-agent outbox.
+  const outboxDir = mailV2Enabled(hub) ? 'outbox' : `agents/${slug}/outbox`;
   return fs.readFileSync(template, 'utf8')
     .replace(/\{\{slug\}\}/g, slug)
     .replace(/\{\{PRODUCT_SLUG\}\}/g, slug)
     .replace(/\{\{agent_md\}\}/g, `agents/${slug}/agent.md`)
     .replace(/\{\{inbox\}\}/g, `agents/${slug}/inbox`)
-    .replace(/\{\{outbox\}\}/g, `agents/${slug}/outbox`)
+    .replace(/\{\{outbox\}\}/g, outboxDir)
     .replace(/\{\{projects\}\}/g, projectLines)
     .replace(/\{\{hub_root\}\}/g, hub);
 }

@@ -121,53 +121,48 @@ company_journal_has_changes() {
   return $found
 }
 
-# Write a message to an agent's inbox (via outbox + router)
+# Write a message to an agent's inbox (via the format-aware mail writer +
+# router). Goes through writeOutboxMessage so the filename/body conform to the
+# active mail format — legacy frontmatter today, v2 filename-is-the-envelope
+# (single hub-wide outbox) when settings.mail_v2 is on. Hand-writing outbox
+# files here would be quarantined unread under v2.
 write_agent_request() {
   local slug="$1"
   local subject="$2"
   local body="$3"
-  
-  local outbox="$HUB/agents/$slug/outbox"
-  local filename="$RUN_DATE-hub-${slug}-ks-refresh.md"
-  
-  mkdir -p "$outbox"
-  
-  cat > "$outbox/$filename" <<EOF
----
-from: hub
-to: $slug
-date: $RUN_DATE
-subject: $subject
----
 
-$body
-EOF
-  
-  log "Wrote request to $slug outbox: $filename"
+  local body_file
+  body_file="$(mktemp "${TMPDIR:-/tmp}/weekly-refresh-body.XXXXXX")"
+  printf '%s\n' "$body" > "$body_file"
+  if ! node "$HUB/scripts/bizagent-control-plane.js" write-message \
+      --hub "$HUB" --from hub --to "$slug" --subject "$subject" \
+      --body-file "$body_file"; then
+    rm -f "$body_file"
+    err "Could not queue refresh request to $slug"
+    return 1
+  fi
+  rm -f "$body_file"
+  log "Queued refresh request to $slug (outbox -> router)"
 }
 
-# Write a message to hub's inbox for company synthesis
+# Write a message to hub's inbox for company synthesis (same format-aware
+# path: hub outbox -> router -> hub inbox).
 write_hub_request() {
   local subject="$1"
   local body="$2"
-  
-  local inbox="$HUB/inbox"
-  local filename="$RUN_DATE-weekly-company-synthesis.md"
-  
-  mkdir -p "$inbox"
-  
-  cat > "$inbox/$filename" <<EOF
----
-from: weekly-refresh
-to: hub
-date: $RUN_DATE
-subject: $subject
----
 
-$body
-EOF
-  
-  log "Wrote request to hub inbox: $filename"
+  local body_file
+  body_file="$(mktemp "${TMPDIR:-/tmp}/weekly-refresh-body.XXXXXX")"
+  printf '%s\n' "$body" > "$body_file"
+  if ! node "$HUB/scripts/bizagent-control-plane.js" write-message \
+      --hub "$HUB" --from hub --to hub --subject "$subject" \
+      --body-file "$body_file"; then
+    rm -f "$body_file"
+    err "Could not queue company synthesis request"
+    return 1
+  fi
+  rm -f "$body_file"
+  log "Queued company synthesis request (outbox -> router)"
 }
 
 # Run router to move outbox messages to inboxes
@@ -222,14 +217,21 @@ check_agent_no_update() {
   local slug="$1"
 
   local outbox="$HUB/agents/$slug/outbox"
+  # v2 mail layout (scripts audit 2026-12-08): one hub-wide outbox — agent
+  # replies land there as <epoch-ms>--<slug>--hub.md and the per-agent outbox
+  # is not scanned. Search both; the pattern-filtered hub outbox is empty
+  # noise under the legacy layout (legacy filenames use single hyphens).
+  local hub_outbox="$HUB/outbox"
 
   # Find the most recent reply in the agent's outbox
   local reply_file
-  reply_file="$(find "$outbox" -name "*.md" -type f -newermt "$RUN_DATE" 2>/dev/null | sort | tail -1)"
+  reply_file="$( { find "$outbox" -name "*.md" -type f -newermt "$RUN_DATE" 2>/dev/null; \
+                   find "$hub_outbox" -maxdepth 1 -name "*--$slug--hub.md" -type f -newermt "$RUN_DATE" 2>/dev/null; } | sort | tail -1)"
 
   if [[ -z "$reply_file" ]]; then
     # Fall back to any recent file
-    reply_file="$(find "$outbox" -name "*.md" -type f -mmin -10 2>/dev/null | sort | tail -1)"
+    reply_file="$( { find "$outbox" -name "*.md" -type f -mmin -10 2>/dev/null; \
+                     find "$hub_outbox" -maxdepth 1 -name "*--$slug--hub.md" -type f -mmin -10 2>/dev/null; } | sort | tail -1)"
   fi
 
   REPLY_FILE="$reply_file"
@@ -253,9 +255,11 @@ archive_inbox_message() {
   local inbox="$HUB/agents/$slug/inbox"
   local archive="$inbox/archive"
   
-  # Find and archive the KS refresh request
+  # Find and archive the KS refresh request. Legacy filename carries the
+  # subject slug (*ks-refresh*); v2 filename-is-the-envelope is
+  # <epoch-ms>--hub--<slug>.md (subject lives in the body, not the name).
   local msg_file
-  msg_file="$(find "$inbox" -maxdepth 1 -name "*ks-refresh*.md" -type f 2>/dev/null | head -1)"
+  msg_file="$(find "$inbox" -maxdepth 1 \( -name "*ks-refresh*.md" -o -name "*--hub--$slug.md" \) -type f 2>/dev/null | head -1)"
   
   if [[ -z "$msg_file" ]]; then
     # Fall back to any recent message
@@ -275,7 +279,9 @@ archive_hub_inbox_message() {
   local archive="$inbox/archive"
   
   local msg_file
-  msg_file="$(find "$inbox" -maxdepth 1 -name "*company-synthesis*.md" -type f 2>/dev/null | head -1)"
+  # Legacy filename carries the subject slug; v2 filename-is-the-envelope for
+  # the hub->hub synthesis request is <epoch-ms>--hub--hub.md (subject in body).
+  msg_file="$(find "$inbox" -maxdepth 1 \( -name "*company-synthesis*.md" -o -name "*--hub--hub.md" \) -type f 2>/dev/null | head -1)"
   
   if [[ -n "$msg_file" ]]; then
     mkdir -p "$archive"

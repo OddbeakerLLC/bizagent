@@ -133,12 +133,18 @@ function directoryPath(opts = {}) {
         slug,
         path: slug === 'hub' ? path.join(hubRoot, 'inbox') : path.join(hubRoot, 'agents', slug, 'inbox'),
       };
-    case 'outbox':
+    case 'outbox': {
+      // Send destination (scripts audit 2026-12-08): under the v2 mail layout
+      // there is ONE hub-wide outbox and per-agent outboxes are not scanned by
+      // the router — every agent's send destination is the hub outbox there.
+      // Legacy keeps the per-agent outbox.
+      const mailV2 = !!(registry.settings && registry.settings.mail_v2 === true);
       return {
         kind,
         slug,
-        path: slug === 'hub' ? path.join(hubRoot, 'outbox') : path.join(hubRoot, 'agents', slug, 'outbox'),
+        path: (slug === 'hub' || mailV2) ? path.join(hubRoot, 'outbox') : path.join(hubRoot, 'agents', slug, 'outbox'),
       };
+    }
     case 'archive':
       return {
         kind,

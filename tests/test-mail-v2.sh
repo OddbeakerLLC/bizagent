@@ -269,4 +269,49 @@ LEGACY="$(ls "$HUB/agents/alpha/outbox" 2>/dev/null | head -1)"
 [ -n "$LEGACY" ] || fail "legacy delegation wrote no outbox file"
 head -3 "$HUB/agents/alpha/outbox/$LEGACY" | grep -q "^---$" || fail "legacy delegation did not produce frontmatter mail"
 
+# --- Part 4: send-destination surfaces conform to the active mail layout ------
+# (scripts audit 2026-12-08): bx.sh path, the directory_path tool, and the
+# dispatch template renderer must point agents at the outbox the router actually
+# scans — the single hub-wide outbox under v2, the per-agent outbox under legacy.
+# bx.sh resolves the hub from its own script location (no --hub), so give each
+# sandbox hub its own copy under <hub>/scripts/.
+for h in e2ehub e2elegacy; do
+  mkdir -p "$TMP/$h/scripts"
+  cp "$ROOT/scripts/bx.sh" "$TMP/$h/scripts/"
+  chmod +x "$TMP/$h/scripts/bx.sh"
+  # bx.sh resolves control-plane/lib as a sibling of scripts/ (real hub layout).
+  ln -s "$TMP/control-plane" "$TMP/$h/control-plane"
+done
+for h in e2ehub e2elegacy; do
+  mkdir -p "$TMP/$h/templates"
+  cp "$ROOT/templates/dispatch.md.template" "$ROOT/templates/dispatch.small-model.md.template" "$TMP/$h/templates/"
+done
+node - "$TMP" "$ROOT" <<'NODE' || fail "send-destination v2 block failed"
+const path = require('path');
+const fs = require('fs');
+const { execFileSync } = require('child_process');
+const tmp = process.argv[2];
+const root = process.argv[3];
+const { directoryPath } = require(path.join(root, 'agent-runtime', 'src', 'directory-path.js'));
+const { ensureDispatchPrompt } = require(path.join(tmp, 'control-plane', 'lib', 'dispatcher.js'));
+const V2 = path.join(tmp, 'e2ehub');
+const LEG = path.join(tmp, 'e2elegacy');
+const check = (hub, expectOutbox, label) => {
+  const bx = execFileSync(path.join(hub, 'scripts', 'bx.sh'), ['path', 'alpha', 'outbox'],
+    { env: { ...process.env } }).toString().trim();
+  if (bx !== expectOutbox) throw new Error(label + ': bx.sh path outbox = ' + bx);
+  const dp = directoryPath({ hubRoot: hub, kind: 'outbox', slug: 'alpha', agentSlug: 'alpha' }).path;
+  if (dp !== expectOutbox) throw new Error(label + ': directory_path outbox = ' + dp);
+  fs.mkdirSync(path.join(hub, 'agents', 'alpha'), { recursive: true });
+  ensureDispatchPrompt(hub, 'alpha', JSON.parse(fs.readFileSync(path.join(hub, 'registry.json'), 'utf8')));
+  const disp = fs.readFileSync(path.join(hub, 'agents', 'alpha', '.dispatch.md'), 'utf8');
+  const m = disp.match(/write replies to (\S+) \(prefer/);
+  const tplOutbox = m ? m[1] : '(missing)';
+  if (tplOutbox !== path.relative(hub, expectOutbox)) throw new Error(label + ': dispatch template outbox = ' + tplOutbox);
+};
+check(V2, path.join(V2, 'outbox'), 'v2');
+check(LEG, path.join(LEG, 'agents', 'alpha', 'outbox'), 'legacy');
+console.log('  send-destination surfaces: v2 -> hub outbox, legacy -> per-agent outbox');
+NODE
+
 echo "  ok: mail v2"

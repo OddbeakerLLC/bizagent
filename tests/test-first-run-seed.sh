@@ -46,11 +46,11 @@ printf '%s\n' '{"org":"","products":[],"settings":{"hub_agent":{"provider":"grok
 
 # Seed once
 bash "$SEED" "$TMP/hub" >/dev/null || fail "seed-first-run exited non-zero on minimal hub"
-SEED_COUNT=$(find "$TMP/hub/inbox" -maxdepth 1 -name '*-install-first-run.md' | wc -l)
+SEED_COUNT=$(find "$TMP/hub/inbox" -maxdepth 1 -name '*-first-run*.md' | wc -l)
 [ "$SEED_COUNT" -eq 1 ] || fail "expected exactly one install-first-run seed, got $SEED_COUNT"
-grep -q 'conversation_id:' "$TMP/hub/inbox/"*-install-first-run.md \
+grep -q 'conversation_id:' "$TMP/hub/inbox/"*-first-run*.md \
   || fail "seed missing conversation_id"
-grep -q 'MINIMAL\|minimal\|UNBUILT\|first-run' "$TMP/hub/inbox/"*-install-first-run.md \
+grep -q 'MINIMAL\|minimal\|UNBUILT\|first-run' "$TMP/hub/inbox/"*-first-run*.md \
   || fail "minimal seed body missing first-run guidance"
 [ -f "$TMP/hub/.bizagent/first-run-seeded" ] || fail "marker file not written"
 
@@ -76,7 +76,7 @@ NODE
 
 # Idempotent second run
 bash "$SEED" "$TMP/hub" >/dev/null || fail "second seed run failed"
-SEED_COUNT2=$(find "$TMP/hub/inbox" -maxdepth 1 -name '*-install-first-run.md' | wc -l)
+SEED_COUNT2=$(find "$TMP/hub/inbox" -maxdepth 1 -name '*-first-run*.md' | wc -l)
 [ "$SEED_COUNT2" -eq 1 ] || fail "second run spawned extra seed ($SEED_COUNT2)"
 CONV_N2=$(find "$TMP/hub/.bizagent/conversations" -name '*.json' 2>/dev/null | wc -l)
 [ "$CONV_N2" -eq "$CONV_N" ] || fail "second run created extra conversation"
@@ -93,7 +93,7 @@ chmod +x "$TMP2/hub/scripts/check-hub-ready.sh"
 printf '%s\n' '{"org":"Acme","products":[{"slug":"widgets","name":"Widgets"}],"settings":{"hub_agent":{"provider":"grok","model":"grok-4.5"}}}' \
   > "$TMP2/hub/registry.json"
 bash "$SEED" "$TMP2/hub" >/dev/null || fail "seed on configured hub failed"
-grep -qi 'already-configured\|already set up\|what do you want' "$TMP2/hub/inbox/"*-install-first-run.md \
+grep -qi 'already-configured\|already set up\|what do you want' "$TMP2/hub/inbox/"*-first-run*.md \
   || fail "configured seed missing non-destructive guidance"
 node - "$TMP2/hub" <<'NODE' || fail "configured welcome bubble wrong"
 const fs = require('fs');

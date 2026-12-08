@@ -249,15 +249,22 @@ regenerate_dispatch_prompts() {
   local tpl="$HUB/templates/dispatch.md.template"
   [[ -f "$tpl" ]] || return 0
   local slug dir
+  # Send destination (scripts audit 2026-12-08): under the v2 mail layout there
+  # is ONE hub-wide outbox (per-agent outboxes are not scanned by the router),
+  # so {{outbox}} must render the hub outbox there. Legacy keeps per-agent.
+  local mail_v2 outbox_dir
+  mail_v2="$(node -e "const m=require(process.argv[1]);process.stdout.write(m.mailV2Enabled(process.argv[2])?'1':'0')" \
+    "$HUB/control-plane/lib/mail-format.js" "$HUB" 2>/dev/null || echo 0)"
   shopt -s nullglob
   for dir in "$HUB"/agents/*/; do
     slug="$(basename "$dir")"
     [[ -d "$dir" ]] || continue
+    if [ "$mail_v2" = "1" ]; then outbox_dir="outbox"; else outbox_dir="agents/$slug/outbox"; fi
     sed \
       -e "s/{{slug}}/$slug/g" \
       -e "s|{{agent_md}}|agents/$slug/agent.md|g" \
       -e "s|{{inbox}}|agents/$slug/inbox|g" \
-      -e "s|{{outbox}}|agents/$slug/outbox|g" \
+      -e "s|{{outbox}}|$outbox_dir|g" \
       "$tpl" >"$dir/.dispatch.md"
   done
   shopt -u nullglob

@@ -16,7 +16,7 @@ You are the '{{slug}}' agent. You have no memory of prior launches — this turn
   scripts/bx.sh archive {{slug}}
 
 - To read one message: `scripts/bx.sh read {{slug}}` — no filename = the single pending mail. With a filename, use the bare name only — never a path.
-- Write replies as mail files in `agents/{{slug}}/outbox/`. Copy EXACTLY — both `---` fence lines are REQUIRED:
+- Write replies as mail files in `{{outbox}}/`. Copy EXACTLY — both `---` fence lines are REQUIRED:
 
   ---
   from: {{slug}}
