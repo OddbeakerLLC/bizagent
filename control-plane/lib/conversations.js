@@ -5,6 +5,13 @@ const { writeJsonAtomic } = require('./atomic-state');
 const { assertBulkyWriteAllowed } = require('./log-caps');
 const { compactHubSession, resetHubSession } = require('./hub-memory');
 const { logEvent } = require('./log');
+const {
+  lookupMailConversationId,
+  mailV2Enabled,
+  parseMailBody,
+  parseMailFilename,
+  writeMailFile,
+} = require('./mail-format');
 
 const MAX_STORED_MESSAGES = 48;
 const KEEP_RECENT_MESSAGES = 24;
@@ -587,6 +594,24 @@ function writeHubInboxMessage(hub, content, conversationId, opts = {}) {
     body = `${body}${formatAttachmentsMarkdown(attachments)}`;
   }
 
+  // v2 (filename-is-the-envelope): no frontmatter; subject is the first body
+  // line; filename carries from/to.
+  if (mailV2Enabled(hub)) {
+    const written = writeMailFile(path.join(hub, 'inbox'), {
+      from: 'operator',
+      to: 'hub',
+      subject: 'console message',
+      body,
+    });
+    logEvent(hub, {
+      event: 'write_hub_inbox',
+      conversation_id: conversationId,
+      attachment_count: attachments.length,
+      duration_ms: Math.round((Date.now() - start) * 100) / 100
+    });
+    return { file: written.file, basename: written.basename };
+  }
+
   const result = writeFileUnique(path.join(hub, 'inbox'), `${date}-operator-console-message-${stamp}`, `${header}\n\n${body}\n`);
 
   logEvent(hub, {
@@ -981,13 +1006,16 @@ function readUserInboxMessages(hub) {
       if (err && err.code === 'ENOENT') continue;
       throw err;
     }
-    const from = frontmatterValue(text, 'from');
-    const conversationId = frontmatterValue(text, 'conversation_id');
+    const v2 = parseMailFilename(name);
+    const from = v2 ? v2.from : frontmatterValue(text, 'from');
+    const conversationId = v2
+      ? lookupMailConversationId(hub, name)
+      : frontmatterValue(text, 'conversation_id');
     if (!wasUserInboxDelivered(hub, file) || from !== 'hub' || !conversationId || !getConversation(hub, conversationId)) {
       archiveUserInboxMessage(hub, file);
       continue;
     }
-    const body = markdownBody(text);
+    const body = v2 ? parseMailBody(text).body : markdownBody(text);
     const conv = getConversation(hub, conversationId);
     if (conv && isNearDuplicateHubReply(conv.messages, body)) {
       // Near-duplicate within window — drop instead of appending a second paraphrased reply.

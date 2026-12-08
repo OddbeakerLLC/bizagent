@@ -16,6 +16,9 @@ function usage() {
     '  write-message: --to SLUG --subject TEXT [--from SLUG] [--conversation ID]',
     '                 [--kind KIND] [--requesting-agent SLUG] [--content TEXT|--content-file PATH]  (body also via stdin)',
     '                 [--allow-stale-body-file]  (a content-file older than ~15 min is refused',
+    '  form-request:  --title TEXT [--from SLUG] [--requesting-agent SLUG]',
+    '                 [--content TEXT|--content-file PATH]  (dgen body also via stdin)',
+    '                 — writes a form-request file (NOT mail); v2 format only',
     '  form-answer:   FORM_ID — print a submitted form response (JSON) and delete it',
     '  form-sweep:    delete unclaimed form responses older than 24h',
     '  enterprise-init: requires settings.enterprise.enabled; delegates to package',
@@ -39,6 +42,7 @@ function parseArgs(argv) {
     else if (arg === '--subject') opts.subject = argv[++i];
     else if (arg === '--kind') opts.kind = argv[++i];
     else if (arg === '--requesting-agent') opts.requestingAgent = argv[++i];
+    else if (arg === '--title') opts.title = argv[++i];
     else if (!arg.startsWith('--')) {
       if (!Array.isArray(opts.positional)) opts.positional = [];
       opts.positional.push(arg);
@@ -151,6 +155,29 @@ async function main() {
       userId: opts.userId || '',
       kind: opts.kind || '',
       requestingAgent: opts.requestingAgent || '',
+    });
+    console.log(`wrote ${result.file}`);
+    return null;
+  }
+  if (opts.command === 'form-request') {
+    // Forms are not mail (operator decision 2026-12-08): the request is a
+    // file in .bizagent/form-requests/ that the CP poller turns into a card.
+    if (!opts.title) usage();
+    assertFreshContentFile(opts.contentFile, opts, 'form-request');
+    let body = '';
+    if (opts.contentFile) {
+      body = require('fs').readFileSync(opts.contentFile, 'utf8');
+    } else if (opts.content != null) {
+      body = opts.content;
+    } else {
+      body = await readStdin();
+    }
+    const { writeFormRequestFile } = require('../control-plane/lib/forms');
+    const result = writeFormRequestFile(config.hub, {
+      from: opts.from || process.env.BIZAGENT_FROM || 'hub',
+      requestingAgent: opts.requestingAgent || '',
+      title: opts.title,
+      body,
     });
     console.log(`wrote ${result.file}`);
     return null;

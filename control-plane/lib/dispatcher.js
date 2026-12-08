@@ -14,6 +14,7 @@ const {
   pickPendingConversationId,
 } = require('./hub-memory');
 const { pendingMail, quarantineInboxMail, writeOutboxMessage } = require('./mail');
+const { mailSubjectFrom, parseMailBody, parseMailFilename } = require('./mail-format');
 const safeMode = require('./safe-mode');
 const { logEvent, logLatency, logError, appendLog } = require('./log');
 const {
@@ -348,14 +349,32 @@ function lastDistinctToolCalls(logTail, limit = 3) {
   return seen.reverse();
 }
 
+/**
+ * defer-wake marker. Legacy mail carries `kind: defer-wake` frontmatter; v2
+ * mail has no frontmatter, so the conventional `wake:` subject prefix
+ * (scripts/defer.sh usage) is the marker.
+ */
+function isDeferWakeMail(file) {
+  try {
+    const text = fs.readFileSync(file, 'utf8');
+    if (parseMailFilename(path.basename(file))) {
+      return /^wake:/i.test(parseMailBody(text).subject);
+    }
+    const kindLine = text.match(/^kind:\s*(.+?)\s*$/m);
+    return !!(kindLine && kindLine[1].trim() === 'defer-wake');
+  } catch (_err) {
+    return false;
+  }
+}
+
 /** Best-effort task hint: subject of the slug's newest pending inbox mail. */
 function iterationCapTaskHint(hub, slug) {
   try {
     const files = pendingMail(hub, slug) || [];
     for (let i = files.length - 1; i >= 0; i -= 1) {
       const body = fs.readFileSync(files[i], 'utf8');
-      const subj = String(body).match(/^subject:\s*(.+?)\s*$/m);
-      if (subj) return subj[1].trim();
+      const subj = mailSubjectFrom(body, path.basename(files[i]));
+      if (subj) return subj;
     }
   } catch (_err) {
     /* ignore */
@@ -2898,8 +2917,7 @@ function noteCleanTurnExit(hub, slug) {
   // loop on older, non-deferred mail still trips after 3 turns.
   const allExempt = pending.every((file) => {
     try {
-      const kindLine = fs.readFileSync(file, 'utf8').match(/^kind:\s*(.+?)\s*$/m);
-      if (kindLine && kindLine[1].trim() === 'defer-wake') return true;
+      if (isDeferWakeMail(file)) return true;
       return Date.now() - fs.statSync(file).mtimeMs < REPEAT_LOOP_GRACE_MSECS;
     } catch (_err) {
       return false;
@@ -2967,14 +2985,7 @@ function noteFailedTurnExit(hub, slug) {
     clearRepeatLoopState(hub, slug);
     return null;
   }
-  const allDeferred = pending.every((file) => {
-    try {
-      const kindLine = fs.readFileSync(file, 'utf8').match(/^kind:\s*(.+?)\s*$/m);
-      return !!(kindLine && kindLine[1].trim() === 'defer-wake');
-    } catch (_err) {
-      return false;
-    }
-  });
+  const allDeferred = pending.every((file) => isDeferWakeMail(file));
   if (allDeferred) return null;
   const key = pending.map((f) => path.basename(f)).sort().join('|');
   const prev = readRepeatLoopState(hub, slug);
@@ -3132,8 +3143,10 @@ function quarantinedMailSummary(hub) {
     if (!files.length) return;
     let subject = '';
     try {
-      const m = fs.readFileSync(path.join(dir, files[files.length - 1]), 'utf8').match(/^subject:\s*(.+?)\s*$/m);
-      if (m) subject = m[1].trim();
+      subject = mailSubjectFrom(
+        fs.readFileSync(path.join(dir, files[files.length - 1]), 'utf8'),
+        files[files.length - 1]
+      );
     } catch (_err) { /* ignore */ }
     out.push({ slug, count: files.length, newest_subject: subject });
   };

@@ -28,6 +28,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { appDir, ensureDir, loadRegistry, agentsFromRegistry } = require('./config');
 const { writeFileAtomic } = require('./atomic-state');
+const { logEvent } = require('./log');
 
 const FORM_ID_RE = /^[a-f0-9]{12}$/;
 const FORM_TTL_MS = 24 * 60 * 60 * 1000;
@@ -329,6 +330,152 @@ function newFormId() {
   return crypto.randomBytes(6).toString('hex');
 }
 
+// --- Form-request channel (v2 mail format) -----------------------------------
+// Operator decision 2026-12-08: form requests are NOT messages — they never
+// travel through the mail path. Under the v2 format a request is a file in
+// `.bizagent/form-requests/` (written by scripts/request-form.sh); the CP
+// poller parses it, appends the conversation card, and consumes the file.
+// File format: optional `requesting-agent: <slug>` line, then the ```dgen
+// fenced block (same markup the legacy outbox mail carried in its body).
+
+function formRequestsDir(hub) {
+  return path.join(appDir(hub), 'form-requests');
+}
+
+function rejectedFormRequestsDir(hub) {
+  return path.join(formRequestsDir(hub), 'rejected');
+}
+
+function rejectFormRequestFile(hub, file, reason) {
+  const destDir = rejectedFormRequestsDir(hub);
+  ensureDir(destDir);
+  const base = path.basename(file);
+  let dest = path.join(destDir, base);
+  if (fs.existsSync(dest)) dest = path.join(destDir, `${Date.now()}-${base}`);
+  try {
+    fs.renameSync(file, dest);
+  } catch (_err) {
+    try {
+      fs.copyFileSync(file, dest);
+      fs.unlinkSync(file);
+    } catch (copyErr) {
+      logEvent(hub, { event: 'form_request_error', error: copyErr.message });
+      return null;
+    }
+  }
+  logEvent(hub, { event: 'form_request_rejected', file: base, reason });
+  return dest;
+}
+
+/**
+ * Write a form-request file. Returns { file, basename }.
+ * Body must contain the ```dgen fenced block (validated here, like the
+ * legacy router path, so malformed requests fail at the sender).
+ */
+function writeFormRequestFile(hub, opts = {}) {
+  const from = String(opts.from || '').trim();
+  if (!from || !/^[A-Za-z0-9_-]+$/.test(from)) {
+    throw new Error('writeFormRequestFile: invalid or missing from slug');
+  }
+  const requestingAgent = String(opts.requestingAgent || '').trim();
+  if (requestingAgent && !/^[A-Za-z0-9_-]+$/.test(requestingAgent)) {
+    throw new Error('writeFormRequestFile: invalid requesting-agent slug');
+  }
+  const body = String(opts.body || '').replace(/^\uFEFF/, '');
+  parseFormRequestMessage(body); // throws when there is no dgen block
+  const dir = formRequestsDir(hub);
+  ensureDir(dir);
+  let ts = Number.isFinite(opts.timestampMs) ? Math.floor(opts.timestampMs) : Date.now();
+  let file = path.join(dir, `${ts}-${from}.md`);
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      const header = requestingAgent ? `requesting-agent: ${requestingAgent}\n` : '';
+      fs.writeFileSync(file, `${header}${body.replace(/\s+$/, '')}\n`, { flag: 'wx' });
+      return { file, basename: path.basename(file) };
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') throw err;
+      ts += 1;
+      file = path.join(dir, `${ts}-${from}.md`);
+    }
+  }
+  throw new Error('could not allocate unique form-request filename');
+}
+
+/**
+ * CP poller: turn every pending form-request file into a conversation card
+ * (same card shape as the legacy outbox path) and consume the file.
+ * Returns { handled, rejected }.
+ */
+function processFormRequestFiles(hub) {
+  const dir = formRequestsDir(hub);
+  let names = [];
+  try {
+    names = fs.readdirSync(dir).filter((n) => n.endsWith('.md'));
+  } catch (_err) {
+    return { handled: 0, rejected: 0 };
+  }
+  let handled = 0;
+  let rejected = 0;
+  for (const name of names) {
+    const file = path.join(dir, name);
+    let text = '';
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (_err) {
+      continue; // vanished mid-scan
+    }
+    // Sender comes from the filename `<ts>-<from>.md`; the requesting agent
+    // (hub relaying for a product) is an optional header line.
+    const fromMatch = name.match(/^\d+-(.+)\.md$/);
+    const from = fromMatch ? fromMatch[1] : '';
+    const requestingRaw = (text.match(/^requesting-agent:\s*(.+?)\s*$/m) || [])[1] || '';
+    const requestingAgent = requestingRaw && /^[A-Za-z0-9_-]+$/.test(requestingRaw.trim())
+      ? requestingRaw.trim()
+      : '';
+    const agent = requestingAgent || from || 'hub';
+    let form;
+    try {
+      form = parseFormRequestMessage(text);
+    } catch (err) {
+      if (rejectFormRequestFile(hub, file, `parse:${err.message}`)) rejected += 1;
+      continue;
+    }
+    // Lazy require: conversations ↔ forms load-order safety.
+    const { getStampConversationId, appendMessage } = require('./conversations');
+    const cid = getStampConversationId(hub, from && from !== 'hub' ? from : undefined);
+    if (!cid) {
+      if (rejectFormRequestFile(hub, file, 'no originating conversation')) rejected += 1;
+      continue;
+    }
+    const formId = newFormId();
+    const title = form.title || 'Information request';
+    try {
+      appendMessage(hub, cid, 'status', `Information requested by ${agent}: ${title}`, {
+        kind: 'form-request',
+        form_id: formId,
+        agent,
+        form,
+      });
+    } catch (err) {
+      if (rejectFormRequestFile(hub, file, `append:${err.message}`)) rejected += 1;
+      continue;
+    }
+    try {
+      fs.unlinkSync(file);
+    } catch (_err) { /* already gone */ }
+    handled += 1;
+    logEvent(hub, {
+      event: 'form_request',
+      form_id: formId,
+      agent,
+      requesting_agent: requestingAgent || undefined,
+      conversation_id: cid,
+      title,
+    });
+  }
+  return { handled, rejected };
+}
+
 module.exports = {
   FORM_ID_RE,
   FORM_TTL_MS,
@@ -340,6 +487,10 @@ module.exports = {
   newFormId,
   parseDgen,
   parseFormRequestMessage,
+  processFormRequestFiles,
+  rejectFormRequestFile,
+  formRequestsDir,
+  writeFormRequestFile,
   sanitizeFields,
   saveFormResponse,
   sweepExpiredFormResponses,

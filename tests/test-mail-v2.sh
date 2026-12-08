@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# test-mail-v2.sh — framework rework step 1 (2026-12-08): filename-is-the-envelope
+# mail format behind registry settings.mail_v2.
+#
+# Covers: mail-format.js filename/body round-trips + collision bump, v2
+# writeOutboxMessage (single hub-wide outbox, no frontmatter, kind refused,
+# cid sidecar, dedupe), v2 routeOutboxes (agent→hub completion notice, hub→agent
+# pending work, user guard, quarantine, deferred poller, form-request channel,
+# room fan-out), legacy mode unchanged with the flag off, and the real scripts
+# (send-message.sh, request-form.sh, defer.sh) end-to-end incl. the stale
+# body-file guard and defer cancel.
+set -u
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+fail() { echo "  FAIL: $1"; exit 1; }
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "  ok: mail v2 (node not installed)"
+  exit 0
+fi
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/scripts"
+cp "$ROOT/scripts/bizagent-control-plane.js" "$TMP/scripts/"
+cp "$ROOT/scripts/send-message.sh" "$ROOT/scripts/request-form.sh" \
+   "$ROOT/scripts/write-message.sh" "$ROOT/scripts/defer.sh" "$TMP/scripts/"
+mkdir -p "$TMP/scripts/lib"
+cp "$ROOT/scripts/lib/defer-fire.sh" "$ROOT/scripts/lib/log-ts.sh" "$TMP/scripts/lib/"
+cp -R "$ROOT/control-plane" "$TMP/control-plane"
+chmod +x "$TMP/scripts/"*.sh
+
+make_hub() { # $1 = name, $2 = mail_v2 (true/false)
+  local hub="$TMP/$1"
+  mkdir -p "$hub/agents/alpha/inbox/archive" "$hub/agents/beta/inbox/archive"
+  cat > "$hub/registry.json" <<JSON
+{"settings":{"mail_v2":$2},"products":[{"slug":"alpha","name":"Alpha","agent_name":"Agent A","projects":[]},{"slug":"beta","name":"Beta","agent_name":"Agent B","projects":[]}]}
+JSON
+  echo "$hub"
+}
+
+# --- Part 1: in-process unit + routing tests (v2 hub) -------------------------
+HUB="$(make_hub v2hub true)" TEST_ROOT="$ROOT" node -e '
+const fs = require("fs");
+const path = require("path");
+const ROOT = process.env.TEST_ROOT;
+const hub = process.env.HUB;
+const mf = require(path.join(ROOT, "control-plane/lib/mail-format"));
+const mail = require(path.join(ROOT, "control-plane/lib/mail"));
+const conv = require(path.join(ROOT, "control-plane/lib/conversations"));
+const assert = (cond, msg) => { if (!cond) { console.error("FAIL: " + msg); process.exit(1); } };
+
+// 1. filename round-trip (plain + room), legacy refusal, body round-trip.
+const name = mf.buildMailFilename({ timestampMs: 1700000000000, from: "alpha", to: "hub" });
+assert(name === "1700000000000--alpha--hub.md", "plain v2 filename: " + name);
+const parsed = mf.parseMailFilename(name);
+assert(parsed && parsed.timestampMs === 1700000000000 && parsed.from === "alpha" && parsed.to === "hub", "plain parse");
+const roomName = mf.buildMailFilename({ timestampMs: 1, from: "alpha", to: "room", roomId: "2026-12-08-room-x-abc123", roomKind: "floor-speech" });
+const roomParsed = mf.parseMailFilename(roomName);
+assert(roomParsed && roomParsed.to === "room" && roomParsed.roomId === "2026-12-08-room-x-abc123" && roomParsed.roomKind === "floor-speech", "room filename round-trip");
+assert(mf.parseMailFilename("2026-12-08-alpha-subject.md") === null, "legacy filename parses as null under v2");
+assert(mf.parseMailFilename("junk.md") === null, "junk parses as null");
+const body = mf.buildMailBody("Short subject", "Line one\n\nLine two");
+assert(body === "Short subject\n\nLine one\n\nLine two\n", "body shape");
+const back = mf.parseMailBody(body);
+assert(back.subject === "Short subject" && back.body === "Line one\n\nLine two", "body parse round-trip");
+assert(mf.mailSubjectFrom("subject: legacy subj\n\nbody", "2026-12-08-a-b.md") === "legacy subj", "legacy subject via mailSubjectFrom");
+assert(mf.mailSubjectFrom(body, name) === "Short subject", "v2 subject via mailSubjectFrom");
+
+// 2. writeMailFile collision bump keeps the filename parseable (scratch dir).
+const scratch = path.join(hub, ".bizagent", "scratch-collision");
+const w1 = mf.writeMailFile(scratch, { timestampMs: 1700000000001, from: "alpha", to: "beta", subject: "s", body: "b" });
+const w2 = mf.writeMailFile(scratch, { timestampMs: 1700000000001, from: "alpha", to: "beta", subject: "s", body: "b2" });
+assert(w1.basename !== w2.basename, "collision bump produces a unique name");
+assert(mf.parseMailFilename(w2.basename).timestampMs === 1700000000002, "bump is +1 ms, still parseable");
+
+// 3. writeOutboxMessage v2: single hub-wide outbox, no frontmatter, guards.
+const c1 = conv.createConversation(hub, "Alpha chat", { products: ["alpha"] });
+const written = mail.writeOutboxMessage(hub, { from: "alpha", to: "hub", subject: "status", body: "all green", conversationId: c1.id });
+assert(written.outbox === path.join(hub, "outbox"), "v2 outbox is the single hub-wide outbox");
+assert(mf.parseMailFilename(written.basename) !== null, "v2 filename");
+const outText = fs.readFileSync(written.file, "utf8");
+assert(!outText.startsWith("---"), "no frontmatter under v2");
+assert(outText.startsWith("status\n\nall green"), "subject line + blank line + body");
+assert(mf.lookupMailConversationId(hub, written.basename) === c1.id, "conversation id recorded in the sidecar");
+let threw = false;
+try { mail.writeOutboxMessage(hub, { from: "alpha", to: "hub", subject: "x", body: "y", kind: "form-request" }); } catch (_e) { threw = true; }
+assert(threw, "kind is refused under v2 (forms are not mail)");
+threw = false;
+try { mail.writeOutboxMessage(hub, { from: "alpha", to: "hub", subject: "x", body: "y", requestingAgent: "beta" }); } catch (_e) { threw = true; }
+assert(threw, "requesting_agent is refused under v2");
+const dup = mail.writeOutboxMessage(hub, { from: "alpha", to: "hub", subject: "status", body: "all green" });
+assert(dup.file === written.file, "identical body dedupes to the existing file");
+
+// 4. routeOutboxes v2: agent→hub completion notice; hub→agent pending work.
+const routed1 = mail.routeOutboxes(hub);
+assert(routed1.delivered >= 1, "agent→hub mail delivered");
+const hubInbox = fs.readdirSync(path.join(hub, "inbox")).filter((f) => f.endsWith(".md"));
+assert(hubInbox.length === 1 && mf.parseMailFilename(hubInbox[0]).from === "alpha", "delivered into hub inbox with v2 filename");
+assert(fs.readdirSync(path.join(hub, "outbox")).filter((f) => f.endsWith(".md")).length === 0, "outbox consumed");
+const c1data = conv.getConversation(hub, c1.id);
+assert((c1data.messages || []).some((m) => m.kind === "agent-completion"), "agent completion notice stamped on the bound chat");
+
+mail.writeOutboxMessage(hub, { from: "hub", to: "alpha", subject: "task", body: "do the thing", conversationId: c1.id });
+mail.routeOutboxes(hub);
+const alphaInbox = fs.readdirSync(path.join(hub, "agents/alpha/inbox")).filter((f) => f.endsWith(".md"));
+assert(alphaInbox.length === 1, "hub→agent delivered to the agent inbox");
+assert(conv.getPendingAgentWorkConversationId(hub, "alpha") === c1.id, "pending agent work bound via sidecar cid");
+
+// 5. guards: user mail only from hub (held, like legacy); junk + unknown recipient quarantined.
+mf.writeMailFile(path.join(hub, "outbox"), { from: "alpha", to: "user", subject: "sneak", body: "no" });
+mf.writeMailFile(path.join(hub, "outbox"), { from: "alpha", to: "nosuch", subject: "lost", body: "no" });
+fs.writeFileSync(path.join(hub, "outbox", "garbage.md"), "not a v2 mail\n");
+const routed2 = mail.routeOutboxes(hub);
+assert(routed2.warnings >= 2 && routed2.quarantined >= 1, "user-guard + unknown-recipient warnings, quarantine count");
+const qdir = path.join(hub, ".bizagent", "quarantine");
+assert(fs.existsSync(qdir) && fs.readdirSync(qdir).some((f) => f === "garbage.md"), "unparseable mail quarantined");
+const leftInOutbox = fs.readdirSync(path.join(hub, "outbox")).filter((f) => f.endsWith(".md")).sort();
+assert(leftInOutbox.length === 2 && /--alpha--nosuch\.md$/.test(leftInOutbox[0]) && /--alpha--user\.md$/.test(leftInOutbox[1]), "non-hub user mail held + unknown recipient left with WARN (legacy parity), never delivered");
+
+// 6. deferred poller: due file delivered, future file stays.
+const defDir = mf.deferredDir(hub);
+fs.mkdirSync(defDir, { recursive: true });
+mf.writeMailFile(defDir, { timestampMs: Date.now() - 60000, from: "hub", to: "beta", subject: "wake: due now", body: "due body" });
+mf.writeMailFile(defDir, { timestampMs: Date.now() + 600000, from: "hub", to: "beta", subject: "wake: later", body: "later body" });
+mail.routeOutboxes(hub);
+const betaInbox = fs.readdirSync(path.join(hub, "agents/beta/inbox")).filter((f) => f.endsWith(".md"));
+assert(betaInbox.length === 1 && /--hub--beta\.md$/.test(betaInbox[0]), "due deferred mail delivered");
+assert(fs.readdirSync(defDir).filter((f) => f.endsWith(".md")).length === 1, "future deferred mail stays");
+
+// 7. form requests: own channel, card appended, file consumed; bad → rejected.
+const forms = require(path.join(ROOT, "control-plane/lib/forms"));
+const dgen = "```dgen\n<{API key request}>\n<{Key [P:key,64]}>\n<{[B:cancel,Cancel][B:submit,Submit]}>\n```";
+forms.writeFormRequestFile(hub, { from: "alpha", body: "Need a key please.\n\n" + dgen });
+fs.writeFileSync(path.join(forms.formRequestsDir(hub), "123-bad.md"), "no dgen block here\n");
+const fr = mail.routeOutboxes(hub);
+assert(fr.delivered >= 1, "form request turned into a card");
+const c1after = conv.getConversation(hub, c1.id);
+const card = (c1after.messages || []).find((m) => m.kind === "form-request");
+assert(card && card.agent === "alpha" && card.form && card.form.fields.length === 1 && card.form.buttons.length === 2, "form card parsed (title row + field row + buttons row)");
+assert(card.form.title === "API key request", "first dgen text row is the title");
+assert(fs.readdirSync(forms.formRequestsDir(hub)).filter((f) => f.endsWith(".md")).length === 0, "form-request file consumed");
+assert(fs.readdirSync(path.join(forms.formRequestsDir(hub), "rejected")).some((f) => f === "123-bad.md"), "malformed request moved to rejected/");
+
+// 8. room mail fan-out under v2.
+const roomConv = conv.createConversation(hub, "Room conv");
+const rooms = require(path.join(ROOT, "control-plane/lib/rooms"));
+rooms.openRoom(hub, roomConv.id, { chair: "hub", participants: ["alpha", "beta"], purpose: "coordinate the rework" });
+mf.writeMailFile(path.join(hub, "outbox"), { from: "alpha", to: "room", roomId: roomConv.id, roomKind: "floor-speech", subject: "floor", body: "speaking" });
+mail.routeOutboxes(hub);
+const hubGot = fs.readdirSync(path.join(hub, "inbox")).some((f) => mf.parseMailFilename(f) && mf.parseMailFilename(f).from === "alpha");
+const betaGot = fs.readdirSync(path.join(hub, "agents/beta/inbox")).some((f) => mf.parseMailFilename(f) && mf.parseMailFilename(f).from === "alpha");
+assert(hubGot && betaGot, "room broadcast delivered to chair + participants (sender excluded)");
+' 2>&1 || fail "v2 in-process block"
+
+# --- Part 2: legacy mode unchanged with the flag off --------------------------
+HUB="$(make_hub legacyhub false)" TEST_ROOT="$ROOT" node -e '
+const fs = require("fs");
+const path = require("path");
+const ROOT = process.env.TEST_ROOT;
+const hub = process.env.HUB;
+const mail = require(path.join(ROOT, "control-plane/lib/mail"));
+const mf = require(path.join(ROOT, "control-plane/lib/mail-format"));
+const assert = (cond, msg) => { if (!cond) { console.error("FAIL: " + msg); process.exit(1); } };
+const written = mail.writeOutboxMessage(hub, { from: "alpha", to: "beta", subject: "legacy", body: "old world" });
+assert(written.outbox === path.join(hub, "agents/alpha/outbox"), "legacy per-agent outbox with the flag off");
+const text = fs.readFileSync(written.file, "utf8");
+assert(text.startsWith("---\nfrom: alpha"), "legacy frontmatter intact");
+assert(/^2026-12-08-/.test(path.basename(written.file)), "legacy date filename");
+assert(mf.mailV2Enabled(hub) === false, "flag reads false");
+mail.routeOutboxes(hub);
+const delivered = fs.readdirSync(path.join(hub, "agents/beta/inbox")).filter((f) => f.endsWith(".md"));
+assert(delivered.length === 1 && delivered[0] === path.basename(written.file), "legacy routing delivers the legacy file");
+' 2>&1 || fail "legacy-mode block"
+
+# --- Part 3: real-script e2e (send-message.sh, request-form.sh, defer.sh) -----
+HUB="$(make_hub e2ehub true)"
+TEST_ROOT="$ROOT" HUB="$HUB" node -e '
+const path = require("path");
+const conv = require(path.join(process.env.TEST_ROOT, "control-plane/lib/conversations"));
+conv.createConversation(process.env.HUB, "Alpha chat", { products: ["alpha"] });
+'
+
+# send-message.sh writes the v2 envelope into the single outbox.
+"$TMP/scripts/send-message.sh" --hub "$HUB" --to hub --from alpha --subject "smoke send" --body "e2e body" >/dev/null 2>&1 \
+  || fail "send-message.sh exited nonzero"
+SENDFILE="$(ls "$HUB/outbox" | grep -E '^[0-9]+--alpha--hub\.md$' | head -1)"
+[ -n "$SENDFILE" ] || fail "send-message.sh wrote no v2 outbox file"
+[ "$(head -1 "$HUB/outbox/$SENDFILE")" = "smoke send" ] || fail "subject is not the first body line"
+[ -z "$(sed -n '2p' "$HUB/outbox/$SENDFILE")" ] || fail "no blank line after subject"
+
+# stale body-file guard.
+printf 'stale\n' > "$TMP/stale-body.md"
+touch -d "20 minutes ago" "$TMP/stale-body.md"
+if "$TMP/scripts/send-message.sh" --hub "$HUB" --to hub --from alpha --subject "stale" --body-file "$TMP/stale-body.md" >/dev/null 2>&1; then
+  fail "stale body file was not refused"
+fi
+"$TMP/scripts/send-message.sh" --hub "$HUB" --to hub --from alpha --subject "stale ok" \
+  --body-file "$TMP/stale-body.md" --allow-stale-body-file >/dev/null 2>&1 \
+  || fail "--allow-stale-body-file did not override the guard"
+
+# route-once delivers the agent mail.
+node "$TMP/scripts/bizagent-control-plane.js" route-once --hub "$HUB" >/dev/null 2>&1 || fail "route-once failed"
+ls "$HUB/inbox" | grep -qE '^[0-9]+--alpha--hub\.md$' || fail "routed mail not in hub inbox"
+
+# request-form.sh: dgen tokens inside <{...}>; buttons row is also a <{...}> row.
+cat > "$TMP/form-body.md" <<'EOF'
+Please provide the deploy token.
+
+```dgen
+<{Deploy token request}>
+<{Token [P:token,128]}>
+<{[B:cancel,Cancel][B:submit,Submit]}>
+```
+EOF
+"$TMP/scripts/request-form.sh" --hub "$HUB" --title "Deploy token" --from alpha --body-file "$TMP/form-body.md" >/dev/null 2>&1 \
+  || fail "request-form.sh exited nonzero"
+ls "$HUB/.bizagent/form-requests" 2>/dev/null | grep -qE '^[0-9]+-alpha\.md$' || fail "form-request file not in .bizagent/form-requests/"
+count_cards() {
+  TEST_ROOT="$ROOT" HUB="$HUB" node -e '
+const path = require("path");
+const conv = require(path.join(process.env.TEST_ROOT, "control-plane/lib/conversations"));
+const hub = process.env.HUB;
+const convs = conv.listConversations(hub).filter((c) => (c.products || []).includes("alpha"));
+let n = 0;
+for (const c of convs) n += (conv.getConversation(hub, c.id).messages || []).filter((m) => m.kind === "form-request").length;
+console.log(n);
+'
+}
+BEFORE_CARDS="$(count_cards)"
+node "$TMP/scripts/bizagent-control-plane.js" route-once --hub "$HUB" >/dev/null 2>&1 || fail "route-once (form) failed"
+[ -z "$(ls "$HUB/.bizagent/form-requests" 2>/dev/null)" ] || fail "form-request file not consumed by the poller"
+AFTER_CARDS="$(count_cards)"
+[ "$AFTER_CARDS" -gt "$BEFORE_CARDS" ] || fail "no form-request card appended to the alpha chat"
+
+# defer.sh v2: deferred directory + poller backend, no defer-wake mail.
+"$TMP/scripts/defer.sh" --hub "$HUB" --to alpha --from hub --in 10m --once-key "t:v2defer" \
+  --subject "wake: later test" --body "later body" >/dev/null 2>&1 || fail "defer.sh v2 exited nonzero"
+DEFFILE="$(ls "$HUB/.bizagent/deferred" 2>/dev/null | grep -E '^[0-9]+--hub--alpha\.md$' | head -1)"
+[ -n "$DEFFILE" ] || fail "defer.sh v2 wrote no .bizagent/deferred file"
+DUE_MS="${DEFFILE%%--*}"
+NOW_MS="$(date +%s)000"
+[ "$DUE_MS" -gt "$NOW_MS" ] || fail "deferred filename timestamp is not in the future"
+grep -q '"timer_backend": "poller"' "$HUB/.bizagent/defer/pending/"*.json || fail "pending meta does not use the poller backend"
+# Not yet due → stays; force due by renaming to a past timestamp → delivered.
+node "$TMP/scripts/bizagent-control-plane.js" route-once --hub "$HUB" >/dev/null 2>&1
+[ -f "$HUB/.bizagent/deferred/$DEFFILE" ] || fail "future deferred mail delivered early"
+PAST="$((NOW_MS - 60000))--hub--alpha.md"
+mv "$HUB/.bizagent/deferred/$DEFFILE" "$HUB/.bizagent/deferred/$PAST"
+node "$TMP/scripts/bizagent-control-plane.js" route-once --hub "$HUB" >/dev/null 2>&1
+ls "$HUB/agents/alpha/inbox" | grep -qE '^[0-9]+--hub--alpha\.md$' || fail "due deferred mail not delivered to alpha inbox"
+
+# defer.sh --cancel removes the pending deferred file.
+"$TMP/scripts/defer.sh" --hub "$HUB" --to alpha --from hub --in 10m --once-key "t:v2cancel" \
+  --subject "wake: cancel me" --body "cancel body" >/dev/null 2>&1 || fail "defer.sh (cancel target) failed"
+CFILE="$(ls "$HUB/.bizagent/deferred" | grep -E '^[0-9]+--hub--alpha\.md$' | head -1)"
+[ -n "$CFILE" ] || fail "cancel-target deferred file missing"
+CJSON="$(grep -l "$CFILE" "$HUB/.bizagent/defer/pending/"*.json | head -1)"
+[ -n "$CJSON" ] || fail "pending meta for the cancel target not found"
+"$TMP/scripts/defer.sh" --hub "$HUB" --cancel "$(basename "$CJSON" .json)" >/dev/null 2>&1 || fail "defer.sh --cancel failed"
+[ ! -f "$HUB/.bizagent/deferred/$CFILE" ] || fail "cancel left the deferred file in place"
+
+# legacy sandbox: send-message.sh delegates to write-message.sh (frontmatter).
+HUB="$(make_hub e2elegacy false)"
+mkdir -p "$HUB/agents/alpha/outbox"
+"$TMP/scripts/send-message.sh" --hub "$HUB" --to beta --from alpha --subject "legacy send" --body "old body" >/dev/null 2>&1 \
+  || fail "send-message.sh legacy delegation failed"
+LEGACY="$(ls "$HUB/agents/alpha/outbox" 2>/dev/null | head -1)"
+[ -n "$LEGACY" ] || fail "legacy delegation wrote no outbox file"
+head -3 "$HUB/agents/alpha/outbox/$LEGACY" | grep -q "^---$" || fail "legacy delegation did not produce frontmatter mail"
+
+echo "  ok: mail v2"

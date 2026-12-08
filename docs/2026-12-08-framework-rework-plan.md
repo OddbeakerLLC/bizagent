@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-08
 - **Author:** bizagent (Agent BA), per hub dispatch
-- **Status:** PLAN ONLY — no implementation has started. Nothing here ships until the operator approves the plan.
+- **Status:** APPROVED — operator decisions locked 2026-12-08 (hub mail); rollout step 1 implemented behind `registry.settings.mail_v2` (see §10). Steps 2–5 pending.
 - **Source spec:** operator-approved four-point rework (verbatim intent relayed by hub mail 2026-12-08).
 - **Guiding principle (operator):** to an agent, BizAgent should feel like a handful of tool calls — framework navigation trivial and automated. Scripts only where unavoidable (sending); everything else a tool call.
 
@@ -41,13 +41,13 @@
 - The router's poll model, recipient validation (`[A-Za-z0-9_-]+` single slug), and unknown-recipient WARN stay.
 - Journal/sitemap/docs formats are untouched — this is mail only.
 
-### (d) Migration / compat — and operator decisions needed
+### (d) Migration / compat — operator decisions LOCKED 2026-12-08
 
-- **Lost metadata channels (decision required).** Today's optional frontmatter carries four things the new format has no home for: `kind:` (defer-wake vs form-request vs plain), `room:` + room kind (multi-agent chat rooms, Tier 2), `requesting_agent:` (form attribution/routing), and `conversation_id:` (chat threading for agent→hub completions and hub→user delivery). Options: encode kind in a filename segment, use reserved subject prefixes (`form-request: …` already exists as a convention), or keep an optional minimal frontmatter during/after transition. Rooms and forms **break silently** if this is not decided — this is the largest hidden cost of feature 1.
-- **Conversation threading (decision required).** `resolveConversationForMail` already has sender-based heuristics (archive recovery, product binding) that can work from the filename's sender slug, but explicit `conversation_id` is more reliable for hub→user replies and completion notices. Decide: rely on heuristics, or add a sanctioned subject/body convention.
-- **Timestamp format (decision required).** Epoch-ms (v2 style, trivially sortable, opaque to humans) vs `YYYY-MM-DD-HHMMSS` (human-readable, still sortable, same-day collisions need the existing suffix). Either works; the collision suffix must remain parseable (strip a trailing `-[hex]` segment before splitting fields).
-- **Subject disappears from the filename.** Outbox/inbox listings and the turn prompt's "Pending subjects" hint lose at-a-glance subjects until the file is read. Acceptable per spec (subject is the first body line); console listing pages may want to show the first body line instead.
-- **In-flight mail.** At cutover there will be old-format files in inboxes/outboxes and archive. The router needs a dual-format window (parse filename-envelope mail; fall back to frontmatter parsing for legacy files) until drained; archive history stays legacy-format forever (read-only, no parser changes needed if we keep the legacy branch in one function).
+- **Lost metadata channels (RESOLVED).** No `kind:` frontmatter and no defer-wake message kind: deferred mail lives in `.bizagent/deferred/` with the future send timestamp (epoch-ms) in the filename; the CP poller moves due files into the right inbox. Form requests are not messages at all — they are files in `.bizagent/form-requests/` turned into console cards by their own poller; the mail path never sees them. Room mail keeps its metadata in the filename (`<ts>--<from>--room--<roomId>--<roomKind>.md`). `requesting_agent` moves onto the form-request file as a header line.
+- **Conversation threading (RESOLVED — implementation resolution).** Route-time resolution (`resolveConversationForMail` heuristics) plus a small sidecar map (`.bizagent/mail-cids.json`, keyed by mail basename) records explicit ids known to writers; CP consumers read the sidecar. Agents never see it.
+- **Timestamp format (RESOLVED).** Plain Unix epoch-ms. Collisions bump the timestamp by 1 ms (no random suffix — the filename stays fully parseable).
+- **Subject disappears from the filename.** Accepted per spec (subject is the first body line); console listings read the first body line.
+- **In-flight mail (RESOLVED).** Cutover assumes all mailboxes are empty — no in-flight mail, so the dual-format/legacy-parser window is DROPPED from the migration. Under v2, legacy-format files are unparseable and quarantined; archive history stays legacy-format forever (read-only).
 
 ## 2. `directory_path` tool call
 
@@ -70,7 +70,7 @@
 ### (d) Migration / compat
 
 - Purely additive: old prompts keep working while new templates teach the tool. No CP restart dependency beyond the runtime being launched fresh per dispatch (it already is).
-- **Kind list needs operator sign-off** (the spec says "what kind of thing: inbox, outbox, dev directory, log file, etc." — the exact enum is unspecified). Proposed v1 enum: `inbox`, `outbox`, `archive`, `journal`, `docs`, `project` (dev directory, requires project name), `logs`, `session` (requires conversation id), `root`.
+- **Kind list APPROVED as written (2026-12-08).** v1 enum: `inbox`, `outbox`, `archive`, `journal`, `docs`, `project` (dev directory, requires project name), `logs`, `session` (requires conversation id), `root`.
 - Security note: the tool must validate slug/kind against the registry exactly like `bx.sh` (`valid_slug`) so it cannot be used to probe arbitrary paths; it returns paths, it does not verify or create anything.
 
 ## 3. Sending is a script, not a write
@@ -92,12 +92,12 @@
 - The router still does delivery-time work that a dumb writer cannot: recipient validation/quarantine, dedupe, conversation stamping, form-request capture, room fan-out, user-inbox delivery recording, completion notices — **unless** the operator chooses direct-to-inbox (next bullet).
 - The reserved-body funnel for hub→user console replies stays (it is a hub-turn mechanism, not agent mail).
 
-### (d) Migration / compat — and operator decisions needed
+### (d) Migration / compat — operator decisions LOCKED 2026-12-08
 
-- **"Computes the recipient's outbox" is ambiguous (decision required).** Read literally, the spec's script writes to the *recipient's* side — which in the v2 spike means **directly into the recipient's inbox** ("routing IS the filename"). That removes the router from the agent-mail path entirely and with it: conversation_id stamping/threading, form-request capture, room fan-out, dedupe, unknown-recipient quarantine, and agent-completion notices — all currently router-side. The alternative reading (script writes the sender's outbox, router delivers as today) keeps all of those and changes only the format/writer. **Recommendation:** sender-outbox + router (option B) for v1, with direct-to-inbox as a later step once the router's services have explicit new homes. Operator call.
-- **Spoofing surface.** The script trusts the caller's sender slug (as `write-message.sh --from` does today). With direct-to-inbox there is no router left to validate/audit the sender; with sender-outbox the router still sees and logs every message. Another point for option B.
-- **In-flight mail:** during the dual-format window the old and new scripts can coexist; agents' prompts switch to the new script via templates (regenerated per launch).
-- **Body-file staleness rule** (15-minute refusal, shared-/tmp safety) should carry over to the new script — it exists because of a real cross-conversation leak class.
+- **Send destination (RESOLVED — framing superseded).** There is ONE hub-wide outbox for the entire hub (no per-agent outboxes); the filename carries from/to and the send script just writes there. The sender-outbox-vs-direct-to-inbox framing is superseded: the router keeps doing delivery-time work (validation/quarantine, dedupe, conversation stamping, room fan-out, completion notices) exactly as today, only the writer and format change.
+- **Spoofing surface.** Unchanged from today: the send script trusts the caller's sender slug (as `write-message.sh --from` does); the router still sees, validates, and logs every message.
+- **In-flight mail:** none — cutover assumes empty mailboxes (see §1d).
+- **Body-file staleness rule (RESOLVED — kept).** The 15-minute refusal carries over to the new send script (shared-host /tmp cross-conversation leak class); `--allow-stale-body-file` and `BIZAGENT_BODY_FILE_MAX_AGE_SECS` keep their semantics.
 
 ## 4. Agents read their own inbox (no injection)
 
@@ -119,12 +119,12 @@
 - Archive-after-handling, one-completion-mail rules, loop guards, and the dispatcher's launch/hold/quarantine machinery are unchanged.
 - The hub keeps its session-excerpt and reserved-body machinery (hub turns are a different shape; the spec targets agent inbox reading).
 
-### (d) Migration / compat — and operator decisions needed
+### (d) Migration / compat — operator decisions LOCKED 2026-12-08
 
-- **Conflict with the small-model investment (decision required — the big one).** Removing injection reverses the mitigation for the measured small-model failure classes (T3/T4: never reading the inbox, looping on read/archive). Options: (a) remove injection for all agents and accept/measure the regression; (b) keep injection only for `small_model: true` registry entries and self-serve for strong models; (c) remove injection but make reading a single trivial tool call (e.g. a `read_inbox` tool that returns all pending messages, or `bx.sh read`-style one-shot) so the derail surface stays near zero. The spec says "no more injecting" flatly, but the operator should make this call with the ternary data in view.
-- **Vision attachments break.** Images reach the model because the CP scans pending mail at prompt-build time and attaches them as vision content (`visionTurnBlock` + `<!-- bizagent-vision -->` marker). With no injection there is no prompt-build scan. Needs a replacement (runtime-side attachment when the agent reads a mail with an `Attachments:` block, or a tool that returns attachments) or an accepted gap.
+- **Injection removal (RESOLVED — option a).** Remove injection for ALL agents and accept the measured small-model regression. No small-model carve-out, no one-call read tool.
+- **Vision attachments (RESOLVED — deal breaker, gated).** Vision attachments are a deal breaker: design and implement a replacement (runtime-side attachment when reading a mail with an `Attachments:` block, or an attachment-returning read tool) and DO NOT ship injection removal until the replacement works. `tests/test-vision-mail.sh` must stay green in the new world. This gates rollout step 4.
 - **"Treated as a prompt to be executed"** is already true today (inlined mail is model context); self-serve reading does not change the prompt-injection surface between agents, but it should be stated in templates so agents keep applying judgment to peer mail.
-- **Existing agents' prompts:** `.dispatch.md` regenerates from the template on every launch, so the standing text flips automatically; `agents/*/agent.md` files update only when regenerated from `templates/agent.md.template` (apply-template flow) — old copies keep describing injection until then, which is harmless but should be batch-refreshed at cutover.
+- **Existing agents' prompts:** `.dispatch.md` regenerates from the template on every launch, so the standing text flips automatically; `agents/*/agent.md` files update only when regenerated from `templates/agent.md.template` (apply-template flow) — batch-refresh at cutover.
 
 ## 5. Cross-cutting: control-plane dispatch & rendering
 
@@ -138,7 +138,7 @@ Filename parser replaces frontmatter parsing in mail.js/conversations.js/dispatc
 Launch/hold/loop-guard/quarantine logic, conversation threading heuristics, the console UI structure, registry/cli.json.
 
 ### (d) Migration
-Server-side files → **CP restart required** at cutover (production — schedule with the operator). Dual-format parsing window as in §1. The console's archive browsers keep rendering legacy archive files via the retained legacy parser.
+Server-side files → **CP restart required** at cutover (production — schedule with the operator; coordinate with the hub, the operator schedules that window). No dual-format window: cutover assumes empty mailboxes (§1d). The console's archive browsers keep rendering legacy archive files via the retained legacy parser (archive is read-only history).
 
 ## 6. Cross-cutting: scripts (write-message.sh, bx.sh, defer.sh, form-answer.sh)
 
@@ -146,7 +146,7 @@ Server-side files → **CP restart required** at cutover (production — schedul
 `write-message.sh` (frontmatter writer, 15-min body-file guard, reserved-body funnel), `bx.sh` (inbox/read/archive/reply/session/path front door), `defer.sh` (writes `kind: defer-wake` mail), `form-answer.sh` (claims `.bizagent/forms/<id>.json`, writes `form-response:` mail).
 
 ### (b) Changes
-`write-message.sh` → replaced by the new three-parameter send script (§3); `bx.sh path` → superseded by the `directory_path` tool (kept as alias); `bx.sh read/archive` → simplified or retired once agents read inboxes directly (feature 4) — archive may become part of a read flow or stay as the one remaining script; `defer.sh` and `form-answer.sh` must emit the new format (their `kind:`/routing metadata needs the §1 decision outcome).
+`write-message.sh` → replaced by the new send script (§3); `bx.sh path` → superseded by the `directory_path` tool (kept as alias); `bx.sh read/archive` → simplified or retired once agents read inboxes directly (feature 4) — archive may become part of a read flow or stay as the one remaining script; `defer.sh` writes deferred-directory files instead of defer-wake mail (v2) and `form-answer.sh` keeps its response-mail path while form REQUESTS move off the mail path entirely (own channel, §1d).
 
 ### (c) Stays
 Exit-code conventions, slug validation, tolerant matching habits (they informed the v2 verbs), the install-approval and journal-search scripts (untouched by this rework).
@@ -166,7 +166,7 @@ All of these are rewritten to the new worldview: inbox path (or tool call) inste
 Scope/limits/journal/sitemap/consult/defer/form sections (they are policy, not mechanics); the per-launch regeneration mechanism (`ensureDispatchPrompt`) which makes template flips take effect without CP restarts.
 
 ### (d) Migration
-Templates flip at cutover; `.dispatch.md` follows on next launch per agent; `agent.md` files need a regeneration pass (apply-template) — schedule it; hub runtime prompt regenerates on CP restart. Old-format mail still in inboxes at flip time is read by agents expecting the new format — the dual-format window should include a one-line "legacy mail may have a frontmatter header; ignore it" note in templates, or inboxes should be drained before flip.
+Templates flip at cutover; `.dispatch.md` follows on next launch per agent; `agent.md` files need a regeneration pass (apply-template) — schedule it; hub runtime prompt regenerates on CP restart. No legacy-mail note needed: cutover assumes empty mailboxes (§1d).
 
 ## 8. Cross-cutting: session memory
 
@@ -188,7 +188,7 @@ None beyond the tool enum decision in §2.
 `test-router.sh` (frontmatter routing/quarantine), `test-bx.sh` (all subcommands + error paths), `test-dispatch.sh` (turn-prompt build, small-model cap), `test-templates.sh`, `test-control-plane.sh` (huge mixed suite incl. mail rendering), `test-form-routing.sh`, `test-rooms.sh`, `test-defer.sh`, `test-vision-mail.sh`, `test-conversation-binding.sh`, `test-crash-resilience.sh`, `test-sandbox-v2.sh` (sandbox only).
 
 ### (b) Changes
-Every mail-format assertion (frontmatter fields, subjectSlug filenames) needs new-format equivalents; new tests for: filename parser (timestamp/from/to, collision suffix), send script (three params, filename generation, validation), `directory_path` tool (enum, slug validation, one-path output), self-serve turn prompt (no inlined mail, inbox path present), dual-format router window, and migration of legacy in-flight mail.
+Every mail-format assertion (frontmatter fields, subjectSlug filenames) needs new-format equivalents; new tests for: filename parser (timestamp/from/to, collision bump), send script (params, filename generation, validation, stale-body-file guard), `directory_path` tool (enum, slug validation, one-path output), self-serve turn prompt (no inlined mail, inbox path present), deferred-directory poller, form-request channel, and legacy-mode parity with the flag off (`tests/test-mail-v2.sh`, added with step 1).
 
 ### (c) Stays
 The suite structure and the documented baseline policy; sandbox v2 tests stay sandbox-scoped.
@@ -196,19 +196,18 @@ The suite structure and the documented baseline policy; sandbox v2 tests stay sa
 ### (d) Migration
 Tests land with each feature behind the cutover flag so the suite stays green in both modes during the transition.
 
-## 10. Rollout sketch and open decisions
+## 10. Rollout sketch and locked decisions
+
+**Operator decisions — ALL LOCKED 2026-12-08 (hub mail relaying the operator's answers):**
+- §1: No defer-wake message kind — deferred mail lives in a `deferred/` directory, the filename carries the future send timestamp, the CP poller moves due files into the right inbox. One hub-wide outbox for the entire hub (no per-agent outboxes); the filename carries from/to and the send script just writes there. Form requests are not messages — no form-request kind; forms are separated from the mail path entirely while staying working. Filenames use plain Unix epoch-ms. Cutover assumes all mailboxes are empty: no in-flight mail, so the dual-format/legacy-parser window is dropped from the migration sections.
+- §2: The proposed kind enum is approved as written: `inbox`, `outbox`, `archive`, `journal`, `docs`, `project`, `logs`, `session`, `root`.
+- §3: The single hub-wide outbox supersedes the sender-outbox-vs-direct-to-inbox framing. The 15-minute body-file staleness guard is kept in the new send script.
+- §4: Remove injection for ALL agents and accept the measured small-model regression (option a). Vision attachments are a deal breaker — a replacement (runtime-side attachment when reading a mail with an Attachments block, or an attachment-returning read tool) must be designed, implemented, and verified (`test-vision-mail.sh` green) BEFORE injection removal ships.
+- Operational: CP restart window for the server-side cutover — coordinate with the hub; the operator schedules that window.
 
 **Suggested sequencing (each step independently revertible):**
-1. Filename/format module + dual-format router + new send script (features 1+3, option B) behind a settings flag; CP-internal writers migrate.
+1. Filename/format module + new send script + single hub-wide outbox + deferred directory, behind a settings flag (`registry.settings.mail_v2`); CP-internal writers migrate. **Status: IMPLEMENTED (2026-12-08)** — `control-plane/lib/mail-format.js`, v2 branches in `mail.js`/`conversations.js`/`forms.js`/`hub-memory.js`/`hub-turn-safety.js`/`dispatcher.js`, `scripts/send-message.sh` + `scripts/request-form.sh`, `defer.sh` v2 poller backend; `tests/test-mail-v2.sh` green; full suite green with the flag off (46/3 = documented baseline). Not yet enabled on the live hub — activation is a CP-restart-window decision.
 2. `directory_path` tool (feature 2) — additive, ships anytime.
 3. Templates/prompts flip to the new script + tool (features 2+3 adoption).
-4. Inbox self-serve (feature 4) — last, gated on the operator's small-model decision; possibly small_model agents keep injection.
-5. Drain legacy mail, remove the legacy parser branch, retire `write-message.sh`/`bx.sh path`.
-
-**Operator decisions required before implementation:**
-- §1: homes for `kind` / `room` / `requesting_agent` / `conversation_id` once frontmatter is gone (filename segments vs subject prefixes vs transition-only frontmatter).
-- §1: timestamp format (epoch-ms vs human-readable) and collision-suffix encoding.
-- §3: send destination — sender-outbox + router (recommended) vs direct-to-recipient-inbox (v2-style, loses router services).
-- §4: injection removal vs small-model carve-out vs one-call read tool, given the ternary i1–i8 data.
-- §2: final `directory_path` kind enum.
-- Operational: CP restart window for the server-side cutover; agent.md regeneration pass; legacy inbox drain timing.
+4. Inbox self-serve (feature 4, option a) — LAST, gated on the vision-attachment replacement (§4d); injection removal does not ship until that replacement works and `test-vision-mail.sh` is green.
+5. Drain/retire: remove the legacy parser branches, retire `write-message.sh`/`bx.sh path` (empty-mailbox cutover; archive stays legacy read-only).

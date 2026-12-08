@@ -15,6 +15,17 @@ const {
 const { logEvent, appendLog } = require('./log');
 const { newFormId, parseFormRequestMessage } = require('./forms');
 const {
+  buildMailBody,
+  buildMailFilename,
+  deliverDueDeferredMail,
+  lookupMailConversationId,
+  mailV2Enabled,
+  parseMailBody,
+  parseMailFilename,
+  recordMailConversationId,
+  writeMailFile,
+} = require('./mail-format');
+const {
   ALL_ROOM_KINDS,
   ROOM_BROADCAST_KINDS,
   ROOM_CHAIR_KINDS,
@@ -48,6 +59,9 @@ function safeInboxFor(hub, slug) {
 }
 
 function outboxes(hub) {
+  // v2: one hub-wide outbox for the entire hub (operator decision 2026-12-08);
+  // per-agent outboxes are not scanned.
+  if (mailV2Enabled(hub)) return [path.join(hub, 'outbox')];
   const boxes = [path.join(hub, 'outbox')];
   const agentsDir = path.join(hub, 'agents');
   if (fs.existsSync(agentsDir)) {
@@ -430,7 +444,228 @@ function handleFormRequestOutbox(hub, { file, text, from }) {
   return true;
 }
 
+// --- v2 mail (filename-is-the-envelope) --------------------------------------
+// Operator decisions 2026-12-08: single hub-wide outbox, epoch-ms filenames,
+// no frontmatter, deferred directory instead of defer-wake mail, form requests
+// on their own channel. Activated by registry settings.mail_v2 === true.
+
+/**
+ * Resolve the conversation id for a v2 mail and record it in the sidecar map.
+ * Mirrors the pointer-alert half of maybeStampUserConversationId (v2 mail has
+ * no frontmatter to stamp, so the resolved id lives in mail-cids.json).
+ */
+function resolveMailConversationV2(hub, mail, base) {
+  const resolved = resolveConversationForMail(hub, mail);
+  const cid = resolved.conversationId || '';
+  if (cid) recordMailConversationId(hub, base, cid);
+  if (resolved.pointerConversationId) {
+    try {
+      recordCrossChatAlert(hub, resolved.pointerConversationId, mail.from || 'hub', mail.subject || 'report', {
+        kind: 'pointer',
+        destination_conversation_id: cid,
+      });
+      logEvent(hub, {
+        event: 'cross_chat_pointer',
+        conversation_id: resolved.pointerConversationId,
+        destination_conversation_id: cid,
+        from: mail.from || '',
+        file: base,
+      });
+    } catch (_err) { /* non-fatal */ }
+  }
+  return cid;
+}
+
+function hasIdenticalMessageV2(outboxDir, from, to, body) {
+  const want = normalizeBodyForDedupe(body);
+  for (const f of markdownFiles(outboxDir)) {
+    const parsed = parseMailFilename(path.basename(f));
+    if (!parsed || parsed.from !== from || parsed.to !== to) continue;
+    let text = '';
+    try {
+      text = fs.readFileSync(f, 'utf8');
+    } catch (_err) {
+      continue;
+    }
+    if (normalizeBodyForDedupe(parseMailBody(text).body) === want) return f;
+  }
+  return null;
+}
+
+/**
+ * v2 room mail: `<ts>--<from>--room--<roomId>--<kind>.md`. Same kind routing
+ * as the legacy handleRoomOutbox; delivered copies are v2 files addressed to
+ * each participant, with the room conversation id recorded in the sidecar.
+ */
+function handleRoomOutboxV2(hub, { file, parsed, subject, body }) {
+  const { from, roomId, roomKind: kind } = parsed;
+  const found = getRoom(hub, roomId);
+  if (!found) {
+    quarantineOutboxFile(hub, file, 'room:unknown-room');
+    return { handled: true, delivered: 0 };
+  }
+  const { conv, room } = found;
+  if (room.status === 'closed') {
+    quarantineOutboxFile(hub, file, 'room:closed');
+    return { handled: true, delivered: 0 };
+  }
+  if (!ALL_ROOM_KINDS.has(kind)) {
+    quarantineOutboxFile(hub, file, `room:unknown-kind:${kind || '(none)'}`);
+    return { handled: true, delivered: 0 };
+  }
+
+  const deliver = (toSlug) => {
+    const dest = safeInboxFor(hub, toSlug);
+    if (!dest) return false;
+    ensureDir(dest);
+    const written = writeMailFile(dest, {
+      timestampMs: parsed.timestampMs,
+      from,
+      to: toSlug,
+      subject,
+      body,
+    });
+    recordMailConversationId(hub, written.basename, conv.id);
+    return true;
+  };
+
+  let delivered = 0;
+  if (ROOM_BROADCAST_KINDS.has(kind)) {
+    const recipients = [...new Set([...room.participants, room.chair])].filter((p) => p !== from);
+    for (const p of recipients) {
+      if (deliver(p)) delivered += 1;
+    }
+  } else if (ROOM_CHAIR_KINDS.has(kind)) {
+    if (deliver(room.chair)) delivered += 1;
+  } else if (ROOM_HUB_KINDS.has(kind)) {
+    if (deliver('hub')) delivered += 1;
+  } else {
+    quarantineOutboxFile(hub, file, 'room:direct-kind-needs-recipient');
+  }
+
+  if (delivered > 0) fs.unlinkSync(file);
+  logEvent(hub, {
+    event: 'room_route',
+    kind,
+    room: conv.id,
+    from: from || '',
+    delivered,
+  });
+  return { handled: true, delivered };
+}
+
+function routeOutboxesV2(hub) {
+  let delivered = 0;
+  let warnings = 0;
+  let quarantined = 0;
+  const startTime = Date.now();
+  // Deferred mail poller: due files move from .bizagent/deferred/ into inboxes.
+  try {
+    delivered += deliverDueDeferredMail(hub);
+  } catch (_err) { /* never kill the tick */ }
+  // Form requests are not mail (operator decision): own channel, own poller.
+  try {
+    const forms = require('./forms');
+    const formResult = forms.processFormRequestFiles(hub);
+    delivered += formResult.handled;
+    quarantined += formResult.rejected;
+  } catch (_err) { /* never kill the tick */ }
+
+  const outbox = path.join(hub, 'outbox');
+  for (const file of markdownFiles(outbox)) {
+    const base = path.basename(file);
+    const parsed = parseMailFilename(base);
+    if (!parsed) {
+      quarantineOutboxFile(hub, file, 'unparseable-filename');
+      quarantined += 1;
+      warnings += 1;
+      continue;
+    }
+    let text = '';
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (_err) {
+      continue; // vanished mid-scan
+    }
+    const { subject, body } = parseMailBody(text);
+    const { from, to } = parsed;
+
+    // Multi-agent chat rooms (Tier 2), filename-encoded.
+    if (to === ROOM_RECIPIENT) {
+      const roomResult = handleRoomOutboxV2(hub, { file, parsed, subject, body });
+      if (roomResult.handled) {
+        delivered += roomResult.delivered;
+        continue;
+      }
+    }
+
+    // Only the hub may address the user inbox (single outbox: check the sender).
+    if (to === 'user' && from !== 'hub') {
+      warnings += 1;
+      logEvent(hub, { event: 'warn', type: 'user_recipient_from_non_hub', file: base });
+      continue;
+    }
+
+    const dest = safeInboxFor(hub, to);
+    if (dest) ensureDir(dest);
+    if (!dest || !fs.existsSync(dest)) {
+      warnings += 1;
+      logEvent(hub, { event: 'warn', type: 'unknown_recipient', to, file: base });
+      continue;
+    }
+
+    const isAgentToHub = to === 'hub' && from && from !== 'hub' && from !== 'user';
+    const isHubToAgent = from === 'hub' && to && to !== 'user' && to !== 'hub';
+
+    if (to === 'user') {
+      let cid = lookupMailConversationId(hub, base);
+      if (!cid) {
+        cid = resolveMailConversationV2(hub, { from, to, subject }, base);
+      }
+      const written = writeMailFile(dest, { timestampMs: parsed.timestampMs, from, to, subject, body });
+      fs.unlinkSync(file);
+      recordUserInboxDelivery(hub, written.file);
+      delivered += 1;
+      logEvent(hub, { event: 'route', file: base, to, duration_ms: Math.round((Date.now() - startTime) * 100) / 100 });
+      logEvent(hub, { event: 'routed', file: base, to });
+      continue;
+    }
+
+    if (isAgentToHub) {
+      let cid = lookupMailConversationId(hub, base);
+      if (!cid) cid = resolveMailConversationV2(hub, { from, to, subject }, base);
+      const written = writeMailFile(dest, { timestampMs: parsed.timestampMs, from, to, subject, body });
+      fs.unlinkSync(file);
+      if (cid) {
+        try { postAgentCompletionNotice(hub, cid, from); } catch (_err) { /* non-fatal */ }
+        logEvent(hub, { event: 'agent_completion_stamped', from, conversation_id: cid, file: base });
+      }
+      delivered += 1;
+      logEvent(hub, { event: 'route', file: base, to, duration_ms: Math.round((Date.now() - startTime) * 100) / 100 });
+      logEvent(hub, { event: 'routed', file: base, to });
+      continue;
+    }
+
+    const written = writeMailFile(dest, { timestampMs: parsed.timestampMs, from, to, subject, body });
+    fs.unlinkSync(file);
+    if (isHubToAgent) {
+      let stampId = lookupMailConversationId(hub, base) || getStampConversationId(hub) || '';
+      if (stampId) {
+        try {
+          recordPendingAgentWork(hub, to, stampId);
+          logEvent(hub, { event: 'pending_agent_work', to, conversation_id: stampId, file: base });
+        } catch (_err) { /* non-fatal */ }
+      }
+    }
+    delivered += 1;
+    logEvent(hub, { event: 'route', file: base, to, duration_ms: Math.round((Date.now() - startTime) * 100) / 100 });
+    logEvent(hub, { event: 'routed', file: base, to });
+  }
+  return { delivered, warnings, quarantined };
+}
+
 function routeOutboxes(hub) {
+  if (mailV2Enabled(hub)) return routeOutboxesV2(hub);
   let delivered = 0;
   let warnings = 0;
   let quarantined = 0;
@@ -623,9 +858,11 @@ function subjectSlug(subject) {
 }
 
 /**
- * Outbox directory for a sender slug. Hub root outbox for `hub`; else agents/<slug>/outbox.
+ * Outbox directory for a sender slug. v2: the single hub-wide outbox for
+ * everyone. Legacy: hub root outbox for `hub`; else agents/<slug>/outbox.
  */
 function outboxFor(hub, fromSlug) {
+  if (mailV2Enabled(hub)) return path.join(hub, 'outbox');
   if (fromSlug === 'hub') return path.join(hub, 'outbox');
   return path.join(hub, 'agents', fromSlug, 'outbox');
 }
@@ -683,6 +920,26 @@ function writeOutboxMessage(hub, opts = {}) {
     } catch (_err) {
       /* fall through to normal outbox */
     }
+  }
+
+  // v2 (filename-is-the-envelope): no frontmatter, single hub-wide outbox,
+  // epoch-ms filename. Forms and defers have their own channels — kind /
+  // requesting_agent are refused rather than silently dropped.
+  if (mailV2Enabled(hub)) {
+    const v2Kind = String(opts.kind || '').trim();
+    const v2RequestingAgent = opts.requestingAgent != null ? String(opts.requestingAgent).trim() : '';
+    if (v2Kind || v2RequestingAgent) {
+      throw new Error('writeOutboxMessage: kind/requesting_agent are not mail metadata under the v2 format (forms and defers have their own channels)');
+    }
+    const outbox = outboxFor(hub, from);
+    ensureDir(outbox);
+    const existing = hasIdenticalMessageV2(outbox, from, to, body);
+    if (existing) {
+      return { file: existing, basename: path.basename(existing), outbox };
+    }
+    const written = writeMailFile(outbox, { from, to, subject, body });
+    if (conversationId) recordMailConversationId(hub, written.basename, conversationId);
+    return { file: written.file, basename: written.basename, outbox };
   }
 
   // Frontmatter `date:` and the filename are operator-visible — host-local

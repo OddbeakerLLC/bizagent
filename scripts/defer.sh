@@ -17,6 +17,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_HUB="$(cd "$SCRIPT_DIR/.." && pwd)"
 HUB="${BIZAGENT_HUB:-$DEFAULT_HUB}"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 FIRE_SH="$SCRIPT_DIR/lib/defer-fire.sh"
 
 # shellcheck source=lib/log-ts.sh
@@ -155,6 +156,9 @@ PENDING_DIR="$HUB/.bizagent/defer/pending"
 FIRED_DIR="$HUB/.bizagent/defer/fired"
 CANCELLED_DIR="$HUB/.bizagent/defer/cancelled"
 LOCKS_DIR="$HUB/.bizagent/defer/locks"
+# v2 mail format: deferred mail lives here (future send timestamp in the
+# filename); the CP poller moves due files into the recipient's inbox.
+DEFERRED_DIR="$HUB/.bizagent/deferred"
 mkdir -p "$PENDING_DIR" "$FIRED_DIR" "$CANCELLED_DIR" "$LOCKS_DIR" "$HUB/logs"
 
 valid_slug() {
@@ -313,6 +317,14 @@ cancel_one() {
     fi
   fi
   stop_timer "$backend" "$ref" "$id"
+  # v2 (timer_backend "poller"): the wake mail file sits in .bizagent/deferred/
+  # until the CP poller delivers it — cancel must remove it too.
+  if [ "$backend" = "poller" ]; then
+    deferred_file="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("deferred_file","") or "")' "$json")"
+    if [ -n "$deferred_file" ] && [ -f "$DEFERRED_DIR/$deferred_file" ]; then
+      rm -f "$DEFERRED_DIR/$deferred_file"
+    fi
+  fi
   python3 - "$json" "$body" "$CANCELLED_DIR" "$id" <<'PY'
 import json, os, sys, shutil
 from datetime import datetime, timezone
@@ -437,6 +449,10 @@ for name in sorted(os.listdir(d)):
         print(f"fire\t{did}\tretry_error")
         continue
     if status != "pending":
+        continue
+    if meta.get("timer_backend") == "poller":
+        # v2: the CP poller owns delivery of .bizagent/deferred/ files —
+        # nothing to re-schedule; due files deliver on the next route tick.
         continue
     fire_at = meta.get("fire_at") or ""
     # parse ISO Z
@@ -613,6 +629,70 @@ print((datetime.now(timezone.utc) + timedelta(seconds=secs)).strftime("%Y-%m-%dT
 PY
 )"
 CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# --- v2 mail format: deferred directory, no timer, no defer-wake mail --------
+# The wake mail file is written into .bizagent/deferred/ with the future send
+# timestamp (epoch-ms) in the filename; the CP poller moves due files into the
+# recipient's inbox on the next route tick. No systemd/at/sleep backends.
+MAIL_V2="$(node -e "const m=require(process.argv[1]);process.stdout.write(m.mailV2Enabled(process.argv[2])?'1':'0')" \
+  "$ROOT/control-plane/lib/mail-format.js" "$HUB" 2>/dev/null || echo 0)"
+if [ "$MAIL_V2" = "1" ]; then
+  # Body-file freshness guard (shared-/tmp safety; same rule as send-message.sh).
+  if [ -n "$BODY_FILE" ]; then
+    max_age="${BIZAGENT_BODY_FILE_MAX_AGE_SECS:-900}"
+    case "$max_age" in (*[!0-9]*) max_age=900 ;; esac
+    mtime="$(stat -c %Y "$BODY_FILE" 2>/dev/null || stat -f %m "$BODY_FILE" 2>/dev/null || echo 0)"
+    now_s="$(date +%s)"
+    age=$((now_s - mtime))
+    if [ "$age" -gt "$max_age" ]; then
+      die "body file is ~$((age / 60)) min old (limit $((max_age / 60)) min) — write it fresh in this turn (host /tmp is shared across agents/sessions)"
+    fi
+  fi
+  mkdir -p "$DEFERRED_DIR"
+  DUE_MS="$(python3 -c "import time,sys; print(int(time.time()*1000)+int(sys.argv[1])*1000)" "$SECS")"
+  DEFERRED_FILE="${DUE_MS}--${FROM}--${TO}.md"
+  while [ -f "$DEFERRED_DIR/$DEFERRED_FILE" ]; do
+    DUE_MS=$((DUE_MS + 1))
+    DEFERRED_FILE="${DUE_MS}--${FROM}--${TO}.md"
+  done
+  printf '%s\n\n%s\n' "$SUBJECT" "$BODY" > "$DEFERRED_DIR/$DEFERRED_FILE"
+  if [ -n "$CID" ]; then
+    # Conversation threading without frontmatter: record the id in the CP's
+    # mail-cids sidecar, keyed by the (stable) mail basename.
+    node -e "const m=require(process.argv[1]);m.recordMailConversationId(process.argv[2],process.argv[3],process.argv[4])" \
+      "$ROOT/control-plane/lib/mail-format.js" "$HUB" "$DEFERRED_FILE" "$CID" >/dev/null 2>&1 || true
+  fi
+  python3 - "$PENDING_DIR/${DEFER_ID}.json" \
+    "$DEFER_ID" "$TO" "$FROM" "$SUBJECT" "$CREATED" "$FIRE_AT" "$SECS" \
+    "$CID" "$ONCE_KEY" "$DEFERRED_FILE" "$HUB" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+meta = {
+    "id": sys.argv[2],
+    "to": sys.argv[3],
+    "from": sys.argv[4],
+    "subject": sys.argv[5],
+    "created_at": sys.argv[6],
+    "fire_at": sys.argv[7],
+    "delay_seconds": int(sys.argv[8]),
+    "conversation_id": sys.argv[9] or None,
+    "once_key": sys.argv[10] or None,
+    "status": "pending",
+    "timer_backend": "poller",
+    "timer_ref": "",
+    "deferred_file": sys.argv[11],
+    "hub_root": sys.argv[12],
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(meta, f, indent=2, sort_keys=True)
+    f.write("\n")
+os.replace(tmp, path)
+PY
+  log "defer: scheduled id=$DEFER_ID to=$TO in=${SECS}s backend=poller deferred=$DEFERRED_FILE"
+  echo "scheduled id=$DEFER_ID to=$TO fire_at=$FIRE_AT backend=poller"
+  exit 0
+fi
 
 # Write body first
 printf '%s\n' "$BODY" > "$PENDING_DIR/${DEFER_ID}.body.md"

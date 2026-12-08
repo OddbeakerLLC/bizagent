@@ -2,6 +2,12 @@ const fs = require('fs');
 const path = require('path');
 const { appDir, ensureDir } = require('./config');
 const { logEvent, logLatency } = require('./log');
+const {
+  lookupMailConversationId,
+  mailSubjectFrom,
+  parseMailFilename,
+  recordMailConversationId,
+} = require('./mail-format');
 
 const MAX_RECENT_TURNS = 12;
 const MAX_SUMMARY_BULLETS = 16;
@@ -337,6 +343,28 @@ function parseTo(text) {
   return match ? match[1].trim() : '';
 }
 
+/**
+ * Format-aware { from, to, conversationId } for an inbox mail file.
+ * v2 (filename-is-the-envelope): from/to come from the filename and the
+ * conversation id from the route-time sidecar map; legacy: frontmatter.
+ */
+function mailMeta(hub, file, body) {
+  const name = path.basename(String(file || ''));
+  const v2 = parseMailFilename(name);
+  if (v2) {
+    return {
+      from: v2.from,
+      to: v2.to,
+      conversationId: hub ? lookupMailConversationId(hub, name) : '',
+    };
+  }
+  return {
+    from: parseFrom(body),
+    to: parseTo(body),
+    conversationId: parseConversationId(body),
+  };
+}
+
 function listArchiveInboxFiles(hub) {
   const archiveDir = path.join(hub, 'inbox', 'archive');
   try {
@@ -401,12 +429,16 @@ function lookupArchivedConversationId(hub, sender) {
     } catch (_err) {
       continue;
     }
-    const cid = parseConversationId(body);
+    const name = path.basename(file);
+    // v2 archive files: cid from the sidecar map, sender from the filename.
+    const v2 = parseMailFilename(name);
+    const cid = v2
+      ? lookupMailConversationId(hub, name)
+      : parseConversationId(body);
     if (!cid) continue;
-    const from = parseFrom(body).toLowerCase();
+    const from = (v2 ? v2.from : parseFrom(body)).toLowerCase();
     if (from === 'hub') continue; // hub mail exists in every conversation — never evidence
     if (!anyCid) anyCid = cid;
-    const name = path.basename(file);
     if (from === senderNorm || filenameMatchesSender(name, senderNorm)) {
       return cid;
     }
@@ -414,13 +446,20 @@ function lookupArchivedConversationId(hub, sender) {
   return anyCid;
 }
 
-function stampConversationId(file, cid) {
+function stampConversationId(hub, file, cid) {
   if (!file || !cid) return false;
   let body;
   try {
     body = fs.readFileSync(file, 'utf8');
   } catch (_err) {
     return false;
+  }
+  // v2 mail has no frontmatter — the sidecar map is the stamp.
+  const name = path.basename(file);
+  if (parseMailFilename(name)) {
+    if (lookupMailConversationId(hub, name)) return false;
+    recordMailConversationId(hub, name, cid);
+    return true;
   }
   if (parseConversationId(body)) return false;
   let next;
@@ -453,11 +492,12 @@ function recoverPendingConversationIds(hub) {
     } catch (_err) {
       continue;
     }
-    let cid = parseConversationId(body);
+    let cid = mailMeta(hub, file, body).conversationId;
     if (!cid) {
-      const sender = parseFrom(body) || inferSenderFromFilename(hub, path.basename(file));
+      const meta = mailMeta(hub, file, body);
+      const sender = meta.from || inferSenderFromFilename(hub, path.basename(file));
       cid = lookupArchivedConversationId(hub, sender);
-      if (cid && stampConversationId(file, cid)) {
+      if (cid && stampConversationId(hub, file, cid)) {
         logEvent(hub, {
           event: 'conversation_id_recovered',
           from: sender,
@@ -473,7 +513,8 @@ function recoverPendingConversationIds(hub) {
 }
 
 function isConsoleOperatorMail(file, body) {
-  const from = parseFrom(body).toLowerCase();
+  const meta = mailMeta(null, file, body);
+  const from = String(meta.from || '').toLowerCase();
   if (from === 'operator' || from === 'user') return true;
   return /operator-console-message/.test(path.basename(file || ''));
 }
@@ -498,10 +539,11 @@ function pickPendingConversationId(hub) {
     } catch (_err) {
       continue;
     }
+    const meta = mailMeta(hub, file, body);
     const resolved = conversations.resolveConversationForMail(hub, {
-      from: parseFrom(body),
-      to: parseTo(body),
-      conversationId: parseConversationId(body),
+      from: meta.from,
+      to: meta.to,
+      conversationId: meta.conversationId,
     });
     const cid = resolved.conversationId;
     if (!cid) continue;
@@ -532,7 +574,7 @@ function buildHubTurnPrompt(hub, opts) {
     } catch (_err) {
       body = `_unreadable: ${file}_`;
     }
-    const cid = parseConversationId(body);
+    const cid = mailMeta(hub, file, body).conversationId;
     if (cid) conversationIds.push(cid);
     return [
       `### ${path.basename(file)}`,
@@ -801,8 +843,8 @@ function buildAgentTurnPrompt(hub, slug) {
     } catch (_err) {
       body = `_unreadable: ${file}_`;
     }
-    const subj = String(body).match(/^subject:\s*(.+?)\s*$/m);
-    if (subj) subjects.push(subj[1].trim());
+    const subj = mailSubjectFrom(body, path.basename(file));
+    if (subj) subjects.push(subj);
     return [
       `### ${path.basename(file)}`,
       '',

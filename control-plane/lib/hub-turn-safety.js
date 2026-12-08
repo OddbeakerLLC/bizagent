@@ -23,6 +23,7 @@ const {
   supersedeLaunchAcks,
 } = require('./conversations');
 const { logEvent, logError, appendLog } = require('./log');
+const { lookupMailConversationId, parseMailFilename } = require('./mail-format');
 const { routeOutboxes, writeOutboxMessage } = require('./mail');
 const { clearThinking } = require('./thinking');
 const { readJsonState, writeJsonAtomic } = require('./atomic-state');
@@ -296,9 +297,15 @@ function pendingUserOutboxFor(hub, conversationId) {
   const outbox = path.join(hub, 'outbox');
   if (!fs.existsSync(outbox)) return false;
   for (const name of fs.readdirSync(outbox).filter((n) => n.endsWith('.md'))) {
+    // v2 (filename-is-the-envelope): to from the filename, cid from the
+    // route-time sidecar map; legacy: frontmatter.
+    const v2 = parseMailFilename(name);
     const text = fs.readFileSync(path.join(outbox, name), 'utf8');
-    if (frontmatterValue(text, 'to') !== 'user') continue;
-    const cid = frontmatterValue(text, 'conversation_id');
+    const to = v2 ? v2.to : frontmatterValue(text, 'to');
+    if (to !== 'user') continue;
+    const cid = v2
+      ? lookupMailConversationId(hub, name)
+      : frontmatterValue(text, 'conversation_id');
     if (!cid || cid === conversationId) return true;
   }
   return false;
