@@ -1275,7 +1275,14 @@ function findAgentCliPid(hub, slug) {
       continue;
     }
     if (!cmd.includes('src/index.js')) continue;
-    if (!cmd.includes(marker)) continue;
+    const at = cmd.indexOf(marker);
+    if (at === -1) continue;
+    // Turn files are `agent-<slug>-<epoch-ms>-<id>.md` (hub: `hub-<…>.md`) —
+    // the character right after the marker is always a digit. Requiring it
+    // stops a slug that is a prefix of another slug (e.g. `beakernet` vs
+    // `beakernet-hw`) from matching the other agent's turn file, which kept
+    // this agent's light on after its own turn had ended.
+    if (!/[0-9]/.test(cmd.charAt(at + marker.length))) continue;
     return entry;
   }
   return '';

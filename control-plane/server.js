@@ -2187,6 +2187,12 @@ function activeSlugKey(config) {
 
 // Tick counter for the periodic recovery sweep / preflight refresh cadence.
 let tickCount = 0;
+// Live-slug key as of the last board PUSH (not the last tick start). A light
+// that turns off BETWEEN ticks — turn ended while the hub went quiet — must
+// still push: the tick-start snapshot already reflects the drop, so comparing
+// before/after within one tick never sees it and the client keeps "running"
+// until some unrelated push happens to refresh the board.
+let lastPushedActiveKey = null;
 
 function runTick(config) {
   const start = Date.now();
@@ -2199,7 +2205,10 @@ function runTick(config) {
   } catch (_err) { /* disk trouble — the probe will flag it */ }
   // Snapshot live slugs so a lock drop / cli_exit between ticks pushes the
   // board (amber clears without a page refresh), not only hadWork ticks.
-  const activeBefore = activeSlugKey(config);
+  // Compared against lastPushedActiveKey (what clients actually hold), not
+  // against the end of this same tick — a drop between ticks is invisible to
+  // a before/after-within-tick diff.
+  const activeKeyNow = activeSlugKey(config);
   // Safe mode (health emergency, 2026-11-01 operator request): keep the
   // control plane and the hub PTL alive — only product-agent dispatches are
   // suspended (the dispatcher checks the safe-mode flag itself). Mail routing,
@@ -2244,7 +2253,7 @@ function runTick(config) {
   // Also covers EXIT-hook child process that mutated conv JSON without broadcast.
   const stampPushed = pushConversationsChangedOnDisk(config);
 
-  const activeChanged = activeBefore !== activeSlugKey(config);
+  const activeChanged = activeKeyNow !== lastPushedActiveKey;
   const hadWork =
     (routed.delivered || 0) > 0 ||
     (routed.quarantined || 0) > 0 ||
@@ -2267,8 +2276,10 @@ function runTick(config) {
       stamp_pushed: stampPushed,
       poll_seconds: config.pollSeconds,
     });
-    // Push agent board when lights or agents changed.
+    // Push agent board when lights or agents changed (vs the last PUSHED
+    // board — see lastPushedActiveKey above).
     pushState(config);
+    lastPushedActiveKey = activeSlugKey(config);
   }
 }
 

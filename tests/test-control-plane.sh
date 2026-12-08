@@ -622,6 +622,52 @@ grep -q "dispatchPendingAgents" "$SERVER" \
   || fail "server does not dispatch pending agents"
 grep -q "isAgentActive" "$SERVER" \
   || fail "server does not update agent active state"
+# 2026-12-08 status-light lifecycle fixes: (1) the tick board push compares the
+# live-slug key against the key as of the last PUSH (a light turning off
+# between ticks, with the hub otherwise quiet, must still push — the old
+# before/after-within-tick diff never saw it and the client kept "running");
+# (2) findAgentCliPid requires a digit after the slug marker so a slug that is
+# a prefix of another slug (beakernet vs beakernet-hw) cannot match the other
+# agent's turn file and keep its own light on after its turn ended.
+grep -q "lastPushedActiveKey" "$SERVER" \
+  || fail "server does not compare board pushes against the last-pushed active key"
+grep -q "charAt(at + marker.length)" "$ROOT/control-plane/lib/dispatcher.js" \
+  || fail "findAgentCliPid does not disambiguate prefix-slug turn markers"
+node - "$ROOT" <<'NODE' || fail "agent status-light lifecycle behavioral harness failed"
+const { spawn } = require('child_process');
+const path = require('path');
+const root = process.argv[2];
+const { findAgentCliPid } = require(path.join(root, 'control-plane/lib/dispatcher'));
+// Unique-per-run slugs so neither a concurrent real hub turn on this host nor
+// a leaked child from a previous run can flake the /proc scan; the pair keeps
+// the prefix collision ('zzfixa<N>' is a prefix of 'zzfixa<N>-b').
+const run = process.pid;
+const markerArgs = (slug, id) => [
+  'src/index.js', '-f', `/tmp/turns/agent-${slug}-${id}-feed01.md`,
+];
+// Spawn the COLLIDING slug first: /proc scans return the lowest pid first, so
+// the pre-fix `cmd.includes(marker)` behavior would deterministically return
+// childB for slug 'zzfixa<N>' (its turn file contains `agent-zzfixa<N>-` inside
+// `agent-zzfixa<N>-b-…`). The digit guard must skip it and find childA.
+const childB = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000);', ...markerArgs(`zzfixa${run}-b`, '1730000000002')], { stdio: 'ignore' });
+const childA = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000);', ...markerArgs(`zzfixa${run}`, '1730000000001')], { stdio: 'ignore' });
+// /proc visibility can lag under suite load — poll until both children are
+// discoverable (or a 5 s deadline), THEN assert the disambiguation.
+const deadline = Date.now() + 5000;
+function finish(err) {
+  try { childA.kill('SIGKILL'); } catch (_) {}
+  try { childB.kill('SIGKILL'); } catch (_) {}
+  if (err) { console.error(err.message); process.exit(1); }
+  process.exit(0);
+}
+(function attempt() {
+  const a = findAgentCliPid('/tmp', `zzfixa${run}`);
+  const b = findAgentCliPid('/tmp', `zzfixa${run}-b`);
+  if (a === String(childA.pid) && b === String(childB.pid)) return finish(null);
+  if (Date.now() < deadline && childA.exitCode === null && childB.exitCode === null) return setTimeout(attempt, 100);
+  finish(new Error(`own turns not found: zzfixa${run}=${a} want ${childA.pid}; zzfixa${run}-b=${b} want ${childB.pid}`));
+})();
+NODE
 ! grep -q "/api/activity" "$SERVER" \
   || fail "server still exposes the removed UI activity endpoint"
 grep -q "fixed-composer" "$ROOT/control-plane/public/index.html" \
