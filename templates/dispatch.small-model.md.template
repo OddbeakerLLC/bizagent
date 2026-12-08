@@ -33,6 +33,7 @@ You are the '{{slug}}' agent. You have no memory of prior launches — this turn
 
 ## Shell
 - Run shell commands with your shell tool, from the hub root (the directory containing `scripts/` and `agents/`) unless the mail says otherwise. Project paths above are relative to the hub root.
+- File tools (write_file, read_file) need ABSOLUTE paths — a relative path resolves against the hub root, not your project.
 
 ## If blocked
 Reply to hub (from {{slug}}) stating exactly what is missing or failing, then stop.
