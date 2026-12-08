@@ -58,10 +58,23 @@ function extractReasoning(msg, provider) {
   return null;
 }
 
-const MAX_ITERATIONS = Math.min(
-  Math.max(Number(process.env.BIZAGENT_AGENT_MAX_ITERATIONS || 100), 5),
-  120,
-);
+function envInt(name, dflt) {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) ? Math.floor(n) : dflt;
+}
+
+// Iteration cap (tool-loop backstop). Default 100; operators raise it with
+// BIZAGENT_AGENT_MAX_ITERATIONS. The hard ceiling keeps a runaway env value
+// from disabling the backstop entirely; tune it past 120 (no code edit) with
+// BIZAGENT_AGENT_MAX_ITERATIONS_CEILING (default 120). The loop guard
+// (nudge/stop) remains the runaway backstop regardless of the cap.
+function maxIterations() {
+  return Math.min(
+    Math.max(envInt("BIZAGENT_AGENT_MAX_ITERATIONS", 100), 5),
+    Math.max(envInt("BIZAGENT_AGENT_MAX_ITERATIONS_CEILING", 120), 5),
+  );
+}
+const MAX_ITERATIONS = maxIterations();
 
 // Loop guard (2026-10-25): agents occasionally degenerate into re-issuing the
 // byte-identical tool call until the iteration cap (observed 50+ identical
@@ -289,6 +302,7 @@ module.exports = {
   loopGuardThresholds,
   loopEscalationTemperature,
   periodicToolLoop,
+  maxIterations,
   LOOP_NUDGE_TEXT,
   LOOP_STRIDE_NUDGE_TEXT,
   LOOP_ESCALATE_TEXT,
@@ -711,7 +725,7 @@ if (require.main === module) {
           console.error('Warning: loop guard ended the tool loop — forcing a no-tools summary');
         } else {
           console.error(
-            `Warning: stopped after ${MAX_ITERATIONS} tool iterations (set BIZAGENT_AGENT_MAX_ITERATIONS to raise)`,
+            `Warning: stopped after ${MAX_ITERATIONS} tool iterations (set BIZAGENT_AGENT_MAX_ITERATIONS / BIZAGENT_AGENT_MAX_ITERATIONS_CEILING to raise)`,
           );
         }
         // One last chance for a text summary without tools. No explicit

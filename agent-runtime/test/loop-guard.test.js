@@ -5,6 +5,7 @@ const {
   loopGuardThresholds,
   loopEscalationTemperature,
   periodicToolLoop,
+  maxIterations,
   LOOP_NUDGE_TEXT,
   LOOP_STRIDE_NUDGE_TEXT,
   LOOP_ESCALATE_TEXT,
@@ -65,6 +66,55 @@ describe("loopGuardThresholds", () => {
       else delete process.env.BIZAGENT_AGENT_LOOP_NUDGE;
       if (savedStop != null) process.env.BIZAGENT_AGENT_LOOP_STOP = savedStop;
       else delete process.env.BIZAGENT_AGENT_LOOP_STOP;
+    }
+  });
+});
+
+describe("maxIterations (iteration cap + env-configurable ceiling)", () => {
+  const KEYS = ["BIZAGENT_AGENT_MAX_ITERATIONS", "BIZAGENT_AGENT_MAX_ITERATIONS_CEILING"];
+  const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
+  const restore = () => {
+    for (const k of KEYS) {
+      if (saved[k] != null) process.env[k] = saved[k];
+      else delete process.env[k];
+    }
+  };
+
+  it("defaults to 100 with the default 120 ceiling", () => {
+    try {
+      for (const k of KEYS) delete process.env[k];
+      assert.equal(maxIterations(), 100);
+    } finally {
+      restore();
+    }
+  });
+
+  it("honors BIZAGENT_AGENT_MAX_ITERATIONS up to the ceiling", () => {
+    try {
+      process.env.BIZAGENT_AGENT_MAX_ITERATIONS = "200";
+      delete process.env.BIZAGENT_AGENT_MAX_ITERATIONS_CEILING;
+      assert.equal(maxIterations(), 120, "200 is silently truncated at the default 120 ceiling");
+      process.env.BIZAGENT_AGENT_MAX_ITERATIONS_CEILING = "200";
+      assert.equal(maxIterations(), 200, "ceiling env raises the clamp without code edits");
+    } finally {
+      restore();
+    }
+  });
+
+  it("keeps the floor (5) and tolerates garbage env values", () => {
+    try {
+      process.env.BIZAGENT_AGENT_MAX_ITERATIONS = "2";
+      delete process.env.BIZAGENT_AGENT_MAX_ITERATIONS_CEILING;
+      assert.equal(maxIterations(), 5);
+      process.env.BIZAGENT_AGENT_MAX_ITERATIONS = "bogus";
+      assert.equal(maxIterations(), 100);
+      process.env.BIZAGENT_AGENT_MAX_ITERATIONS_CEILING = "bogus";
+      assert.equal(maxIterations(), 100);
+      process.env.BIZAGENT_AGENT_MAX_ITERATIONS = "300";
+      process.env.BIZAGENT_AGENT_MAX_ITERATIONS_CEILING = "not-a-number";
+      assert.equal(maxIterations(), 120, "garbage ceiling falls back to the 120 default");
+    } finally {
+      restore();
     }
   });
 });

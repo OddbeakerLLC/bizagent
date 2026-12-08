@@ -122,5 +122,17 @@ grep -q 'periodic tool-call cycle detected' "$SCRIPT_DIR/../agent-runtime/src/in
   || fail "runtime missing stride-cycle nudge line"
 grep -q 'BIZAGENT_AGENT_LOOP_ESCALATION_TEMP' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
   || fail "runtime missing escalation temperature knob"
+# Iteration cap: env-configurable hard ceiling (2026-12-08 — the fixed 120
+# clamp silently truncated BIZAGENT_AGENT_MAX_ITERATIONS=200 down to 120).
+grep -q 'BIZAGENT_AGENT_MAX_ITERATIONS_CEILING' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
+  || fail "runtime missing BIZAGENT_AGENT_MAX_ITERATIONS_CEILING"
+grep -q 'BIZAGENT_AGENT_MAX_ITERATIONS_CEILING' "$SCRIPT_DIR/../.bizagent/env.example" \
+  || fail "env.example missing BIZAGENT_AGENT_MAX_ITERATIONS_CEILING"
+# Dispatcher wrapper: stderr pump must be an owned FIFO pump (bounded life),
+# not a procsub that lingers forever when a turn-spawned orphan holds the pipe.
+grep -q 'mkfifo "$errfifo"' "$SCRIPT_DIR/../control-plane/lib/dispatcher.js" \
+  || fail "dispatcher wrapper missing FIFO stderr pump"
+grep -q '2> >(' "$SCRIPT_DIR/../control-plane/lib/dispatcher.js" \
+  && fail "dispatcher wrapper still uses a procsub stderr pump"
 
 echo "OK: loop-guard"
