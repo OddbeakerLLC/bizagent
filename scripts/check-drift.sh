@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # check-drift.sh — live hub vs public repo drift report (read-only, non-fatal).
 #
 # The live hub is deploy-only for framework code: control-plane/, templates/,
@@ -9,7 +10,7 @@
 # Usage: scripts/check-drift.sh [--hub <hub-root>] [--public <public-clone>] [--strict]
 #   --hub      hub root to audit (default: this script's repo root)
 #   --public   local clone of the public repo to diff against (default:
-#              $BIZAGENT_PUBLIC_CLONE, else autodetect ../bizagent sibling
+#              $BIZAGENT_PUBLIC_CLONE, else autodetect ../dev/bizagent sibling
 #              with a github.com/OddbeakerLLC/bizagent origin)
 #   --strict   exit 1 when drift is found (default: always exit 0 — report only)
 #
@@ -70,7 +71,8 @@ report=""
 diff_count=0; only_live=0; only_pub=0
 for p in $paths; do
   [ -e "$HUB/$p" ] || [ -e "$PUBLIC/$p" ] || continue
-  out=$(diff -rq "$HUB/$p" "$PUBLIC/$p" 2>/dev/null | grep -v -e 'node_modules' -e '\.log
+  out=$(diff -rq "$HUB/$p" "$PUBLIC/$p" 2>/dev/null \
+    | grep -v -e 'node_modules' -e '\.log
   [ -z "$out" ] && continue
   report="$report
 ## $p
@@ -134,7 +136,7 @@ fi
 echo "check-drift: DRIFT FOUND — $diff_count differing, $only_live live-only, $only_pub public-only entries. Full report: logs/drift-report.txt"
 [ "$STRICT" = "1" ] && exit 1
 exit 0
- -e '/publish-check.patterns
+ -e ': publish-check\.patterns
   [ -z "$out" ] && continue
   report="$report
 ## $p
