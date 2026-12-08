@@ -403,8 +403,14 @@ function openLogsStream() {
   endLogsCatchup();
   logsCatchup = true; // fresh stream: the pane starts empty (no backfill) and the first live burst snaps to the bottom
   if (!pane) return;
+  // Tail-on-select (2026-12-08): a specific file opens WITH the server's
+  // historical backfill — the last ~32 KB (INITIAL_BYTES) arrive on the first
+  // stream tick, then the stream continues live — the primary use case is
+  // reading the recent end of one log without waiting for live accumulation.
+  // 'All' stays live-only: the pane was just cleared and lines appear in
+  // arrival order from empty.
   const qs = logsFilter && logsFilter !== FILTER_ALL
-    ? `?filter=${encodeURIComponent(logsFilter)}&backfill=0`
+    ? `?filter=${encodeURIComponent(logsFilter)}`
     : '?filter=all&backfill=0';
   logsSource = new EventSource(`/api/logs/stream${qs}`);
   logsSource.onmessage = (ev) => {

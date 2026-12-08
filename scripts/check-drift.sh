@@ -80,8 +80,10 @@ $(printf '%s\n' "$out" | sed "s|$HUB|LIVE|g; s|$PUBLIC|PUB|g")"
   while IFS= read -r line; do
     case "$line" in
       "Files "*) diff_count=$((diff_count+1)) ;;
-      "Only in LIVE"*) only_live=$((only_live+1)) ;;
-      "Only in PUB"*) only_pub=$((only_pub+1)) ;;
+      # diff -rq prints raw paths; the LIVE/PUB rewrite happens only in the
+      # report text, so the counters must match the raw forms.
+      "Only in $HUB/"*) only_live=$((only_live+1)) ;;
+      "Only in $PUBLIC/"*) only_pub=$((only_pub+1)) ;;
     esac
   done <<< "$out"
 done

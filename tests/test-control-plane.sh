@@ -235,8 +235,15 @@ grep -q "LOGS_CATCHUP_QUIET_MS" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page missing the initial-backfill catch-up window"
 grep -q "pane.scrollTop = pane.scrollHeight" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page missing the backfill snap-to-bottom"
-grep -q "20261205-logs-live-only" "$ROOT/control-plane/public/logs.html" \
+grep -q "20261208-logs-tail-on-select" "$ROOT/control-plane/public/logs.html" \
   || fail "logs.html missing logs.js cache-bust"
+# Tail-on-select (2026-12-08): selecting a specific file opens the stream WITH
+# the server's historical backfill (last ~32 KB, then live); 'All' stays
+# live-only (backfill=0) — clear-then-stream from empty.
+grep -q "backfill=0" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page must keep the live-only (backfill=0) stream for the All view"
+grep -q 'encodeURIComponent(logsFilter)}`' "$ROOT/control-plane/public/logs.js" \
+  || fail "specific-file stream must request the tail backfill (no backfill=0 on the filter branch)"
 if command -v node >/dev/null 2>&1; then
   node --input-type=module - "$ROOT" <<'NODE' || fail "logs follow-tail behavioral harness failed"
 import path from 'node:path';
@@ -290,12 +297,13 @@ Object.defineProperty(els.logsFollow, 'checked', {
 });
 let intervals = [];
 let nextIntervalId = 1;
+const esUrls = []; // every EventSource URL the page opens, in order
 const sandbox = {
   console,
   setTimeout, clearTimeout,
   setInterval: (fn) => { intervals.push(fn); return nextIntervalId++; },
   clearInterval: (id) => { intervals[id - 1] = null; },
-  EventSource: class { constructor() {} close() {} },
+  EventSource: class { constructor(url) { esUrls.push(String(url)); } close() {} },
   fetch: () => Promise.resolve({ status: 200, json: async () => ({ agents: [] }) }),
   document: { getElementById: (id) => els[id] || null, createTextNode: (t) => new StubText(t), createElement: () => new StubEl() },
   window: { addEventListener: () => {} },
@@ -324,6 +332,18 @@ const pendingTimers = () => intervals.filter(Boolean).length;
 await Promise.resolve(); await Promise.resolve(); await new Promise((r) => setTimeout(r, 5));
 ok(api.logsCatchup === true, 'fresh stream arms the initial-backfill catch-up');
 ok(checked === true && api.logsFollow === true, 'boot starts with the follow box checked');
+
+// 1b. Tail-on-select (2026-12-08): 'All' opens live-only (backfill=0); a
+//     specific file reopens WITH the server backfill so the last ~32 KB tail
+//     arrives on the first tick; switching back to 'All' clears the pane and
+//     returns to the live-only stream.
+ok(/backfill=0/.test(esUrls[esUrls.length - 1]), 'boot (All) opens the live-only stream');
+api.setLogsFilter('someagent');
+ok(/filter=someagent$/.test(esUrls[esUrls.length - 1]) && !/backfill=0/.test(esUrls[esUrls.length - 1]),
+  'selecting a specific file reopens the stream with the tail backfill (no backfill=0)');
+api.setLogsFilter('all');
+ok(/filter=all&backfill=0/.test(esUrls[esUrls.length - 1]), "selecting 'All' returns to the live-only stream");
+ok(pane.textContent === '', "selecting 'All' clears the page before the live stream resumes");
 
 // 2. Pacing: interval = 350 / lineHeight; the sandbox falls back to 24px.
 const wantInterval = api.LOGS_LINE_TRAVEL_MS / 24;
@@ -5878,8 +5898,8 @@ grep -q 'logs_stream_tick_slow' "$ROOT/control-plane/lib/thinking-logs.js" \
   || fail "thinking-logs.js must log slow stream ticks"
 grep -q 'LOGS_STALL_WARN_MS' "$ROOT/control-plane/public/logs.js" \
   || fail "logs.js must detect client-side main-thread stalls"
-grep -q 'logs-live-only' "$ROOT/control-plane/public/logs.html" \
-  || fail "logs.html cache-bust missing for the live-only pass"
+grep -q '20261208-logs-tail-on-select' "$ROOT/control-plane/public/logs.html" \
+  || fail "logs.html cache-bust missing for the tail-on-select pass"
 # Functional: forced GC + a deliberate 2.2 s event-loop block must both be
 # captured end-to-end into a temp hub's structured.log (real logEvent path).
 node --expose-gc - "$ROOT" <<'NODE'
