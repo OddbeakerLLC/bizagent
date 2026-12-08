@@ -105,6 +105,18 @@ else
   echo "nightly: log-rotate.js missing — skip"
 fi
 
+# --- 0e. live-vs-public drift report (non-fatal) ---------------------------
+# The live hub is deploy-only for framework code (changes arrive via
+# scripts/upgrade.sh from the public repo). Report any divergence between the
+# live framework tree and public origin/main — as a report, never a failure.
+# Full details land in logs/drift-report.txt.
+if [ -f "$HUB/scripts/check-drift.sh" ]; then
+  bash "$HUB/scripts/check-drift.sh" --hub "$HUB" \
+    || echo "nightly: drift check errored (non-fatal, continuing)"
+else
+  echo "nightly: check-drift.sh missing — skip"
+fi
+
 # --- 1. route -------------------------------------------------------------
 "$HUB/scripts/router.sh"
 

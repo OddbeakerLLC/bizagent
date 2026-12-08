@@ -10,7 +10,7 @@ API keys, passwords, tokens — through a modal dialog in the console. The
 submitted values **never enter the chat history**, session memory, or logs.
 
 The dialect is DGen (the operator's markup language for modal dialogs), using
-the Jobe-device dialect as the base (`/home/bizagent/dev/jobeai/docs/DGEN-FORMS-SPEC.md`)
+the Jobe-device dialect as the base (`~/dev/jobeai/docs/DGEN-FORMS-SPEC.md`)
 plus one new field type: `[P:]` masked password.
 
 ## Flow

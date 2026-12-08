@@ -1,0 +1,27 @@
+# Publish guardrails CI — the public repo must never carry operator private
+# data. Same two layers the pre-push hook enforces locally (hooks/pre-push):
+# content markers (scripts/publish-check.sh) and forbidden operational paths
+# (scripts/check-forbidden-paths.sh). Runs on every push and PR so a leak
+# attempt is caught even when the local hook was never installed.
+name: publish-check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  privacy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Forbidden operational paths (HEAD tree)
+        run: bash scripts/check-forbidden-paths.sh HEAD
+
+      - name: Private/secret content scan (tracked tree)
+        run: bash scripts/publish-check.sh

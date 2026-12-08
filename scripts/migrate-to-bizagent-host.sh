@@ -5,7 +5,7 @@
 # Usage:
 #   scripts/migrate-to-bizagent-host.sh --dry-run
 #   scripts/migrate-to-bizagent-host.sh --apply
-#   scripts/migrate-to-bizagent-host.sh --apply --target tmanso@bizagent
+#   scripts/migrate-to-bizagent-host.sh --apply --target USER@HOST
 #
 # Projects: git clone/fetch on the target when a remote is known (avoids
 # node_modules and other bulky untracked trees). Rsync only for path-only
@@ -15,7 +15,7 @@
 set -euo pipefail
 
 HUB="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TARGET="${MIGRATE_TARGET:-tmanso@bizagent}"
+TARGET="${MIGRATE_TARGET:-}"
 TARGET_HUB_REL="bizagent"
 TARGET_DEV_REL="dev"
 DRY_RUN=1
@@ -30,7 +30,7 @@ Usage: migrate-to-bizagent-host.sh [--dry-run|--apply] [options]
 
   --dry-run              plan only (default)
   --apply                perform copy/clone + remote bootstrap
-  --target USER@HOST     default: tmanso@bizagent
+  --target USER@HOST     required (or set MIGRATE_TARGET); no default target is baked in
   --skip-projects        hub runtime only
   --no-bootstrap         skip remote npm/install-control-plane
   -h, --help             this help
@@ -62,6 +62,7 @@ command -v rsync >/dev/null || die "rsync required"
 command -v ssh >/dev/null || die "ssh required"
 command -v python3 >/dev/null || die "python3 required"
 [ -f "$HUB/registry.json" ] || die "no registry.json in $HUB"
+[ -n "$TARGET" ] || die "no migration target: pass --target USER@HOST or set MIGRATE_TARGET"
 
 RSYNC_FLAGS=(-az --human-readable --info=stats2,progress2)
 if [ "$DRY_RUN" -eq 1 ]; then

@@ -1,17 +1,27 @@
 #!/usr/bin/env bash
 # publish-check.sh — Guard the PUBLIC bizagent framework repo against leaking
-# any private/operational content. Wired as a pre-push hook (see below) and safe
-# to run by hand at any time. Exits non-zero and lists offenders if anything matches.
+# any private/operational content. Runs in two modes:
 #
-# Install the hook:  ln -sf ../../scripts/publish-check.sh .git/hooks/pre-push
+#   Manual / CI:   bash scripts/publish-check.sh
+#                  Scans the tracked working tree.
+#
+#   Pre-push:      bash scripts/publish-check.sh --pre-push [remote-name]
+#                  (ref lines on stdin; remote-name defaults to origin)
+#                  Scans every outgoing commit's full tree, so private content
+#                  committed earlier (but not yet pushed) is still caught.
+#                  hooks/pre-push pipes the ref lines through automatically.
+#
+# Exits non-zero and lists offenders if anything matches.
 #
 # The author-in-this-repo model should already keep operational data out; this is
 # the backstop that turns "nobody noticed" into a stop. It exists because the
 # operational hub was once pushed to a public repo and no check caught it.
 #
 # Patterns come in two layers:
-#   1. Generic markers below — private IP ranges, key material, session-id shapes.
-#      These are non-identifying and safe to ship in the public repo.
+#   1. Generic markers below — key/credential material only. Deliberately NOT
+#      private LAN IP ranges: RFC1918 addresses appear in docs/tests as generic
+#      examples (192.168.1.x, 10.0.0.x), so they would false-positive forever.
+#      Your REAL infrastructure IPs/hostnames belong in layer 2.
 #   2. Your own operator-specific markers — hostnames, domains, usernames, public
 #      IPs, project codenames. These MUST NOT live in this tracked file (that would
 #      leak the very strings we're guarding). Put them in a local, gitignored file:
@@ -20,8 +30,8 @@
 set -u
 cd "$(git rev-parse --show-toplevel)" 2>/dev/null || exit 2
 
-# Generic private / infra / credential markers — safe to publish (not operator-specific).
-PATTERNS='user_[a-z0-9]{12,}|192\.168\.|10\.[0-9]+\.[0-9]+\.|172\.(1[6-9]|2[0-9]|3[01])\.|id_rsa|BEGIN [A-Z ]*PRIVATE KEY'
+# Generic credential / key material — high signal, no known false positives.
+PATTERNS='BEGIN [A-Z ]*PRIVATE KEY|ssh-(rsa|ed25519) AAAA[ A-Za-z0-9+/]{20,}|sk-[A-Za-z0-9_-]{20,}|venice_[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|id_rsa'
 
 # Layer in operator-specific markers from the local, gitignored patterns file.
 LOCAL_PATTERNS="scripts/publish-check.patterns"
@@ -33,18 +43,45 @@ if [ -f "$LOCAL_PATTERNS" ]; then
   done < "$LOCAL_PATTERNS"
 fi
 
-# Scan tracked files only; never flag this script or the example (they hold pattern text).
-hits=$(git grep -nIE "$PATTERNS" -- . \
-  ':(exclude)scripts/publish-check.sh' \
-  ':(exclude)scripts/publish-check.patterns.example' 2>/dev/null)
+# Files that legitimately hold pattern text — never flag them.
+EXCLUDES=(-- ':(exclude)scripts/publish-check.sh' ':(exclude)scripts/publish-check.patterns.example' ':(exclude)tests/test-publish-guardrails.sh')
 
-if [ -n "$hits" ]; then
-  echo "✗ publish-check FAILED — private/operational content in the framework tree:" >&2
-  echo "$hits" >&2
+fail() {
+  echo "✗ publish-check FAILED — private/operational content headed for the public repo:" >&2
+  printf '%s\n' "$1" >&2
   echo "" >&2
   echo "Refusing to publish. Remove the above before pushing to the public repo." >&2
+  echo "(Operator-specific markers live in gitignored scripts/publish-check.patterns.)" >&2
   exit 1
+}
+
+mode=${1:-}
+remote_name=${2:-origin}
+hits_total=""
+
+if [ "$mode" = "--pre-push" ] && ! [ -t 0 ]; then
+  ZERO=0000000000000000000000000000000000000000
+  while read -r _local_ref local_sha _remote_ref remote_sha; do
+    [ "$local_sha" = "$ZERO" ] && continue          # branch deletion
+    if [ "$remote_sha" = "$ZERO" ]; then
+      range=$(git rev-list "$local_sha" --not --remotes="$remote_name" 2>/dev/null)
+    else
+      range=$(git rev-list "$remote_sha..$local_sha" 2>/dev/null)
+    fi
+    for commit in $range; do
+      c_hits=$(git grep -nIE "$PATTERNS" "$commit" "${EXCLUDES[@]}" 2>/dev/null)
+      [ -n "$c_hits" ] && hits_total="$hits_total
+commit $commit:
+$c_hits"
+    done
+  done
+else
+  hits_total=$(git grep -nIE "$PATTERNS" "${EXCLUDES[@]}" 2>/dev/null)
 fi
 
-echo "✓ publish-check passed — no private/operational markers in the tracked tree."
+if [ -n "$hits_total" ]; then
+  fail "$hits_total"
+fi
+
+echo "✓ publish-check passed — no private/operational markers in the scanned content."
 exit 0

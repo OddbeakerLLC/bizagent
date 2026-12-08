@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# test-publish-guardrails.sh — the public-repo privacy guardrails:
+#   scripts/publish-check.sh        (content scan: manual/CI + pre-push range mode)
+#   scripts/check-forbidden-paths.sh (forbidden operational paths in a tree)
+#   hooks/pre-push                   (wires both into git push for the public remote)
+#   scripts/check-drift.sh           (live-vs-public drift report, non-fatal)
+#   .github/workflows/publish-check.yml, .gitignore hardening, docs/NEVER-PUBLIC.md
+set -u
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+PASS=0; FAIL=0
+ok()   { PASS=$((PASS+1)); echo "ok: $1"; }
+bad()  { FAIL=$((FAIL+1)); echo "FAIL: $1"; }
+check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+
+# --- static: files exist and wire together -----------------------------------
+check "CI workflow exists and runs both scans" \
+  "grep -q 'publish-check.sh' .github/workflows/publish-check.yml && grep -q 'check-forbidden-paths.sh' .github/workflows/publish-check.yml"
+check "hooks/pre-push invokes check-forbidden-paths.sh" \
+  "grep -q 'check-forbidden-paths.sh' hooks/pre-push"
+check "hooks/pre-push invokes publish-check.sh in pre-push mode" \
+  "grep -q 'publish-check.sh\" --pre-push' hooks/pre-push"
+check "hooks/pre-push guards only the public remote" \
+  "grep -q 'github.com/OddbeakerLLC/bizagent' hooks/pre-push"
+check "publish-check excludes its own pattern-text files" \
+  "grep -q 'publish-check.patterns.example' scripts/publish-check.sh && grep -q 'test-publish-guardrails.sh' scripts/publish-check.sh"
+check "publish-check has credential markers" \
+  "grep -q 'BEGIN \[A-Z \]\*PRIVATE KEY' scripts/publish-check.sh"
+check "nightly wires the drift check non-fatally" \
+  "grep -q 'check-drift.sh' scripts/nightly.sh && grep -q 'non-fatal' scripts/nightly.sh"
+check ".gitignore ignores operator patterns file" \
+  "git check-ignore -q scripts/publish-check.patterns"
+check ".gitignore ignores env variants and runtime artifacts" \
+  "git check-ignore -q .env.production && git check-ignore -q x.pid && git check-ignore -q x.sock && git check-ignore -q x.session && git check-ignore -q secrets/k.txt"
+check ".gitignore ignores hub runtime scratch (serve/)" \
+  "git check-ignore -q serve/x"
+check "never-public doc exists and lists enforcement layers" \
+  "test -f docs/NEVER-PUBLIC.md && grep -q 'hooks/pre-push' docs/NEVER-PUBLIC.md && grep -q 'publish-check.yml' docs/NEVER-PUBLIC.md"
+check "no operator-identifying defaults in migrate script" \
+  "! grep -qE 'tmanso|sm00' scripts/migrate-to-bizagent-host.sh"
+check "migrate script requires an explicit target" \
+  "grep -q 'no migration target' scripts/migrate-to-bizagent-host.sh"
+check "no /home/bizagent paths in tracked docs" \
+  "! grep -rq '/home/bizagent' docs/"
+
+# --- functional: temp repo behavior ------------------------------------------
+ROOT=$(pwd)
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+git init -q "$TMP/repo" && cd "$TMP/repo"
+git config user.email t@example.com && git config user.name t
+mkdir -p scripts docs
+cp "$ROOT/scripts/publish-check.sh" scripts/
+cp "$ROOT/scripts/check-forbidden-paths.sh" scripts/
+cp "$ROOT/scripts/check-drift.sh" scripts/
+chmod +x scripts/publish-check.sh scripts/check-forbidden-paths.sh
+echo clean > README.md && git add -A && git commit -qm base
+
+# 1. clean tree passes
+bash scripts/publish-check.sh >/dev/null 2>&1 && ok "clean tree passes publish-check" || bad "clean tree passes publish-check"
+
+# 2. planted credential is caught (tree mode)
+echo 'token = sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456' > leak.txt
+git add leak.txt && git commit -qm leak
+bash scripts/publish-check.sh >/dev/null 2>&1 && bad "planted sk- token caught (tree)" || ok "planted sk- token caught (tree)"
+git reset -q --hard HEAD~1
+
+# 3. operator-specific local patterns file is honored
+echo 'myhost01' > scripts/publish-check.patterns
+echo 'endpoint: http://myhost01:8787' > cfg.md
+git add cfg.md && git commit -qm cfg
+bash scripts/publish-check.sh >/dev/null 2>&1 && bad "operator marker from local patterns file caught" || ok "operator marker from local patterns file caught"
+git reset -q --hard HEAD~1 && rm scripts/publish-check.patterns
+
+# 4. forbidden-path check on a tree
+mkdir -p .agent/journal company
+echo secret-journal > .agent/journal/2026-01-01.md
+echo company-data > company/x.md
+git add -A -f && git commit -qm ops
+bash scripts/check-forbidden-paths.sh HEAD >/dev/null 2>&1 && bad "forbidden paths caught in tree" || ok "forbidden paths caught in tree"
+git reset -q --hard HEAD~1
+bash scripts/check-forbidden-paths.sh HEAD >/dev/null 2>&1 && ok "clean tree passes forbidden-path check" || bad "clean tree passes forbidden-path check"
+
+# 5. pre-push range mode catches content committed earlier (not just tip)
+echo 'venice_ABCDEFGHIJK' > old-leak.md
+git add old-leak.md && git commit -qm oldleak
+ZERO=0000000000000000000000000000000000000000
+BASE=$(git rev-parse HEAD~1)
+TIP=$(git rev-parse HEAD)
+printf '%s %s refs/heads/main %s\n' "$ZERO" "$TIP" "$ZERO" | bash scripts/publish-check.sh --pre-push origin >/dev/null 2>&1 \
+  && bad "pre-push range scan catches older leaking commit" || ok "pre-push range scan catches older leaking commit"
+# a clean outgoing range passes
+git reset -q --hard "$BASE"
+echo more > README.md && git add README.md && git commit -qm tip
+TIP=$(git rev-parse HEAD)
+printf '%s %s refs/heads/main %s\n' "$BASE" "$TIP" "$BASE" | bash scripts/publish-check.sh --pre-push origin >/dev/null 2>&1 \
+  && ok "pre-push range scan passes when range is clean" || bad "pre-push range scan passes when range is clean"
+git reset -q --hard "$BASE"
+
+# 6. check-drift.sh: non-hub tree skips cleanly
+bash scripts/check-drift.sh --hub "$TMP/repo" >/dev/null 2>&1 && ok "check-drift skips non-hub tree (exit 0)" || bad "check-drift skips non-hub tree (exit 0)"
+
+echo "publish-guardrails: passed=$PASS failed=$FAIL"
+[ "$FAIL" -eq 0 ]

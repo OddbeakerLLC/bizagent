@@ -62,3 +62,21 @@ sitemap.md
 # Operator-specific leak markers for publish-check
 scripts/publish-check.patterns
 
+# Hub runtime scratch (never public)
+serve/
+
+# Hardened: env variants, secrets, runtime artifacts — nothing here is ever
+# public. Only .bizagent/env.example is tracked (template, no real values).
+.env.*
+*.pid
+*.sock
+*.sqlite
+*.sqlite3
+*.db
+*.session
+secrets/
+credentials*
+*.p12
+*.pfx
+*.jks
+

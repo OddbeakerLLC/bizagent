@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # pre-push guard: the public GitHub remote (OddbeakerLLC/bizagent) must never
 # receive operational data (registry, conversations, journals, company/,
-# knowledge-stack, prompts/turns). Local-instance tracking for the private
-# origin is unaffected.
+# knowledge-stack, prompts/turns) or private/secret content. Local-instance
+# tracking for the private origin is unaffected.
+#
+# Two layers, both enforced here:
+#   1. Forbidden PATHS per outgoing commit  -> scripts/check-forbidden-paths.sh
+#   2. Private/secret CONTENT per outgoing commit and in the tracked tree
+#      -> scripts/publish-check.sh (pre-push mode: ref lines on stdin)
 #
 # Activate with:  git config core.hooksPath hooks
 set -u
@@ -15,12 +20,15 @@ case "$remote_url" in
   *) exit 0 ;;  # only guard the public repo
 esac
 
-# Paths that must never appear in any commit pushed to the public repo.
-FORBIDDEN='^(registry\.json|registry\.json\.bak|backburner\.json|HEALTH-ALERT\.md|journal/|\.agent/journal/|company/|knowledge-stack/|\.bizagent/(conversations/|prompts/|hub-session\.md|profile\.json))'
+TOP="$(git rev-parse --show-toplevel)"
 ZERO=0000000000000000000000000000000000000000
 
+# Capture the ref lines once — both layers need them.
+stdin_lines=$(cat)
+
+# Layer 1: forbidden paths in every outgoing commit.
 offenders=""
-while read -r local_ref local_sha remote_ref remote_sha; do
+printf '%s\n' "$stdin_lines" | while read -r local_ref local_sha remote_ref remote_sha; do
   [ "$local_sha" = "$ZERO" ] && continue   # deletion, nothing to check
   if [ "$remote_sha" = "$ZERO" ]; then
     # New branch: check everything not already known to THIS remote.
@@ -29,26 +37,21 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   else
     range=$(git rev-list "$remote_sha..$local_sha")
   fi
-  [ -z "$range" ] && continue
   for commit in $range; do
-    files=$(git ls-tree -r --name-only "$commit" || true)
-    [ -z "$files" ] && continue
-    hits=$(
-      printf '%s\n' "$files" | grep -E "$FORBIDDEN"
-      printf '%s\n' "$files" | grep '^\.bizagent/' | grep -v '^\.bizagent/env\.example$'
-    )
-    [ -n "$hits" ] && offenders="$offenders$commit
-$hits
-"
+    bash "$TOP/scripts/check-forbidden-paths.sh" "$commit" || exit 1
   done
 done
+# `while` runs in a subshell; surface its verdict via the pipe status.
+layer1_status=${PIPESTATUS[1]:-0}
 
-if [ -n "$offenders" ]; then
+if [ "$layer1_status" -ne 0 ]; then
   echo "pre-push guard: REFUSING push to public repo ($remote_url)." >&2
-  echo "Operational data found in outgoing history:" >&2
-  echo "$offenders" >&2
-  echo "Push a filtered branch instead (see sitemap.md / journal 2026-10-19)." >&2
+  echo "Operational data found in outgoing history (see offending commit output above)." >&2
+  echo "Push a filtered branch instead (see docs/NEVER-PUBLIC.md)." >&2
   exit 1
 fi
 
-exit 0
+# Layer 2: private/secret content (same outgoing range + the tracked tree).
+printf '%s\n' "$stdin_lines" | bash "$TOP/scripts/publish-check.sh" --pre-push "$remote_name"
+
+exit $?
