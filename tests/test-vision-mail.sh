@@ -19,8 +19,12 @@ grep -q "conv-switching" "$ROOT/control-plane/public/styles.css" \
   || fail "styles.css missing conversation-switch animation"
 grep -q "prefers-reduced-motion" "$ROOT/control-plane/public/styles.css" \
   || fail "styles.css missing prefers-reduced-motion guard"
-grep -q "v=20260928-drawer-underline" "$ROOT/control-plane/public/index.html" \
-  || fail "index.html missing paste-vision cache-bust"
+# Cache-bust presence (the specific bust value is superseded routinely; the
+# invariant is that the vision UI's assets are cache-busted at all).
+grep -q "styles.css?v=" "$ROOT/control-plane/public/index.html" \
+  || fail "index.html missing styles.css cache-bust"
+grep -q "app.js?v=" "$ROOT/control-plane/public/index.html" \
+  || fail "index.html missing app.js cache-bust"
 
 # --- Runtime wiring: vision module used by the agent runtime ---
 grep -q "require('./vision')" "$ROOT/agent-runtime/src/index.js" \
@@ -144,6 +148,93 @@ assert(marked.length === 8, `expected 8 capped images, got ${marked.length}`);
 
 fs.rmSync(hub, { recursive: true, force: true });
 console.log("vision-mail: ok");
+NODE
+
+# --- Vision replacement (framework rework §4d): read-triggered attachment ---
+# When injection is removed, agents read their own inbox with read_file; the
+# runtime must attach images referenced by a mail's `Attachments:` block.
+grep -q "collectAttachmentImages" "$ROOT/agent-runtime/src/index.js" \
+  || fail "runtime index.js missing read-triggered attachment wiring"
+grep -q "attachmentPathsFromText" "$ROOT/agent-runtime/src/vision.js" \
+  || fail "runtime vision.js missing Attachments-block parser"
+grep -q "BIZAGENT_AGENT_VISION_READ_ATTACH" "$ROOT/agent-runtime/src/index.js" \
+  || fail "runtime index.js missing vision read-attach kill switch"
+
+node - "$ROOT" <<'NODE' || exit 1
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const vision = require(path.join(process.argv[2], "agent-runtime/src/vision"));
+
+function assert(cond, msg) {
+  if (!cond) { console.error("  FAIL: " + msg); process.exit(1); }
+}
+
+const PNG_1PX = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+const hub = fs.mkdtempSync(path.join(os.tmpdir(), "bizagent-vision-read-"));
+const up = (rel) => path.join(hub, rel);
+fs.mkdirSync(up(".bizagent/uploads/hub/2026-09-04-chat-abc123"), { recursive: true });
+fs.writeFileSync(up(".bizagent/uploads/hub/2026-09-04-chat-abc123/pasted.png"), PNG_1PX);
+fs.mkdirSync(up("company/uploads"), { recursive: true });
+fs.writeFileSync(up("company/uploads/shot.jpg"), PNG_1PX);
+
+// Same body shape the control plane writes (formatAttachmentsMarkdown).
+const mailBody = [
+  "What is in this screenshot? `.bizagent/uploads/hub/2026-09-04-chat-abc123/pasted.png` in prose must not count.",
+  "",
+  "Attachments:",
+  "- `.bizagent/uploads/hub/2026-09-04-chat-abc123/pasted.png` (pasted-20260904-181532.png)",
+  "- `company/uploads/shot.jpg` (shot.jpg)",
+  "- `.bizagent/uploads/hub/2026-09-04-chat-abc123/report.pdf` (report.pdf)",
+  "- `.bizagent/uploads/hub/2026-09-04-chat-abc123/missing.png` (missing.png)",
+  "- `../../etc/passwd` (evil.txt)",
+  "- `docs/not-an-upload.png` (outside.png)",
+  "",
+  "Thanks!",
+].join("\n");
+
+// Parser: scoped to the Attachments block (mirrors the CP-side parser).
+const claimed = vision.attachmentPathsFromText(mailBody);
+assert(claimed.length === 6, `expected 6 claimed paths, got ${claimed.length}`);
+assert(vision.attachmentPathsFromText("no attachments here").length === 0,
+  "prose without a block must yield no paths");
+
+// Collector: existing images under safe roots only; traversal/missing/non-image skipped.
+const rels = vision.collectAttachmentImages(mailBody, { hubRoot: hub });
+assert(rels.length === 2 && rels[0] === ".bizagent/uploads/hub/2026-09-04-chat-abc123/pasted.png" &&
+  rels[1] === "company/uploads/shot.jpg",
+  `unexpected collected paths: ${JSON.stringify(rels)}`);
+
+// Seen-set dedupe: paths already attached via the turn-prompt marker are skipped.
+const seen = new Set(["company/uploads/shot.jpg"]);
+const deduped = vision.collectAttachmentImages(mailBody, { hubRoot: hub, seen });
+assert(deduped.length === 1 && deduped[0] === ".bizagent/uploads/hub/2026-09-04-chat-abc123/pasted.png",
+  `seen-set dedupe failed: ${JSON.stringify(deduped)}`);
+
+// Budget: per-turn cap respected; 0 means attach nothing.
+assert(vision.collectAttachmentImages(mailBody, { hubRoot: hub, budget: 1 }).length === 1,
+  "budget=1 must cap at one image");
+assert(vision.collectAttachmentImages(mailBody, { hubRoot: hub, budget: 0 }).length === 0,
+  "budget=0 must attach nothing");
+
+// The collected paths load as image_url blocks (existing behavior reused;
+// loadVisionBlocks resolves against cwd, so chdir into the temp hub).
+const prevCwd = process.cwd();
+process.chdir(hub);
+try {
+  const blocks = vision.loadVisionBlocks(rels);
+  assert(blocks.length === 2, `expected 2 image blocks, got ${blocks.length}`);
+  assert(blocks[0].type === "image_url", "expected image_url block");
+} finally {
+  process.chdir(prevCwd);
+}
+
+fs.rmSync(hub, { recursive: true, force: true });
+console.log("vision-read-attach: ok");
 NODE
 
 (cd "$ROOT/agent-runtime" && npm test --silent >/dev/null) || fail "agent-runtime unit tests failed"

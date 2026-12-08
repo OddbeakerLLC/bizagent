@@ -8,6 +8,8 @@ const {
   loadVisionBlocks,
   looksImageRelated,
   parseVisionPaths,
+  attachmentPathsFromText,
+  collectAttachmentImages,
   MAX_IMAGES,
 } = require("../src/vision");
 const { sanitizeMessages } = require("../src/client");
@@ -158,5 +160,111 @@ describe("sanitizeMessages with vision content", () => {
     assert.equal(plain.content, "plain");
     const [obj] = sanitizeMessages([{ role: "user", content: { weird: "object" } }]);
     assert.equal(obj.content, '{"weird":"object"}');
+  });
+});
+
+// --- Read-triggered attachment (framework rework §4d replacement) ---
+
+describe("attachmentPathsFromText", () => {
+  const mail = [
+    "from: hub",
+    "subject: look",
+    "",
+    "Prose mentions `.bizagent/uploads/hub/x/inline.png` inline — must not count.",
+    "",
+    "Attachments:",
+    "- `.bizagent/uploads/hub/2026-09-04-chat-abc123/pasted.png` (pasted.png)",
+    "- `company/uploads/shot.jpg` (shot.jpg)",
+    "- `report.pdf` (report.pdf)",
+    "",
+    "Thanks!",
+  ].join("\n");
+
+  it("parses only the Attachments block", () => {
+    assert.deepEqual(attachmentPathsFromText(mail), [
+      ".bizagent/uploads/hub/2026-09-04-chat-abc123/pasted.png",
+      "company/uploads/shot.jpg",
+      "report.pdf",
+    ]);
+  });
+
+  it("returns [] without a block (prose paths never count)", () => {
+    assert.deepEqual(attachmentPathsFromText("no attachments here"), []);
+    assert.deepEqual(attachmentPathsFromText(""), []);
+  });
+
+  it("stops the block at the first non-list line", () => {
+    const text = ["Attachments:", "- `a.png` (a)", "Some trailing prose.", "- `b.png` (b)"].join("\n");
+    assert.deepEqual(attachmentPathsFromText(text), ["a.png"]);
+  });
+});
+
+describe("collectAttachmentImages", () => {
+  const PNG_1PX = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+
+  function mailWithAttachments(lines) {
+    return ["See these.", "", "Attachments:", ...lines, ""].join("\n");
+  }
+
+  it("collects existing images under safe roots, hub-relative", () => {
+    withTempDir((hub) => {
+      fs.mkdirSync(path.join(hub, ".bizagent/uploads/hub/2026-09-04-chat-abc123"), { recursive: true });
+      fs.writeFileSync(path.join(hub, ".bizagent/uploads/hub/2026-09-04-chat-abc123/pasted.png"), PNG_1PX);
+      fs.mkdirSync(path.join(hub, "company/uploads"), { recursive: true });
+      fs.writeFileSync(path.join(hub, "company/uploads/shot.jpg"), PNG_1PX);
+      const text = mailWithAttachments([
+        "- `.bizagent/uploads/hub/2026-09-04-chat-abc123/pasted.png` (pasted.png)",
+        "- `company/uploads/shot.jpg` (shot.jpg)",
+        "- `.bizagent/uploads/hub/2026-09-04-chat-abc123/report.pdf` (report.pdf)",
+        "- `.bizagent/uploads/hub/2026-09-04-chat-abc123/missing.png` (missing.png)",
+        "- `../../etc/passwd` (evil.txt)",
+        "- `docs/notes.png` (outside.png)",
+      ]);
+      const rels = collectAttachmentImages(text, { hubRoot: hub });
+      assert.deepEqual(rels, [
+        ".bizagent/uploads/hub/2026-09-04-chat-abc123/pasted.png",
+        "company/uploads/shot.jpg",
+      ]);
+    });
+  });
+
+  it("dedupes against the seen set (turn-prompt marker paths seeded)", () => {
+    withTempDir((hub) => {
+      fs.mkdirSync(path.join(hub, "company/uploads"), { recursive: true });
+      fs.writeFileSync(path.join(hub, "company/uploads/shot.jpg"), PNG_1PX);
+      const text = mailWithAttachments(["- `company/uploads/shot.jpg` (shot.jpg)"]);
+      const seen = new Set(["company/uploads/shot.jpg"]);
+      assert.deepEqual(collectAttachmentImages(text, { hubRoot: hub, seen }), []);
+    });
+  });
+
+  it("respects the budget (per-turn cap)", () => {
+    withTempDir((hub) => {
+      fs.mkdirSync(path.join(hub, "company/uploads"), { recursive: true });
+      const lines = [];
+      for (let i = 0; i < 5; i += 1) {
+        fs.writeFileSync(path.join(hub, `company/uploads/s${i}.png`), PNG_1PX);
+        lines.push(`- \`company/uploads/s${i}.png\` (s${i}.png)`);
+      }
+      const text = mailWithAttachments(lines);
+      assert.deepEqual(collectAttachmentImages(text, { hubRoot: hub, budget: 2 }).length, 2);
+      assert.deepEqual(collectAttachmentImages(text, { hubRoot: hub }).length, 5);
+      assert.deepEqual(collectAttachmentImages(text, { hubRoot: hub, budget: 0 }), []);
+    });
+  });
+
+  it("caps at MAX_IMAGES like the control plane", () => {
+    withTempDir((hub) => {
+      fs.mkdirSync(path.join(hub, "company/uploads"), { recursive: true });
+      const lines = [];
+      for (let i = 0; i < MAX_IMAGES + 4; i += 1) {
+        fs.writeFileSync(path.join(hub, `company/uploads/c${i}.png`), PNG_1PX);
+        lines.push(`- \`company/uploads/c${i}.png\` (c${i}.png)`);
+      }
+      assert.equal(collectAttachmentImages(mailWithAttachments(lines), { hubRoot: hub }).length, MAX_IMAGES);
+    });
   });
 });

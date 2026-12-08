@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-08
 - **Author:** bizagent (Agent BA), per hub dispatch
-- **Status:** APPROVED — operator decisions locked 2026-12-08 (hub mail); rollout step 1 implemented behind `registry.settings.mail_v2` (see §10). Steps 2–5 pending.
+- **Status:** APPROVED — operator decisions locked 2026-12-08 (hub mail); rollout step 1 implemented behind `registry.settings.mail_v2` (see §10). Step 2 (`directory_path` tool) and the §4d vision-attachment replacement implemented 2026-12-08. Steps 3–5 pending.
 - **Source spec:** operator-approved four-point rework (verbatim intent relayed by hub mail 2026-12-08).
 - **Guiding principle (operator):** to an agent, BizAgent should feel like a handful of tool calls — framework navigation trivial and automated. Scripts only where unavoidable (sending); everything else a tool call.
 
@@ -126,6 +126,24 @@
 - **"Treated as a prompt to be executed"** is already true today (inlined mail is model context); self-serve reading does not change the prompt-injection surface between agents, but it should be stated in templates so agents keep applying judgment to peer mail.
 - **Existing agents' prompts:** `.dispatch.md` regenerates from the template on every launch, so the standing text flips automatically; `agents/*/agent.md` files update only when regenerated from `templates/agent.md.template` (apply-template flow) — batch-refresh at cutover.
 
+### (e) Vision-attachment replacement — DESIGNED + IMPLEMENTED 2026-12-08 (runtime-side, read-triggered)
+
+**Chosen mechanism: runtime-side attachment when reading a mail with an `Attachments:` block** (the plan's first option — simplest reliable; no new tool, no read-tool API change). The injection path (§4a vision block + `<!-- bizagent-vision -->` marker) stays exactly as-is until step 4 flips; the new path is additive and both coexist harmlessly (a shared seen-set prevents double-attaching the same image when an agent re-reads mail that was already inlined).
+
+**How it works (implemented in `agent-runtime/src/vision.js` + `src/index.js`):**
+
+- When the agent's `read_file` tool returns a file whose text contains an `Attachments:` block, the runtime parses the block with `attachmentPathsFromText` — a byte-for-byte mirror of the control-plane parser (`hub-memory.attachmentPathsFromMailBody`), so only `- \`path\` (name)` lines inside that block count; prose that mentions a path never attaches anything.
+- `collectAttachmentImages` filters the claimed paths with the same policy as the CP's `collectVisionImages`/`assertAllowedAttachmentPath`: image extension only (png/jpg/jpeg/webp/gif), path must resolve inside the hub root and under an allowed root (`.bizagent/uploads/` or `company/`), file must exist on disk; `..`/absolute/escaping paths are silently skipped. Results are hub-relative forward-slash paths, deduped against a per-turn seen-set (seeded with the turn prompt's marker paths) and capped at 8 images per turn (same cap as the CP-side turn block).
+- The matched images are loaded with the existing `loadVisionBlocks` (base64 `image_url` data-URL blocks) and attached as ONE user message pushed right after that batch of tool results — text note ("N image attachment(s) from the file you just read are attached…") + image blocks. Tool messages stay contiguous behind their assistant turn; the user-message-with-images shape is the same one every provider already accepts for the initial prompt, so provider compatibility is unchanged.
+- Provider rejection soft-fail mirrors the existing initial-image behavior: if the request right after a mid-turn attach fails with an image-related error (`looksImageRelated`), the vision message is replaced in place with a text note and the request retried once — the turn completes text-only and the model is told to say it cannot view images.
+- Kill switch: `BIZAGENT_AGENT_VISION_READ_ATTACH=0` disables the read-triggered path (default on). Helpers never attach (their results are text returned to the hiring agent).
+
+**How an agent RECEIVES a vision attachment in the new format:** the sender (operator console or another agent) puts the image path in the mail body under `Attachments:` as `- \`hub-relative-path\` (name)` — unchanged convention, same as today. After step 4 the agent reads the mail with `read_file`; the runtime sees the block and attaches the images to the model context automatically. The agent does nothing special — it answers about the image it can already see. (Today, with injection still on, the images arrive attached at turn start via the marker; re-reading the mail attaches nothing new.)
+
+**How an agent SENDS a vision attachment in the new format:** unchanged from today's convention — include the image's hub-relative path as a `- \`path\` (name)` line under an `Attachments:` heading in the message body. The recipient's runtime (or the CP injection path pre-cutover) attaches it. No filename/format dependency: the `Attachments:` block lives in the body, which is identical in legacy and v2 formats.
+
+**Tests:** `agent-runtime/test/vision.test.js` covers the parser (block scoping, prose immunity, block termination) and collector (safe roots, missing/non-image/traversal skips, seen-set dedupe, budget + MAX_IMAGES cap); `tests/test-vision-mail.sh` gained a `vision-read-attach` block exercising the runtime module against a temp hub with the exact CP attachment-body shape, plus wiring greps — and its stale pre-existing cache-bust assertion (hardcoded `v=20260928-drawer-underline`, long superseded; documented baseline failure) was replaced with the real invariant (styles.css/app.js carry a `v=` cache-bust), making the gate genuinely green for the first time in weeks.
+
 ## 5. Cross-cutting: control-plane dispatch & rendering
 
 ### (a) Today
@@ -207,7 +225,7 @@ Tests land with each feature behind the cutover flag so the suite stays green in
 
 **Suggested sequencing (each step independently revertible):**
 1. Filename/format module + new send script + single hub-wide outbox + deferred directory, behind a settings flag (`registry.settings.mail_v2`); CP-internal writers migrate. **Status: IMPLEMENTED (2026-12-08)** — `control-plane/lib/mail-format.js`, v2 branches in `mail.js`/`conversations.js`/`forms.js`/`hub-memory.js`/`hub-turn-safety.js`/`dispatcher.js`, `scripts/send-message.sh` + `scripts/request-form.sh`, `defer.sh` v2 poller backend; `tests/test-mail-v2.sh` green; full suite green with the flag off (46/3 = documented baseline). Not yet enabled on the live hub — activation is a CP-restart-window decision.
-2. `directory_path` tool (feature 2) — additive, ships anytime.
+2. `directory_path` tool (feature 2) — additive, ships anytime. **Status: IMPLEMENTED (2026-12-08)** — `agent-runtime/src/directory-path.js` + registration in `agent-runtime/src/tools.js`; operator-approved kind enum (`inbox|outbox|archive|journal|docs|project|logs|session|root`), slug validated against registry.json like `bx.sh valid_slug`, `project` resolved from the registry projects list (own product by default), `session` sanitized like `safeConversationFileStem`; returns one path, verifies/creates nothing. Tests: `agent-runtime/test/directory-path.test.js` + registration checks in `tests/test-agent-runtime.sh`. Additive — no flag needed (the plan gates nothing on it); templates adopt it at step 3.
 3. Templates/prompts flip to the new script + tool (features 2+3 adoption).
-4. Inbox self-serve (feature 4, option a) — LAST, gated on the vision-attachment replacement (§4d); injection removal does not ship until that replacement works and `test-vision-mail.sh` is green.
+4. Inbox self-serve (feature 4, option a) — LAST, gated on the vision-attachment replacement (§4d); injection removal does not ship until that replacement works and `test-vision-mail.sh` is green. **Gate status: the replacement is DESIGNED + IMPLEMENTED (§4e) and `tests/test-vision-mail.sh` is green (its stale pre-existing cache-bust assertion fixed) — step 4 itself remains pending, scheduled separately with the operator.**
 5. Drain/retire: remove the legacy parser branches, retire `write-message.sh`/`bx.sh path` (empty-mailbox cutover; archive stays legacy read-only).

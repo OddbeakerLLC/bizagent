@@ -24,7 +24,7 @@ const { TOOLS, DESTRUCTIVE_TOOLS, executeToolCall, helperToolsForKind } = requir
 const { buildSystemPrompt } = require('./system-prompt');
 const { startMcpFromHub, stopMcp, getMcpSession } = require('./mcp-client');
 const { isHelperProcess } = require('./helpers');
-const { buildUserContent, loadVisionBlocks, looksImageRelated, parseVisionPaths } = require('./vision');
+const { buildUserContent, loadVisionBlocks, looksImageRelated, parseVisionPaths, collectAttachmentImages, MAX_IMAGES } = require('./vision');
 
 // Provider-specific reasoning field names (verified for Venice, Grok; others from provider docs)
 const REASONING_FIELDS = {
@@ -371,6 +371,19 @@ if (require.main === module) {
         console.log(`Vision: attaching ${imageBlocks.length} image(s) to this turn`);
       }
 
+      // Vision attachments read mid-turn (framework rework §4d replacement):
+      // when the agent read_files a mail whose body carries an `Attachments:`
+      // block, the runtime attaches the referenced images to the model context
+      // as a user message right after the tool results. `seenVisionPaths` is
+      // seeded with the turn prompt's marker paths so a re-read of already
+      // attached mail never double-attaches. Kill switch:
+      // BIZAGENT_AGENT_VISION_READ_ATTACH=0 disables (default on).
+      const seenVisionPaths = new Set(parseVisionPaths(userMessage));
+      const visionReadAttachEnabled = () =>
+        !/^(0|false|off)$/i.test(String(process.env.BIZAGENT_AGENT_VISION_READ_ATTACH || '').trim());
+      let midTurnVisionCount = 0;
+      let midTurnVisionMsg = null;
+
       let iteration = 0;
       let consecutiveParseErrors = 0;
       const tools = activeTools();
@@ -420,8 +433,19 @@ if (require.main === module) {
             };
             continue;
           }
+          // Same soft-fail for images attached mid-turn from a read mail.
+          if (midTurnVisionMsg && looksImageRelated(err)) {
+            console.error(
+              `Vision: provider/model rejected the mid-turn image(s) (${err.status || ''} ${(err.error && err.error.message) || err.message || err}).`.trim(),
+            );
+            midTurnVisionMsg.content =
+              '[Control plane: the image attachment(s) from the file you read were dropped — this provider/model rejected image content. Answer from the text; say so if the sender asked about the images.]';
+            midTurnVisionMsg = null;
+            continue;
+          }
           throw err;
         }
+        midTurnVisionMsg = null;
         const choice = completion.choices && completion.choices[0];
         if (!choice || !choice.message) {
           console.error('Error: empty model response');
@@ -454,6 +478,10 @@ if (require.main === module) {
 
         messages.push(msg);
 
+        // Vision replacement (framework rework §4d): images queued by a
+        // read_file of a mail with an `Attachments:` block are attached as a
+        // user message after this batch of tool results.
+        let pendingVisionBlocks = null;
         for (const toolCall of msg.tool_calls) {
           const args = parseToolArgs(toolCall);
           const name = toolCall.function && toolCall.function.name;
@@ -613,6 +641,33 @@ if (require.main === module) {
             };
           }
 
+          // Vision replacement (framework rework §4d): a read_file of a mail
+          // with an `Attachments:` block queues the referenced images; they
+          // are attached as a user message after this batch of tool results.
+          if (
+            name === 'read_file' &&
+            !helper &&
+            visionReadAttachEnabled() &&
+            midTurnVisionCount < MAX_IMAGES &&
+            result &&
+            result.success !== false &&
+            typeof result.content === 'string'
+          ) {
+            try {
+              const rels = collectAttachmentImages(result.content, {
+                hubRoot: process.env.BIZAGENT_HUB || process.cwd(),
+                seen: seenVisionPaths,
+                budget: MAX_IMAGES - midTurnVisionCount,
+              });
+              if (rels.length) {
+                pendingVisionBlocks = loadVisionBlocks(rels);
+                midTurnVisionCount += pendingVisionBlocks.length;
+              }
+            } catch (_err) {
+              /* vision attach is best-effort — never fail the read */
+            }
+          }
+
           const ok =
             result &&
             (result.success === true ||
@@ -629,6 +684,23 @@ if (require.main === module) {
             role: 'tool',
             content: JSON.stringify(result),
           });
+        }
+
+        // Attach images queued by read_file this batch (after ALL tool results,
+        // so the tool messages stay contiguous behind their assistant turn).
+        if (pendingVisionBlocks && pendingVisionBlocks.length && !forceSummarize) {
+          midTurnVisionMsg = {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: `[Vision] ${pendingVisionBlocks.length} image attachment(s) from the file you just read are attached to this message as image content — you can see them directly; do not re-read the image files with file tools.`,
+              },
+              ...pendingVisionBlocks,
+            ],
+          };
+          messages.push(midTurnVisionMsg);
+          console.log(`Vision: attaching ${pendingVisionBlocks.length} image(s) from a read file's Attachments block`);
         }
 
         if (iteration >= MAX_ITERATIONS) break;

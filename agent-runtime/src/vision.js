@@ -3,18 +3,30 @@
 /**
  * Vision image ingestion for bizagent-agent.
  *
- * The control plane marks image attachments in the ephemeral turn prompt:
+ * Two paths feed images into the model context:
  *
- *   <!-- bizagent-vision
- *   .bizagent/uploads/hub/<conversation>/<file>.png
- *   -->
+ * 1. Turn-prompt marker (control-plane injection era). The control plane marks
+ *    image attachments in the ephemeral turn prompt:
  *
- * The runtime parses that marker, loads the files, and attaches them to the
- * initial user message as OpenAI-style image_url content blocks (base64 data
- * URL). This shape is accepted by OpenAI-compatible providers and by the
+ *      <!-- bizagent-vision
+ *      .bizagent/uploads/hub/<conversation>/<file>.png
+ *      -->
+ *
+ *    The runtime parses that marker and attaches the files to the initial
+ *    user message as OpenAI-style image_url content blocks (base64 data URL).
+ *
+ * 2. Read-triggered attachment (framework rework §4d replacement for the
+ *    marker once mail injection is removed). When the agent read_files a mail
+ *    whose body carries an `Attachments:` block, the runtime collects the
+ *    referenced images (collectAttachmentImages — same safe-roots policy as
+ *    the control plane) and attaches them as a user message right after the
+ *    tool results. BIZAGENT_AGENT_VISION_READ_ATTACH=0 disables path 2.
+ *
+ * This shape is accepted by OpenAI-compatible providers and by the
  * Anthropic OpenAI SDK compatibility layer, so it stays provider-agnostic.
- * Paths resolve against the process cwd: the hub runtime sandbox links
- * `.bizagent`, and product agents run from the hub root.
+ * Paths resolve against the hub root (BIZAGENT_HUB, else the process cwd):
+ * the hub runtime sandbox links `.bizagent`, and product agents run from the
+ * hub root.
  */
 
 const fs = require('fs');
@@ -35,6 +47,13 @@ const MIME_BY_EXT = {
 const MAX_IMAGE_BYTES = Math.floor(4.5 * 1024 * 1024);
 /** Max images attached to one turn (matches the control-plane cap). */
 const MAX_IMAGES = 8;
+
+/** Image extensions treated as vision attachments (mirrors the CP-side set). */
+const VISION_IMAGE_EXTS = new Set(Object.keys(MIME_BY_EXT));
+
+/** Hub-relative roots an attachment path may live under (mirrors the CP-side
+ * assertAllowedAttachmentPath policy: the uploads drop zone or company/). */
+const SAFE_ATTACHMENT_ROOTS = ['.bizagent/uploads/', 'company/'];
 
 /** Hub-relative image paths marked in the prompt text. */
 function parseVisionPaths(promptText) {
@@ -95,6 +114,69 @@ function buildUserContent(text, imageBlocks) {
 }
 
 /**
+ * Attachment paths from a read file's text. Mirrors the control-plane parser
+ * (hub-memory.attachmentPathsFromMailBody) exactly: only lines inside an
+ * `Attachments:` block of the shape `- \`path\` (name)` count, so ordinary
+ * prose that mentions a path never produces vision attachments.
+ */
+function attachmentPathsFromText(text) {
+  const paths = [];
+  let inBlock = false;
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (/^Attachments:\s*$/.test(trimmed)) {
+      inBlock = true;
+      continue;
+    }
+    if (!inBlock) continue;
+    if (trimmed === '') continue; // trailing blank line after the list
+    const match = trimmed.match(/^-\s+`([^`]+)`/);
+    if (!match) break; // any other line ends the block
+    paths.push(match[1].trim());
+  }
+  return paths;
+}
+
+/**
+ * Existing image attachments referenced by a read file's text, safe to attach.
+ * Mirrors the CP-side collectVisionImages policy: image extension only, path
+ * must resolve inside the hub and under an allowed root (.bizagent/uploads/
+ * or company/), file must exist on disk. Deduped against `opts.seen` (a Set
+ * of already-attached hub-relative paths — seed it with the turn prompt's
+ * marker paths so an agent re-reading inlined mail never double-attaches),
+ * capped at `opts.budget` (default MAX_IMAGES), hub-relative forward slashes.
+ */
+function collectAttachmentImages(text, opts = {}) {
+  const hubRoot = path.resolve(opts.hubRoot || process.cwd());
+  const seen = opts.seen instanceof Set ? opts.seen : new Set();
+  const budget =
+    opts.budget == null ? MAX_IMAGES : Math.max(0, Math.floor(Number(opts.budget) || 0));
+  const out = [];
+  for (const claimed of attachmentPathsFromText(text)) {
+    if (out.length >= budget) break;
+    const raw = String(claimed || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!raw || raw.includes('..')) continue;
+    const ext = path.extname(raw).toLowerCase();
+    if (!VISION_IMAGE_EXTS.has(ext)) continue;
+    const abs = path.resolve(hubRoot, raw);
+    const rel = path.relative(hubRoot, abs).split(path.sep).join('/');
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue; // escapes hub
+    if (!SAFE_ATTACHMENT_ROOTS.some((root) => rel.startsWith(root))) continue;
+    if (seen.has(rel)) continue;
+    let stat = null;
+    try {
+      stat = fs.statSync(abs);
+    } catch (_err) {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    seen.add(rel);
+    out.push(rel);
+  }
+  return out;
+}
+
+/**
  * Heuristic: does this provider error look like the model/provider refusing
  * image content? Used to soft-fail to a text-only retry instead of dying.
  * Auth/credit/rate-limit errors are deliberately NOT matched.
@@ -112,7 +194,11 @@ function looksImageRelated(err) {
 module.exports = {
   MAX_IMAGES,
   MAX_IMAGE_BYTES,
+  SAFE_ATTACHMENT_ROOTS,
+  VISION_IMAGE_EXTS,
+  attachmentPathsFromText,
   buildUserContent,
+  collectAttachmentImages,
   loadVisionBlocks,
   looksImageRelated,
   parseVisionPaths,

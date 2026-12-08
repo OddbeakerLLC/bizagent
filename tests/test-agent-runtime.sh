@@ -15,6 +15,17 @@ fi
 
 (cd "$ROOT/agent-runtime" && npm test) || fail "agent-runtime unit tests failed"
 
+# directory_path tool (framework rework step 2): registered built-in + module
+[ -f "$ROOT/agent-runtime/src/directory-path.js" ] || fail "directory-path.js missing"
+[ -f "$ROOT/agent-runtime/test/directory-path.test.js" ] || fail "directory-path.test.js missing"
+grep -q "'directory_path'" "$ROOT/agent-runtime/src/tools.js" || fail "tools.js missing directory_path registration"
+grep -q "directory_path" "$ROOT/agent-runtime/src/directory-path.js" || fail "directory-path.js missing entry point"
+node - "$ROOT" <<'NODE' || fail "directory_path kind enum check failed"
+const { KINDS } = require(process.argv[2] + "/agent-runtime/src/directory-path");
+const approved = ["inbox", "outbox", "archive", "journal", "docs", "project", "logs", "session", "root"];
+if (JSON.stringify(KINDS) !== JSON.stringify(approved)) process.exit(1);
+NODE
+
 # Standby helper pool
 [ -f "$ROOT/agent-runtime/src/helpers.js" ] || fail "helpers.js missing"
 [ -f "$ROOT/agent-runtime/test/helpers.test.js" ] || fail "helpers.test.js missing"

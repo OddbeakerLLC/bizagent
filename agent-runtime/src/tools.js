@@ -159,6 +159,49 @@ const TOOLS = [
   {
     type: 'function',
     function: {
+      name: 'directory_path',
+      description:
+        'Return the full path for one hub location — never guess or hand-build paths. kind: inbox|outbox|archive|journal (per slug, defaults to your own agent), docs, logs, root, project (requires `project` name from the registry projects list), session (requires `conversation_id`). Returns the path only; no listing.',
+      parameters: {
+        type: 'object',
+        properties: {
+          kind: {
+            type: 'string',
+            description:
+              'inbox | outbox | archive | journal | docs | project | logs | session | root',
+            enum: [
+              'inbox',
+              'outbox',
+              'archive',
+              'journal',
+              'docs',
+              'project',
+              'logs',
+              'session',
+              'root',
+            ],
+          },
+          slug: {
+            type: 'string',
+            description:
+              'Agent slug the path belongs to ("hub" for hub-level paths). Defaults to your own agent slug.',
+          },
+          project: {
+            type: 'string',
+            description: "Project name (required when kind='project').",
+          },
+          conversation_id: {
+            type: 'string',
+            description: "Conversation id (required when kind='session').",
+          },
+        },
+        required: ['kind'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'execute_shell_command',
       description:
         'Run a shell command. Use for tests, git status/diff, builds. Avoid destructive git unless the task requires it. Output is truncated if huge.',
@@ -605,6 +648,7 @@ async function executeToolCall(toolCall) {
     execute_shell_command: ['command'],
     fetch_url: ['url'],
     journal_search: ['query'],
+    directory_path: ['kind'],
     hire_helper: ['kind', 'justification', 'prompt', 'done_when'],
   };
   const required = REQUIRED_TOOL_PARAMS[toolCall.function.name];
@@ -659,6 +703,11 @@ async function executeToolCall(toolCall) {
     case 'fetch_url':
       result = await fetchUrlTool(args.url);
       break;
+    case 'directory_path': {
+      const { directoryPath } = require('./directory-path');
+      result = await Promise.resolve().then(() => directoryPath(args));
+      break;
+    }
     case 'journal_search': {
       const { journalSearchTool } = require('./journal-search');
       result = await journalSearchTool(args);
