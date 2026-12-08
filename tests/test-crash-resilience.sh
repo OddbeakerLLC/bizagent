@@ -78,6 +78,14 @@ fs.rmSync(path.join(hub, "logs"), { recursive: true, force: true });
 fs.mkdirSync(path.join(hub, "agents", "tester", ".lock"), { recursive: true });
 fs.writeFileSync(path.join(hub, "agents", "tester", ".lock", "pid"), "999999999\n");
 fs.writeFileSync(path.join(hub, ".bizagent", "control-plane.pid"), "999999999\n");
+// Placeholder lock (2026-12-08): tryLock writes the control-plane pid into a
+// fresh lock before the turn wrapper takes ownership. If the wrapper never
+// started, that lock must still be reclaimed — old enough that no startup
+// window is open and no live CLI process exists for the slug — or the slug
+// dispatch queue wedges (and its light sticks) until a CP restart.
+fs.mkdirSync(path.join(hub, "agents", "tester2", ".lock"), { recursive: true });
+fs.writeFileSync(path.join(hub, "agents", "tester2", ".lock", "pid"), `${process.pid}\n`);
+fs.writeFileSync(path.join(hub, "agents", "tester2", ".lock", "start"), String(Math.floor(Date.now() / 1000) - 999));
 // A pending hub turn with a reserved body, hub not running → must be drained.
 turnsMod.prepareReservedReplyBody(hub, conv.id);
 fs.writeFileSync(turnsMod.reservedReplyBodyPath(hub, conv.id), "Recovered operator reply.\n");
@@ -92,6 +100,7 @@ const config = { hub, lockLeaseSecs: 1800 };
 const summary = recovery.runStartupRecovery(config, dispatcher);
 
 assert(!fs.existsSync(path.join(hub, "agents", "tester", ".lock")), "stale agent lock cleared");
+assert(!fs.existsSync(path.join(hub, "agents", "tester2", ".lock")), "placeholder-pid lock (wrapper never started) cleared");
 assert(!fs.existsSync(path.join(hub, ".bizagent", "control-plane.pid")), "stale CP pidfile cleared");
 assert((safety.getConversation(hub, conv.id).messages || []).some(
   (m) => m.role === "hub" && /Recovered operator reply/.test(m.content)),

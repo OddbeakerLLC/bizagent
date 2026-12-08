@@ -1254,17 +1254,44 @@ function pidAlive(pid) {
 }
 
 /**
- * Scan /proc for a live bizagent-agent CLI process for this slug
- * (node <hub>/agent-runtime/src/index.js -f …/turns/agent-<slug>-<turn>.md …).
- * Returns the pid (string) or '' when none is running.
+ * Slug a turn file belongs to. Turn files are `agent-<slug>-<epoch-ms>-<id>.md`
+ * (hub: `hub-<epoch-ms>-<id>.md`, turn id = `<epoch-ms>-<hex>`), passed as the
+ * argument of `-f`. Parsing the actual argument pair — not a loose substring —
+ * is what makes process-derived light state exact: a recycled pid or any
+ * unrelated process cannot match, and a slug that is a prefix of another
+ * (e.g. `beakernet` vs `beakernet-hw`) resolves to its own slug only.
+ * Returns '' for anything that is not a turn file.
  */
-function findAgentCliPid(hub, slug) {
-  const marker = slug === 'hub' ? 'hub-' : `agent-${slug}-`;
+function turnFileSlug(file) {
+  const base = path.basename(String(file || ''));
+  const agent = /^agent-(.+)-(\d+)-[0-9a-f]+\.md$/.exec(base);
+  if (agent) return agent[1];
+  if (/^hub-(\d+)-[0-9a-f]+\.md$/.test(base)) return 'hub';
+  return '';
+}
+
+/**
+ * One /proc pass over live bizagent-agent CLI processes, keyed by slug
+ * (node <hub>/agent-runtime/src/index.js -f …/turns/<turn file> …).
+ * Cached ~1s: the tick loop, board pushes and API handlers ask several slugs
+ * per tick, and a full /proc scan per query would be wasteful.
+ * Returns { slug: pid } (first pid wins; a slug runs at most one turn).
+ */
+let turnProcCache = { at: 0, bySlug: null };
+const TURN_PROC_CACHE_MS = 1000;
+
+function agentTurnProcesses() {
+  const now = Date.now();
+  if (turnProcCache.bySlug && now - turnProcCache.at < TURN_PROC_CACHE_MS) {
+    return turnProcCache.bySlug;
+  }
+  const bySlug = Object.create(null);
   let entries;
   try {
     entries = fs.readdirSync('/proc');
   } catch (_err) {
-    return '';
+    turnProcCache = { at: now, bySlug };
+    return bySlug;
   }
   for (const entry of entries) {
     if (!/^[0-9]+$/.test(entry)) continue;
@@ -1275,17 +1302,23 @@ function findAgentCliPid(hub, slug) {
       continue;
     }
     if (!cmd.includes('src/index.js')) continue;
-    const at = cmd.indexOf(marker);
-    if (at === -1) continue;
-    // Turn files are `agent-<slug>-<epoch-ms>-<id>.md` (hub: `hub-<…>.md`) —
-    // the character right after the marker is always a digit. Requiring it
-    // stops a slug that is a prefix of another slug (e.g. `beakernet` vs
-    // `beakernet-hw`) from matching the other agent's turn file, which kept
-    // this agent's light on after its own turn had ended.
-    if (!/[0-9]/.test(cmd.charAt(at + marker.length))) continue;
-    return entry;
+    const args = cmd.split('\0');
+    const fAt = args.indexOf('-f');
+    if (fAt === -1 || fAt + 1 >= args.length) continue;
+    const slug = turnFileSlug(args[fAt + 1]);
+    if (!slug) continue;
+    if (!bySlug[slug]) bySlug[slug] = entry;
   }
-  return '';
+  turnProcCache = { at: now, bySlug };
+  return bySlug;
+}
+
+/**
+ * Live bizagent-agent CLI pid for this slug, or '' when none is running.
+ * Purely process-derived — no lock/pid file, no agent cooperation.
+ */
+function findAgentCliPid(hub, slug) {
+  return agentTurnProcesses()[slug] || '';
 }
 
 function lockDir(hub, slug) {
@@ -1514,20 +1547,16 @@ function liveRunCount(hub, leaseSecs) {
 }
 
 /**
- * True iff a live process exists for this slug — independent of lease age.
- * False as soon as the process is gone (lights/thinking follow reality).
+ * True iff a live bizagent-agent CLI process exists for this slug — the light
+ * state is purely PID-derived (2026-12-08 operator ask): amber iff the
+ * process is alive, off the moment it is dead, abnormal endings included.
+ * No lock/pid file is consulted: a stale lock whose pid was recycled by an
+ * unrelated process, or a fresh lock still holding the control plane's own
+ * placeholder pid, can no longer hold a light on. The lock dir stays for
+ * mutual exclusion / watchdog / operator stop; it no longer feeds light
+ * state. `leaseSecs` is accepted for signature compatibility and ignored.
  */
-function isAgentActive(hub, slug, leaseSecs) {
-  const lock = lockDir(hub, slug);
-  if (!fs.existsSync(lock)) return false;
-  let pid = '';
-  try {
-    pid = fs.readFileSync(path.join(lock, 'pid'), 'utf8').trim();
-  } catch (_err) {
-    pid = '';
-  }
-  if (pidAlive(pid)) return true;
-  // Lock pid gone but a leftover bizagent-agent child may still run.
+function isAgentActive(hub, slug, _leaseSecs) {
   return !!findAgentCliPid(hub, slug);
 }
 
@@ -1817,7 +1846,24 @@ function launchAgent(config, slug, model = '', cliName = '') {
     return;
   }
 
-  const promptFile = buildAgentTurnPrompt(hub, slug);
+  let promptFile;
+  try {
+    promptFile = buildAgentTurnPrompt(hub, slug);
+  } catch (err) {
+    // Never leave the just-created lock behind: tryLock wrote the control
+    // plane's own pid as a placeholder, and a lock holding a live CP pid can
+    // never be reclaimed (tryLock + recovery sweep both refuse) — the slug's
+    // light stuck on and its dispatch queue wedged until a CP restart.
+    fs.rmSync(lock, { recursive: true, force: true });
+    logEvent(hub, {
+      event: 'agent_launch_error',
+      slug: slug,
+      message: err.message,
+      status: 'error',
+    });
+    recordAgentError(hub, slug, 1, err.message, null);
+    return;
+  }
   fs.mkdirSync(path.join(hub, 'logs'), { recursive: true });
   let cliSettings;
   try {
@@ -1926,6 +1972,19 @@ function launchAgent(config, slug, model = '', cliName = '') {
       BIZAGENT_AGENT_SLUG: slug,
       BIZAGENT_CONVERSATION_ID: agentConversationId,
     },
+  });
+
+  // Spawn failure (e.g. bash missing): the wrapper never ran, so its EXIT
+  // trap will never release the lock — drop it here or the placeholder CP
+  // pid wedges the slug until the CP restarts.
+  child.on('error', (err) => {
+    try { fs.rmSync(lock, { recursive: true, force: true }); } catch (_e) { /* ignore */ }
+    logEvent(hub, {
+      event: 'agent_spawn_error',
+      slug: slug,
+      message: err.message,
+      status: 'error',
+    });
   });
 
   child.on('exit', (code) => {

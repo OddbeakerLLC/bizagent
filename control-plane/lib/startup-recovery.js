@@ -40,12 +40,31 @@ function pidAlive(pid) {
  * bizagent-agent CLI child exists for the slug. Returns true when cleared.
  */
 function clearStaleLock(hub, lockDir, slug, findAgentCliPid) {
+  // rmSync(force) succeeds on a missing dir — only count real clears.
+  if (!fs.existsSync(lockDir)) return false;
   let pid = '';
   try {
     pid = fs.readFileSync(path.join(lockDir, 'pid'), 'utf8').trim();
   } catch (_err) { /* no pid file */ }
-  if (pidAlive(pid)) return false;
-  if (findAgentCliPid && findAgentCliPid(hub, slug)) return false;
+  if (pidAlive(pid)) {
+    // Placeholder pid: tryLock writes the control plane's own pid before the
+    // turn wrapper takes ownership. If the wrapper never started (spawn
+    // failure, kill inside the first milliseconds), that lock can never be
+    // reclaimed while the CP lives — the slug's light stuck on and its
+    // dispatch queue wedged until a CP restart. Clear it once the lock is old
+    // enough that no wrapper is still in its startup window and no live CLI
+    // process exists for the slug. Hub locks are skipped: a warm-daemon turn
+    // legitimately holds the CP pid for the whole turn.
+    if (slug === 'hub' || pid !== String(process.pid)) return false;
+    if (findAgentCliPid && findAgentCliPid(hub, slug)) return false;
+    let startSecs = 0;
+    try {
+      startSecs = Number(fs.readFileSync(path.join(lockDir, 'start'), 'utf8').trim()) || 0;
+    } catch (_err) { /* no start file */ }
+    if (!startSecs || Date.now() / 1000 - startSecs < 120) return false;
+  } else if (findAgentCliPid && findAgentCliPid(hub, slug)) {
+    return false;
+  }
   try {
     fs.rmSync(lockDir, { recursive: true, force: true });
     return true;

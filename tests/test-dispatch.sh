@@ -132,9 +132,12 @@ grep -q "kind: defer-wake" "$TMP2/agents/beta/.dispatch.md" || fail "missing sma
 rm -rf "$TMP2"
 
 # --- 30-min lock-lease double-dispatch fix (2026-09-07) ---
-# (a) live pid + age>lease must NOT steal; (b) dead pid may reclaim;
+# (a) live lock pid + age>lease must NOT steal; (b) dead pid may reclaim;
 # (c) same mail not re-dispatched while running; (d) stop kills without lock;
-# (e) isAgentActive follows pid, not lease.
+# (e) 2026-12-08: isAgentActive is purely PID-derived — a live
+#     `src/index.js -f <turnfile>` CLI process lights the slug; a lock pid
+#     alone (recycled pid / CP placeholder) must NOT, and process death turns
+#     the light off even though a stale lock dir is still on disk.
 if ! node - "$ROOT" "$TMP" <<'NODE'
 const fs = require('fs');
 const path = require('path');
@@ -162,19 +165,52 @@ fs.writeFileSync(path.join(hub, 'registry.json'), JSON.stringify({
 
 const lock = path.join(hub, 'agents', 'alpha', '.lock');
 const fail = (code, msg) => { console.error(msg); process.exit(code); };
+// Real turn-file shape: agent-<slug>-<epoch-ms>-<hex>.md (the `-f` argument).
+const turnFile = (slug, id) => path.join(tmp, 'turns', `agent-${slug}-${id}-feed01.md`);
+const fakeCliArgs = (slug, id) => [
+  '-e', 'setTimeout(()=>{},60000)', 'src/index.js', '-f', turnFile(slug, id),
+];
+// The /proc scan caches ~1s; poll until the scanner sees the new reality.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitUntil(fn, what) {
+  const deadline = Date.now() + 4000;
+  for (;;) {
+    let v;
+    try { v = fn(); } catch (_e) { v = null; }
+    if (v) return v;
+    if (Date.now() > deadline) fail(98, `timed out waiting for ${what}`);
+    await sleep(100);
+  }
+}
 
 (async () => {
-  // (e) isAgentActive follows the pid, not the lease age.
+  // (e) PID-derived lights, negative half: a lock pid that is alive but is
+  // NOT an agent CLI process (recycled pid / CP placeholder) must not light
+  // the slug — this is the stuck-lights root cause class.
   const sleeper = spawn(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], { stdio: 'ignore' });
   fs.mkdirSync(lock, { recursive: true });
   fs.writeFileSync(path.join(lock, 'pid'), String(sleeper.pid));
   fs.writeFileSync(path.join(lock, 'start'), String(Math.floor(Date.now() / 1000) - 99999)); // age >> lease
-  if (!isAgentActive(hub, 'alpha', 60)) fail(1, 'isAgentActive must be true for live pid past lease');
+  await waitUntil(() => {
+    try { process.kill(sleeper.pid, 0); return true; } catch (_e) { return false; }
+  }, 'sleeper visible');
+  await sleep(1100); // let the scan cache expire
+  if (isAgentActive(hub, 'alpha', 60)) fail(1, 'isAgentActive must be false: lock pid alive but no agent CLI process');
+  if (findAgentCliPid(hub, 'alpha')) fail(11, 'findAgentCliPid must not match a non-CLI lock pid');
 
-  // (a) live pid + age>lease must NOT steal.
+  // (a) live pid + age>lease must NOT steal (lock exclusion unchanged).
   if (tryLock(hub, 'alpha', 60)) fail(2, 'tryLock stole a live lock past lease');
   const kept = fs.readFileSync(path.join(lock, 'pid'), 'utf8').trim();
   if (kept !== String(sleeper.pid)) fail(3, 'tryLock clobbered the live lock');
+
+  // (e) positive half: a live CLI process for the slug lights it — lock or no lock.
+  const fake = spawn(
+    process.execPath,
+    fakeCliArgs('alpha', '1730000000001'),
+    { stdio: 'ignore', detached: true },
+  );
+  await waitUntil(() => findAgentCliPid(hub, 'alpha') === String(fake.pid), 'fake cli visible in /proc');
+  if (!isAgentActive(hub, 'alpha', 60)) fail(12, 'isAgentActive must be true while the CLI process is alive');
 
   // (c) same mail not re-dispatched while running (marker holds past retry window).
   const inbox = path.join(hub, 'agents', 'alpha', 'inbox');
@@ -191,13 +227,6 @@ const fail = (code, msg) => { console.error(msg); process.exit(code); };
   }
 
   // (d) stop kills without lock: leftover bizagent-agent child scan + kill.
-  const fake = spawn(
-    process.execPath,
-    ['-e', 'setTimeout(()=>{},60000)', 'src/index.js', 'agent-alpha-123.md'],
-    { stdio: 'ignore', detached: true },
-  );
-  const found = findAgentCliPid(hub, 'alpha');
-  if (found !== String(fake.pid)) fail(5, `findAgentCliPid missed leftover child (${found})`);
   fs.rmSync(lock, { recursive: true, force: true }); // simulate stolen/expired lock
   const killed = await stopAgentTurn(hub, 'alpha');
   if (!killed) fail(6, 'stopAgentTurn must kill leftover child without lock');
@@ -208,11 +237,18 @@ const fail = (code, msg) => { console.error(msg); process.exit(code); };
     await new Promise((r) => setTimeout(r, 50));
   }
   if (alive) fail(7, 'leftover child still alive after stop');
-  if (isAgentActive(hub, 'alpha', 60)) fail(8, 'isAgentActive must be false after kill');
+  // Abnormal ending (SIGKILL): the light must go off even though a stale
+  // lock dir with the dead turn's pid would still be on disk.
+  fs.mkdirSync(lock, { recursive: true });
+  fs.writeFileSync(path.join(lock, 'pid'), String(fake.pid));
+  fs.writeFileSync(path.join(lock, 'start'), String(Math.floor(Date.now() / 1000)));
+  await waitUntil(() => !isAgentActive(hub, 'alpha', 60), 'light off after process death');
+  if (!fs.existsSync(lock)) fail(13, 'stale lock should still exist here (recovery sweep owns the cleanup)');
 
   // (b) dead pid may reclaim.
   const dead = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
   await new Promise((r) => dead.on('exit', r));
+  fs.rmSync(lock, { recursive: true, force: true });
   fs.mkdirSync(lock, { recursive: true });
   fs.writeFileSync(path.join(lock, 'pid'), String(dead.pid));
   fs.writeFileSync(path.join(lock, 'start'), String(Math.floor(Date.now() / 1000) - 99999));

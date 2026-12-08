@@ -267,10 +267,27 @@ assert.ok(sameSecondAge > 0 && sameSecondAge < 5, `same-second lock yields a pos
 fs.rmSync(lockDir, { recursive: true, force: true });
 
 // --- Watchdog live-pid kill path (CR 2026-11-21 test gap) -----------------------
-// A live process holding an over-age lock is SIGKILLed, the lock dropped and
-// the pending mail re-queued (first strike — no hold yet).
-const { spawn } = require("child_process");
-const hung = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+// A live turn holding an over-age lock is SIGKILLed, the lock dropped and
+// the pending mail re-queued (first strike — no hold yet). 2026-12-08: "live"
+// means a live bizagent-agent CLI process (PID-derived lights) — the fake hung
+// turn below carries the real `-f <turnfile>` CLI shape, not just a live pid.
+const { spawn, spawnSync } = require("child_process");
+const hungTurnFile = path.join(hub, "turns", `agent-ba-${Date.now()}-feed01.md`);
+const hung = spawn(process.execPath, ["-e", "setTimeout(()=>{},60000)", "src/index.js", "-f", hungTurnFile], { detached: true, stdio: "ignore" });
+// /proc cmdline visibility can lag the spawn by a few ms — wait for it, then
+// wait out the ~1s /proc-scan cache so the sweep reads a fresh snapshot.
+for (let i = 0; i < 30; i++) {
+  try {
+    if (fs.readFileSync(`/proc/${hung.pid}/cmdline`, "utf8").includes("agent-ba-")) break;
+  } catch (_err) { /* not yet */ }
+  spawnSync("sleep", ["0.1"]);
+}
+spawnSync("sleep", ["1.2"]);
+// The fake is detached: kill it on the way out so an aborted run cannot leak
+// a live agent-ba CLI process that would flip later assertions.
+const killHung = () => { try { process.kill(-hung.pid, "SIGKILL"); } catch (_e) { try { process.kill(hung.pid, "SIGKILL"); } catch (_e2) { /* gone */ } } };
+process.on("exit", killHung);
+process.on("uncaughtException", (err) => { console.error(err && (err.stack || err.message)); killHung(); process.exit(1); });
 fs.mkdirSync(lockDir, { recursive: true });
 fs.writeFileSync(path.join(lockDir, "pid"), String(hung.pid));
 fs.writeFileSync(path.join(lockDir, "start"), String(Math.floor(Date.now() / 1000) - 3600));

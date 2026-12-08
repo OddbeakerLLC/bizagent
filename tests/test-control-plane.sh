@@ -627,17 +627,25 @@ grep -q "isAgentActive" "$SERVER" \
 # between ticks, with the hub otherwise quiet, must still push — the old
 # before/after-within-tick diff never saw it and the client kept "running");
 # (2) findAgentCliPid requires a digit after the slug marker so a slug that is
-# a prefix of another slug (beakernet vs beakernet-hw) cannot match the other
-# agent's turn file and keep its own light on after its turn ended.
+#     a prefix of another slug (beakernet vs beakernet-hw) cannot match the
+#     other agent's turn file and keep its own light on after its turn ended.
+# 2026-12-08 follow-up: light state is FULLY PID-derived — isAgentActive no
+# longer reads the lock/pid files at all (a recycled pid or the CP's own
+# placeholder pid in a stale lock could hold a light on forever); the slug
+# comes from the `-f <turnfile>` argument pair, parsed, not substring-matched.
 grep -q "lastPushedActiveKey" "$SERVER" \
   || fail "server does not compare board pushes against the last-pushed active key"
-grep -q "charAt(at + marker.length)" "$ROOT/control-plane/lib/dispatcher.js" \
-  || fail "findAgentCliPid does not disambiguate prefix-slug turn markers"
+grep -q "turnFileSlug" "$ROOT/control-plane/lib/dispatcher.js" \
+  || fail "dispatcher missing the turn-file slug parser (PID-derived lights)"
+grep -q "agentTurnProcesses" "$ROOT/control-plane/lib/dispatcher.js" \
+  || fail "dispatcher missing the one-pass /proc turn-process scan"
+! grep -q "charAt(at + marker.length)" "$ROOT/control-plane/lib/dispatcher.js" \
+  || fail "findAgentCliPid still substring-matches turn markers"
 node - "$ROOT" <<'NODE' || fail "agent status-light lifecycle behavioral harness failed"
 const { spawn } = require('child_process');
 const path = require('path');
 const root = process.argv[2];
-const { findAgentCliPid } = require(path.join(root, 'control-plane/lib/dispatcher'));
+const { findAgentCliPid, isAgentActive } = require(path.join(root, 'control-plane/lib/dispatcher'));
 // Unique-per-run slugs so neither a concurrent real hub turn on this host nor
 // a leaked child from a previous run can flake the /proc scan; the pair keeps
 // the prefix collision ('zzfixa<N>' is a prefix of 'zzfixa<N>-b').
@@ -646,11 +654,15 @@ const markerArgs = (slug, id) => [
   'src/index.js', '-f', `/tmp/turns/agent-${slug}-${id}-feed01.md`,
 ];
 // Spawn the COLLIDING slug first: /proc scans return the lowest pid first, so
-// the pre-fix `cmd.includes(marker)` behavior would deterministically return
-// childB for slug 'zzfixa<N>' (its turn file contains `agent-zzfixa<N>-` inside
-// `agent-zzfixa<N>-b-…`). The digit guard must skip it and find childA.
+// a loose-substring match would deterministically return childB for slug
+// 'zzfixa<N>' (its turn file contains `agent-zzfixa<N>-` inside
+// `agent-zzfixa<N>-b-…`). Parsing the `-f` argument must resolve each slug
+// to its own child.
 const childB = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000);', ...markerArgs(`zzfixa${run}-b`, '1730000000002')], { stdio: 'ignore' });
 const childA = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000);', ...markerArgs(`zzfixa${run}`, '1730000000001')], { stdio: 'ignore' });
+// A live process that is NOT an agent CLI (e.g. the harness itself, or any
+// recycled pid) must never light a slug — lights come from the `-f <turnfile>`
+// argument pair, never from a bare alive pid.
 // /proc visibility can lag under suite load — poll until both children are
 // discoverable (or a 5 s deadline), THEN assert the disambiguation.
 const deadline = Date.now() + 5000;
@@ -660,12 +672,34 @@ function finish(err) {
   if (err) { console.error(err.message); process.exit(1); }
   process.exit(0);
 }
-(function attempt() {
-  const a = findAgentCliPid('/tmp', `zzfixa${run}`);
-  const b = findAgentCliPid('/tmp', `zzfixa${run}-b`);
-  if (a === String(childA.pid) && b === String(childB.pid)) return finish(null);
-  if (Date.now() < deadline && childA.exitCode === null && childB.exitCode === null) return setTimeout(attempt, 100);
-  finish(new Error(`own turns not found: zzfixa${run}=${a} want ${childA.pid}; zzfixa${run}-b=${b} want ${childB.pid}`));
+(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // The scan caches ~1s; poll past the first cache window.
+  for (;;) {
+    const a = findAgentCliPid('/tmp', `zzfixa${run}`);
+    const b = findAgentCliPid('/tmp', `zzfixa${run}-b`);
+    if (a === String(childA.pid) && b === String(childB.pid)) break;
+    if (Date.now() > deadline || childA.exitCode !== null || childB.exitCode !== null) {
+      finish(new Error(`own turns not found: zzfixa${run}=${a} want ${childA.pid}; zzfixa${run}-b=${b} want ${childB.pid}`));
+    }
+    await sleep(100);
+  }
+  if (!isAgentActive('/tmp', `zzfixa${run}`)) finish(new Error('isAgentActive false while the CLI process is alive'));
+  // Abnormal ending: SIGKILL both children — the lights must go off (the
+  // scan cache expires within ~1s) with no lock cleanup of any kind.
+  childA.kill('SIGKILL');
+  childB.kill('SIGKILL');
+  const offDeadline = Date.now() + 5000;
+  for (;;) {
+    if (!findAgentCliPid('/tmp', `zzfixa${run}`) && !findAgentCliPid('/tmp', `zzfixa${run}-b`)) break;
+    if (Date.now() > offDeadline) finish(new Error('light stayed on after process death (SIGKILL)'));
+    await sleep(100);
+  }
+  // Recycled/placeholder-pid immunity (the stuck-light class) is asserted in
+  // tests/test-dispatch.sh (live non-CLI lock pid must not light a slug);
+  // here the process-death half is the invariant: with both children dead
+  // and no lock cleanup performed, both slugs must stay dark.
+  finish(null);
 })();
 NODE
 ! grep -q "/api/activity" "$SERVER" \
