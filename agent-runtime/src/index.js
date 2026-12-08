@@ -16,8 +16,11 @@
 const { program } = require('commander');
 const crypto = require('crypto');
 const fs = require('fs').promises;
+const fsSync = require('fs');
+const os = require('os');
 const path = require('path');
 const readline = require('readline');
+const { spawnSync } = require('child_process');
 const { createClient, chatCompletion, sanitizeMessages, isLlmApiMode } = require('./client');
 const { resolveProvider, listProviders } = require('./providers');
 const { TOOLS, DESTRUCTIVE_TOOLS, executeToolCall, helperToolsForKind } = require('./tools');
@@ -188,6 +191,109 @@ function loopEscalationTemperature() {
   return Number.isFinite(n) && n > 0 ? n : 1.0;
 }
 
+// Mirror of the control plane's safeConversationFileStem (hub-turn-safety.js):
+// conversation ids are already constrained; this only sanitizes for filenames.
+function safeConversationFileStemLocal(conversationId) {
+  return (
+    String(conversationId || '')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 120) || 'unknown'
+  );
+}
+
+/**
+ * Fallback-summary delivery (2026-12-08): when the loop guard (or the
+ * iteration cap) ends the tool loop, the final text-only summary used to go to
+ * stdout only — debug logs nobody reads — so the turn looked like a no-reply
+ * failure. Deliver it through the same channel a normal reply uses:
+ *   - product agents: hub mail via <hub>/scripts/write-message.sh
+ *     (--to hub --from <slug>, conversation id threaded when known);
+ *   - hub turns: the CP-reserved reply body (.bizagent/pending-replies/
+ *     <cid>.body.md) — the file the console turn reads as the reply. Never
+ *     clobber a reply the agent already wrote: only an empty/absent reserved
+ *     body is filled.
+ * Best-effort by design: a delivery failure must never crash the turn (the
+ * stdout copy stays). Helpers never deliver (they are read-only workers).
+ */
+function deliverFallbackSummary(text, { loopGuard } = {}) {
+  const body = String(text || '').trim();
+  if (!body) return false;
+  const slug = String(process.env.BIZAGENT_AGENT_SLUG || '').trim();
+  const hub = process.env.BIZAGENT_HUB || process.cwd();
+  const conversationId = String(process.env.BIZAGENT_CONVERSATION_ID || '').trim();
+  // Interactive runs (no dispatch env) and helpers stay stdout-only.
+  if (!slug || isHelperProcess()) return false;
+  const subject = loopGuard
+    ? 'Loop-guard fallback summary (tool loop ended)'
+    : 'Iteration-cap fallback summary (tool budget exhausted)';
+  try {
+    if (slug === 'hub') {
+      if (!conversationId) return false;
+      const reservedDir = path.join(hub, '.bizagent', 'pending-replies');
+      const reservedPath = path.join(
+        reservedDir,
+        `${safeConversationFileStemLocal(conversationId)}.body.md`,
+      );
+      let existing = '';
+      try {
+        existing = fsSync.readFileSync(reservedPath, 'utf8');
+      } catch (_err) {
+        /* absent -> deliver */
+      }
+      if (existing.trim()) {
+        console.log(
+          'Loop-guard fallback: reserved reply body already non-empty — summary not delivered',
+        );
+        return false;
+      }
+      fsSync.mkdirSync(reservedDir, { recursive: true });
+      fsSync.writeFileSync(reservedPath, `${body}\n`);
+      console.log(
+        `Loop-guard fallback: summary delivered to reserved reply body (${path.basename(reservedPath)})`,
+      );
+      return true;
+    }
+    // Product agent: send hub mail through the standard send script.
+    const script = path.join(hub, 'scripts', 'write-message.sh');
+    if (!fsSync.existsSync(script)) {
+      console.error(`Loop-guard fallback delivery failed: missing ${script}`);
+      return false;
+    }
+    const bodyFile = path.join(
+      os.tmpdir(),
+      `bizagent-fallback-${process.pid}-${Date.now()}.md`,
+    );
+    fsSync.writeFileSync(bodyFile, body);
+    const args = [
+      script,
+      '--to', 'hub',
+      '--from', slug,
+      '--subject', subject,
+      '--body-file', bodyFile,
+    ];
+    if (conversationId) args.push('--conversation-id', conversationId);
+    const res = spawnSync('bash', args, { encoding: 'utf8', timeout: 30000 });
+    try {
+      fsSync.unlinkSync(bodyFile);
+    } catch (_err) {
+      /* ignore */
+    }
+    if (res.error || (res.status !== 0 && res.status !== null)) {
+      console.error(
+        `Loop-guard fallback delivery failed: ${
+          String((res.stderr || '') + (res.error ? ` ${res.error.message}` : '')).slice(0, 300)
+        }`,
+      );
+      return false;
+    }
+    console.log('Loop-guard fallback: summary delivered via write-message');
+    return true;
+  } catch (err) {
+    console.error(`Loop-guard fallback delivery error: ${err && err.message}`);
+    return false;
+  }
+}
+
 program
   .name('bizagent-agent')
   .description('BizAgent OpenAI-compatible coding agent runtime')
@@ -303,6 +409,7 @@ module.exports = {
   loopEscalationTemperature,
   periodicToolLoop,
   maxIterations,
+  deliverFallbackSummary,
   LOOP_NUDGE_TEXT,
   LOOP_STRIDE_NUDGE_TEXT,
   LOOP_ESCALATE_TEXT,
@@ -751,7 +858,13 @@ if (require.main === module) {
             final.choices[0] &&
             final.choices[0].message &&
             final.choices[0].message.content;
-          if (text) console.log(text);
+          if (text) {
+            console.log(text);
+            // Deliver through the normal reply channel (hub mail for product
+            // agents, reserved reply body for hub turns) — stdout alone is
+            // debug-only and the interlocutor would see silence.
+            deliverFallbackSummary(text, { loopGuard: forceSummarize });
+          }
         } catch (_err) {
           /* ignore summary failure */
         }

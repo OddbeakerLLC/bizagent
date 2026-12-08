@@ -6,6 +6,7 @@ const {
   loopEscalationTemperature,
   periodicToolLoop,
   maxIterations,
+  deliverFallbackSummary,
   LOOP_NUDGE_TEXT,
   LOOP_STRIDE_NUDGE_TEXT,
   LOOP_ESCALATE_TEXT,
@@ -206,5 +207,93 @@ describe("loop escalation", () => {
     assert.match(LOOP_STRIDE_NUDGE_TEXT, /summarize/);
     assert.match(LOOP_ESCALATE_TEXT, /temperature has been raised/);
     assert.match(LOOP_ESCALATE_TEXT, /summarize now/);
+  });
+});
+
+describe("deliverFallbackSummary", () => {
+  const fs = require("fs");
+  const os = require("os");
+  const path = require("path");
+  const REPO_ROOT = path.join(__dirname, "..", "..");
+
+  function makeHub() {
+    const hub = fs.mkdtempSync(path.join(os.tmpdir(), "ba-fallback-"));
+    fs.mkdirSync(path.join(hub, "scripts"), { recursive: true });
+    fs.mkdirSync(path.join(hub, "agents", "ba"), { recursive: true });
+    // Thin wrapper: the delivery path must invoke <hub>/scripts/write-message.sh;
+    // delegate to the real repo script pointed back at the temp hub.
+    fs.writeFileSync(
+      path.join(hub, "scripts", "write-message.sh"),
+      `#!/usr/bin/env bash\nexec bash ${JSON.stringify(path.join(REPO_ROOT, "scripts", "write-message.sh"))} --hub ${JSON.stringify(hub)} "$@"\n`,
+    );
+    fs.chmodSync(path.join(hub, "scripts", "write-message.sh"), 0o755);
+    return hub;
+  }
+
+  function withEnv(env, fn) {
+    const saved = {};
+    const keys = ["BIZAGENT_AGENT_SLUG", "BIZAGENT_HUB", "BIZAGENT_CONVERSATION_ID", "BIZAGENT_HELPER"];
+    for (const k of keys) { saved[k] = process.env[k]; delete process.env[k]; }
+    for (const [k, v] of Object.entries(env)) {
+      if (v == null) delete process.env[k];
+      else process.env[k] = v;
+    }
+    try { return fn(); } finally {
+      for (const k of keys) {
+        if (saved[k] != null) process.env[k] = saved[k];
+        else delete process.env[k];
+      }
+    }
+  }
+
+  it("product agent: delivers the summary as hub mail via write-message.sh", () => {
+    const hub = makeHub();
+    withEnv({ BIZAGENT_AGENT_SLUG: "ba", BIZAGENT_HUB: hub, BIZAGENT_CONVERSATION_ID: "conv-123" }, () => {
+      const ok = deliverFallbackSummary("Completed steps 1-2; step 3 blocked.", { loopGuard: true });
+      assert.equal(ok, true);
+      const outbox = path.join(hub, "agents", "ba", "outbox");
+      const mails = fs.readdirSync(outbox).filter((f) => f.endsWith(".md"));
+      assert.equal(mails.length, 1, `expected 1 mail, got ${mails.length}`);
+      const mail = fs.readFileSync(path.join(outbox, mails[0]), "utf8");
+      assert.match(mail, /to: hub/);
+      assert.match(mail, /from: ba/);
+      assert.match(mail, /subject: Loop-guard fallback summary/);
+      assert.match(mail, /conversation_id: conv-123|conversation-id: conv-123/);
+      assert.match(mail, /step 3 blocked/);
+    });
+    fs.rmSync(hub, { recursive: true, force: true });
+  });
+
+  it("hub turn: fills an empty reserved reply body, never clobbers a written one", () => {
+    const hub = makeHub();
+    withEnv({ BIZAGENT_AGENT_SLUG: "hub", BIZAGENT_HUB: hub, BIZAGENT_CONVERSATION_ID: "conv abc/1" }, () => {
+      const reserved = path.join(hub, ".bizagent", "pending-replies", "conv_abc_1.body.md");
+      assert.equal(deliverFallbackSummary("fallback summary text", { loopGuard: true }), true);
+      assert.equal(fs.readFileSync(reserved, "utf8"), "fallback summary text\n");
+      // A reply the agent already wrote must never be overwritten.
+      fs.writeFileSync(reserved, "the real reply\n");
+      assert.equal(deliverFallbackSummary("fallback summary text", { loopGuard: true }), false);
+      assert.equal(fs.readFileSync(reserved, "utf8"), "the real reply\n");
+    });
+    fs.rmSync(hub, { recursive: true, force: true });
+  });
+
+  it("stays stdout-only without dispatch context and for helpers", () => {
+    const hub = makeHub();
+    withEnv({ BIZAGENT_AGENT_SLUG: null, BIZAGENT_HUB: hub }, () => {
+      assert.equal(deliverFallbackSummary("text", { loopGuard: true }), false);
+    });
+    withEnv({ BIZAGENT_AGENT_SLUG: "ba", BIZAGENT_HUB: hub, BIZAGENT_HELPER: "1" }, () => {
+      assert.equal(deliverFallbackSummary("text", { loopGuard: true }), false);
+    });
+    withEnv({ BIZAGENT_AGENT_SLUG: "ba", BIZAGENT_HUB: hub }, () => {
+      assert.equal(deliverFallbackSummary("", { loopGuard: true }), false, "empty summary: nothing to deliver");
+    });
+    assert.equal(
+      fs.existsSync(path.join(hub, "agents", "ba", "outbox")),
+      false,
+      "no outbox mail written in any of the skip cases",
+    );
+    fs.rmSync(hub, { recursive: true, force: true });
   });
 });

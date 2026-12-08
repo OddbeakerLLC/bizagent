@@ -128,6 +128,16 @@ grep -q 'BIZAGENT_AGENT_MAX_ITERATIONS_CEILING' "$SCRIPT_DIR/../agent-runtime/sr
   || fail "runtime missing BIZAGENT_AGENT_MAX_ITERATIONS_CEILING"
 grep -q 'BIZAGENT_AGENT_MAX_ITERATIONS_CEILING' "$SCRIPT_DIR/../.bizagent/env.example" \
   || fail "env.example missing BIZAGENT_AGENT_MAX_ITERATIONS_CEILING"
+# Fallback-summary delivery (2026-12-08): the forced no-tools summary must reach
+# the normal reply channel, not stdout-only debug logs.
+grep -q 'deliverFallbackSummary(text, { loopGuard: forceSummarize })' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
+  || fail "runtime fallback summary not wired to deliverFallbackSummary"
+grep -q "write-message.sh" "$SCRIPT_DIR/../agent-runtime/src/index.js" \
+  || fail "fallback delivery missing write-message.sh path"
+grep -q 'pending-replies' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
+  || fail "fallback delivery missing reserved reply body path (hub turns)"
+grep -q 'isHelperProcess()' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
+  || fail "fallback delivery missing helper guard"
 # Dispatcher wrapper: stderr pump must be an owned FIFO pump (bounded life),
 # not a procsub that lingers forever when a turn-spawned orphan holds the pipe.
 grep -q 'mkfifo "$errfifo"' "$SCRIPT_DIR/../control-plane/lib/dispatcher.js" \
