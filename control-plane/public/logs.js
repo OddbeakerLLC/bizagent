@@ -67,7 +67,10 @@ function isAtBottom(el) {
 // bottom. While checked, a pixel-step
 // timer advances the pane 1 px every n ms (n = 350 / line height, so one line
 // of travel per ~350 ms) until it reaches the bottom, then stops; new log
-// lines restart the timer. Checkbox off is plain manual scrolling.
+// lines restart the timer. When the backlog exceeds one full page of content
+// the timer doubles its pixels per tick (2 px) so the view catches up faster,
+// and returns to 1 px as soon as the backlog drops below one page — the
+// interval itself never changes. Checkbox off is plain manual scrolling.
 const LOGS_LINE_TRAVEL_MS = 350; // ms of auto-scroll travel per line of height
 const LOGS_SCROLL_FALLBACK_LINE = 24; // px, if line-height can't be measured
 const LOGS_CATCHUP_QUIET_MS = 1200; // backfill considered done after this much quiet
@@ -189,7 +192,13 @@ function logsScrollTick() {
     stopLogsScrollTimer();
     return;
   }
-  pane.scrollTop = Math.min(max, pane.scrollTop + 1); // 1 px per tick
+  // Adaptive speed (2026-12-11): while the backlog is more than one page of
+  // content, double the pixels per tick (2 px) to catch up faster; below one
+  // page, back to the normal 1 px step. The timer interval is unchanged —
+  // only the distance travelled per tick varies, so the smooth-scroll feel
+  // (one line of travel per ~350 ms at 1 px) is preserved.
+  const step = remaining > pane.clientHeight ? 2 : 1;
+  pane.scrollTop = Math.min(max, pane.scrollTop + step);
   logsLastAutoTop = pane.scrollTop;
 }
 

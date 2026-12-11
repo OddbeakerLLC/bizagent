@@ -212,7 +212,9 @@ grep -q "el.scrollTop = el.scrollHeight" "$ROOT/control-plane/public/app.js" \
 # writes are recognized and never toggle anything). The initial backfill snaps
 # straight to the bottom (no catch-up trickle); while checked, a pixel-step
 # timer advances the pane 1 px every 350/lineHeight ms (line height measured
-# from the rendered log). No rAF glide, no native smooth scroll.
+# from the rendered log), stepping 2 px per tick while the backlog exceeds one
+# page and back to 1 px below one page (interval unchanged). No rAF glide, no
+# native smooth scroll.
 grep -q "LOGS_LINE_TRAVEL_MS" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page missing the pixel-step pacing constant"
 grep -q "logsScrollIntervalMs" "$ROOT/control-plane/public/logs.js" \
@@ -235,7 +237,7 @@ grep -q "LOGS_CATCHUP_QUIET_MS" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page missing the initial-backfill catch-up window"
 grep -q "pane.scrollTop = pane.scrollHeight" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page missing the backfill snap-to-bottom"
-grep -q "20261208-logs-tail-on-select" "$ROOT/control-plane/public/logs.html" \
+grep -q "20261211-adaptive-scroll" "$ROOT/control-plane/public/logs.html" \
   || fail "logs.html missing logs.js cache-bust"
 # Tail-on-select (2026-12-08): selecting a specific file opens the stream WITH
 # the server's historical backfill (last ~32 KB, then live); 'All' stays
@@ -255,9 +257,10 @@ const src = fs.readFileSync(path.join(root, 'control-plane/public/logs.js'), 'ut
 // Minimal stub DOM good enough for logs.js: text nodes, a scrollable pane with
 // scrollHeight/scrollTop/clientHeight and listeners. scrollTop writes clamp to
 // [0, maxScroll] like a browser and fire the scroll listeners synchronously.
-// The pixel-step timer is a manual pump the harness drives tick by tick (one
-// 1px step per tick — getComputedStyle is absent in the sandbox, so the
-// fallback line height 24 applies deterministically: interval = 350/24 ms).
+// The pixel-step timer is a manual pump the harness drives tick by tick (the
+// step is 1 px, or 2 px while the backlog exceeds one page — getComputedStyle
+// is absent in the sandbox, so the fallback line height 24 applies
+// deterministically: interval = 350/24 ms).
 class StubText { constructor(t) { this.textContent = t; this.nodeType = 3; } }
 class StubEl {
   constructor(id) {
@@ -363,17 +366,35 @@ ok(pendingTimers() === 0 && pane.atBottom, 'still pinned at the bottom during ba
 await new Promise((r) => setTimeout(r, api.LOGS_CATCHUP_QUIET_MS + 300));
 ok(api.logsCatchup === false, 'catch-up ends after the quiet window');
 
-// 5. A live chunk arms the timer; appends never snap; one pixel per tick.
+// 5. A live chunk arms the timer; appends never snap; the backlog (300 px)
+//    exceeds one page (clientHeight 100), so each tick steps 2 px.
 const before = pane.scrollTop;
 api.ingestChunk({ slug: 'hub', text: 'x'.repeat(300) });
 ok(pendingTimers() === 1, 'live chunk starts the pixel-step timer');
+ok(pane.maxScroll - before > pane.clientHeight, 'live backlog starts above one page');
 ok(pane.scrollTop === before, 'live append does not force-scroll the viewport');
 pump(1);
-ok(pane.scrollTop === before + 1, `each tick scrolls exactly 1px (got ${pane.scrollTop - before}px)`);
+ok(pane.scrollTop === before + 2, `each tick steps 2px while >1 page behind (got +${pane.scrollTop - before}px)`);
 ok(checked === true, 'auto-scroll ticks never uncheck the box');
 pump(2000);
 ok(pendingTimers() === 0 && pane.atBottom, 'timer catches up to the tail and stops');
 ok(checked === true, 'reaching the tail does not toggle the checkbox');
+
+// 5b. Adaptive speed: 2 px per tick while the backlog exceeds one page,
+//     1 px per tick once it drops to/below one page — same timer, same
+//     interval, only the per-tick distance changes.
+api.ingestChunk({ slug: 'hub', text: 'q'.repeat(250) });
+ok(pendingTimers() === 1, 'adaptive: live chunk starts the timer');
+const adaptiveBefore = pane.scrollTop;
+ok(pane.maxScroll - adaptiveBefore === 250, 'adaptive: backlog starts at 250px (> one page)');
+pump(1);
+ok(pane.scrollTop === adaptiveBefore + 2, 'adaptive: >1 page behind steps 2px');
+pump(74); // 74 more 2px steps: 248 → 100 (2px while remaining > 100)
+ok(pane.maxScroll - pane.scrollTop === 100, 'adaptive: backlog reaches exactly one page after 2px steps');
+pump(1);
+ok(pane.maxScroll - pane.scrollTop === 99, 'adaptive: at one page of backlog steps 1px');
+pump(2000);
+ok(pendingTimers() === 0 && pane.atBottom, 'adaptive: timer still catches up and stops');
 
 // 6. A reader scroll-up while the timer runs UNCHECKS the follow box
 //    (checkbox is the single source of truth) and stops the timer.
@@ -6019,8 +6040,8 @@ grep -q 'logs_stream_tick_slow' "$ROOT/control-plane/lib/thinking-logs.js" \
   || fail "thinking-logs.js must log slow stream ticks"
 grep -q 'LOGS_STALL_WARN_MS' "$ROOT/control-plane/public/logs.js" \
   || fail "logs.js must detect client-side main-thread stalls"
-grep -q '20261208-logs-tail-on-select' "$ROOT/control-plane/public/logs.html" \
-  || fail "logs.html cache-bust missing for the tail-on-select pass"
+grep -q '20261211-adaptive-scroll' "$ROOT/control-plane/public/logs.html" \
+  || fail "logs.html cache-bust missing for the adaptive-scroll pass"
 # Functional: forced GC + a deliberate 2.2 s event-loop block must both be
 # captured end-to-end into a temp hub's structured.log (real logEvent path).
 node --expose-gc - "$ROOT" <<'NODE'
