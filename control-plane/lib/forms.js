@@ -29,6 +29,7 @@ const crypto = require('crypto');
 const { appDir, ensureDir, loadRegistry, agentsFromRegistry } = require('./config');
 const { writeFileAtomic } = require('./atomic-state');
 const { logEvent } = require('./log');
+const { formatStamp, stampFilenamesEnabled } = require('./mail-format');
 
 const FORM_ID_RE = /^[a-f0-9]{12}$/;
 const FORM_TTL_MS = 24 * 60 * 60 * 1000;
@@ -351,7 +352,13 @@ function rejectFormRequestFile(hub, file, reason) {
   ensureDir(destDir);
   const base = path.basename(file);
   let dest = path.join(destDir, base);
-  if (fs.existsSync(dest)) dest = path.join(destDir, `${Date.now()}-${base}`);
+  if (fs.existsSync(dest)) {
+    // Collision suffix: UTC stamp + counter (second-precision stamp alone can
+    // collide within the same second; the counter keeps it unique).
+    const stamp = formatStamp(Date.now());
+    dest = path.join(destDir, `${stamp}-${base}`);
+    for (let n = 1; fs.existsSync(dest); n += 1) dest = path.join(destDir, `${stamp}-${n}-${base}`);
+  }
   try {
     fs.renameSync(file, dest);
   } catch (_err) {
@@ -385,8 +392,10 @@ function writeFormRequestFile(hub, opts = {}) {
   parseFormRequestMessage(body); // throws when there is no dgen block
   const dir = formRequestsDir(hub);
   ensureDir(dir);
+  // Filename timestamp format is flag-gated (see mail-format.stampFilenamesEnabled).
+  const stamp = stampFilenamesEnabled(hub);
   let ts = Number.isFinite(opts.timestampMs) ? Math.floor(opts.timestampMs) : Date.now();
-  let file = path.join(dir, `${ts}-${from}.md`);
+  let file = path.join(dir, `${stamp ? formatStamp(ts) : String(Math.floor(ts))}-${from}.md`);
   for (let attempt = 0; attempt < 100; attempt += 1) {
     try {
       const header = requestingAgent ? `requesting-agent: ${requestingAgent}\n` : '';
@@ -394,8 +403,8 @@ function writeFormRequestFile(hub, opts = {}) {
       return { file, basename: path.basename(file) };
     } catch (err) {
       if (!err || err.code !== 'EEXIST') throw err;
-      ts += 1;
-      file = path.join(dir, `${ts}-${from}.md`);
+      ts += 1000;
+      file = path.join(dir, `${stamp ? formatStamp(ts) : String(Math.floor(ts))}-${from}.md`);
     }
   }
   throw new Error('could not allocate unique form-request filename');
@@ -424,9 +433,11 @@ function processFormRequestFiles(hub) {
     } catch (_err) {
       continue; // vanished mid-scan
     }
-    // Sender comes from the filename `<ts>-<from>.md`; the requesting agent
-    // (hub relaying for a product) is an optional header line.
-    const fromMatch = name.match(/^\d+-(.+)\.md$/);
+    // Sender comes from the filename `<utc-stamp>-<from>.md` (legacy v2 files
+    // may still carry `<epoch-ms>-<from>.md` until boot migration renames
+    // them); the requesting agent (hub relaying for a product) is an optional
+    // header line.
+    const fromMatch = name.match(/^(?:\d{4}-\d{2}-\d{2}T\d{6}Z|\d+)-(.+)\.md$/);
     const from = fromMatch ? fromMatch[1] : '';
     const requestingRaw = (text.match(/^requesting-agent:\s*(.+?)\s*$/m) || [])[1] || '';
     const requestingAgent = requestingRaw && /^[A-Za-z0-9_-]+$/.test(requestingRaw.trim())

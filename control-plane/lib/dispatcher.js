@@ -1254,19 +1254,25 @@ function pidAlive(pid) {
 }
 
 /**
- * Slug a turn file belongs to. Turn files are `agent-<slug>-<epoch-ms>-<id>.md`
- * (hub: `hub-<epoch-ms>-<id>.md`, turn id = `<epoch-ms>-<hex>`), passed as the
- * argument of `-f`. Parsing the actual argument pair — not a loose substring —
+ * Slug a turn file belongs to. Turn files are `agent-<slug>-<turn-id>.md`
+ * (hub: `hub-<turn-id>.md`), where the turn id is `<utc-stamp>-<hex>` since
+ * 2026-12-11 (`2026-12-11T214653Z-bc2727`) and was `<epoch-ms>-<hex>` before —
+ * both forms are accepted so turn files written by a previous CP build still
+ * resolve. The id is passed as the argument of `-f`. Parsing the actual
+ * argument pair — not a loose substring —
  * is what makes process-derived light state exact: a recycled pid or any
  * unrelated process cannot match, and a slug that is a prefix of another
  * (e.g. `beakernet` vs `beakernet-hw`) resolves to its own slug only.
  * Returns '' for anything that is not a turn file.
  */
+const TURN_ID_RE_SRC = String.raw`\d{4}-\d{2}-\d{2}T\d{6}Z|\d+`;
+const TURN_FILE_AGENT_RE = new RegExp(`^agent-(.+)-(${TURN_ID_RE_SRC})-[0-9a-f]+\\.md$`);
+const TURN_FILE_HUB_RE = new RegExp(`^hub-(${TURN_ID_RE_SRC})-[0-9a-f]+\\.md$`);
 function turnFileSlug(file) {
   const base = path.basename(String(file || ''));
-  const agent = /^agent-(.+)-(\d+)-[0-9a-f]+\.md$/.exec(base);
+  const agent = TURN_FILE_AGENT_RE.exec(base);
   if (agent) return agent[1];
-  if (/^hub-(\d+)-[0-9a-f]+\.md$/.test(base)) return 'hub';
+  if (TURN_FILE_HUB_RE.test(base)) return 'hub';
   return '';
 }
 

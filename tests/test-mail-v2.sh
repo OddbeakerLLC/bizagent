@@ -34,7 +34,7 @@ make_hub() { # $1 = name, $2 = mail_v2 (true/false)
   local hub="$TMP/$1"
   mkdir -p "$hub/agents/alpha/inbox/archive" "$hub/agents/beta/inbox/archive"
   cat > "$hub/registry.json" <<JSON
-{"settings":{"mail_v2":$2},"products":[{"slug":"alpha","name":"Alpha","agent_name":"Agent A","projects":[]},{"slug":"beta","name":"Beta","agent_name":"Agent B","projects":[]}]}
+{"settings":{"mail_v2":$2,"mail_filename_stamp":$2},"products":[{"slug":"alpha","name":"Alpha","agent_name":"Agent A","projects":[]},{"slug":"beta","name":"Beta","agent_name":"Agent B","projects":[]}]}
 JSON
   echo "$hub"
 }
@@ -51,11 +51,25 @@ const conv = require(path.join(ROOT, "control-plane/lib/conversations"));
 const assert = (cond, msg) => { if (!cond) { console.error("FAIL: " + msg); process.exit(1); } };
 
 // 1. filename round-trip (plain + room), legacy refusal, body round-trip.
-const name = mf.buildMailFilename({ timestampMs: 1700000000000, from: "alpha", to: "hub" });
-assert(name === "1700000000000--alpha--hub.md", "plain v2 filename: " + name);
+const name = mf.buildMailFilename({ timestampMs: 1700000000000, from: "alpha", to: "hub", stamp: true });
+assert(name === "2023-11-14T221320Z--alpha--hub.md", "plain v2 filename (UTC stamp): " + name);
 const parsed = mf.parseMailFilename(name);
 assert(parsed && parsed.timestampMs === 1700000000000 && parsed.from === "alpha" && parsed.to === "hub", "plain parse");
-const roomName = mf.buildMailFilename({ timestampMs: 1, from: "alpha", to: "room", roomId: "2026-12-08-room-x-abc123", roomKind: "floor-speech" });
+// UTC stamp invariants: fixed width, lexicographic sort is chronological
+// (incl. the month/year rollover), strict parse rejects non-calendar values.
+assert(mf.formatStamp(1700000000000) === "2023-11-14T221320Z", "formatStamp value");
+assert(mf.parseStamp("2023-11-14T221320Z") === 1700000000000, "parseStamp round-trip");
+assert(mf.parseStamp("2023-11-14T221320.5Z") === null && mf.parseStamp("2023-11-14T22132Z") === null, "parseStamp rejects wrong shapes");
+assert(mf.parseStamp("2023-13-40T996199Z") === null, "parseStamp rejects non-calendar values");
+const rollover = [Date.parse("2023-12-31T23:59:59Z"), Date.parse("2024-01-01T00:00:00Z")].map((ms) => mf.buildMailFilename({ timestampMs: ms, from: "a", to: "b", stamp: true }));
+assert(rollover[0] < rollover[1], "stamp sort crosses the year boundary: " + rollover.join(" < "));
+const seq = [1700000000000, 1700000001000, 1700000002000].map((ms) => mf.buildMailFilename({ timestampMs: ms, from: "a", to: "b", stamp: true }));
+assert(seq[0] < seq[1] && seq[1] < seq[2], "lexicographic stamp sort is chronological");
+// Legacy epoch-ms v2 filenames (pre-2026-12-11) still parse; boot migrates them.
+const legacyParsed = mf.parseMailFilename("1797025622028--alpha--hub.md");
+assert(legacyParsed && legacyParsed.timestampMs === 1797025622028 && legacyParsed.from === "alpha" && legacyParsed.to === "hub", "legacy epoch-ms v2 filename still parses");
+assert(mf.parseMailFilename("2026-13-40T996199Z--alpha--hub.md") === null, "invalid stamp filename parses as null");
+const roomName = mf.buildMailFilename({ timestampMs: 1, from: "alpha", to: "room", roomId: "2026-12-08-room-x-abc123", roomKind: "floor-speech", stamp: true });
 const roomParsed = mf.parseMailFilename(roomName);
 assert(roomParsed && roomParsed.to === "room" && roomParsed.roomId === "2026-12-08-room-x-abc123" && roomParsed.roomKind === "floor-speech", "room filename round-trip");
 assert(mf.parseMailFilename("2026-12-08-alpha-subject.md") === null, "legacy filename parses as null under v2");
@@ -69,10 +83,10 @@ assert(mf.mailSubjectFrom(body, name) === "Short subject", "v2 subject via mailS
 
 // 2. writeMailFile collision bump keeps the filename parseable (scratch dir).
 const scratch = path.join(hub, ".bizagent", "scratch-collision");
-const w1 = mf.writeMailFile(scratch, { timestampMs: 1700000000001, from: "alpha", to: "beta", subject: "s", body: "b" });
-const w2 = mf.writeMailFile(scratch, { timestampMs: 1700000000001, from: "alpha", to: "beta", subject: "s", body: "b2" });
+const w1 = mf.writeMailFile(scratch, { timestampMs: 1700000000001, from: "alpha", to: "beta", subject: "s", body: "b", stamp: true });
+const w2 = mf.writeMailFile(scratch, { timestampMs: 1700000000001, from: "alpha", to: "beta", subject: "s", body: "b2", stamp: true });
 assert(w1.basename !== w2.basename, "collision bump produces a unique name");
-assert(mf.parseMailFilename(w2.basename).timestampMs === 1700000000002, "bump is +1 ms, still parseable");
+assert(mf.parseMailFilename(w2.basename).timestampMs === 1700000001000, "bump is +1 s (second-precision stamp), still parseable");
 
 // 3. writeOutboxMessage v2: single hub-wide outbox, no frontmatter, guards.
 const c1 = conv.createConversation(hub, "Alpha chat", { products: ["alpha"] });
@@ -108,15 +122,15 @@ assert(alphaInbox.length === 1, "hub→agent delivered to the agent inbox");
 assert(conv.getPendingAgentWorkConversationId(hub, "alpha") === c1.id, "pending agent work bound via sidecar cid");
 
 // 5. guards: user mail only from hub (held, like legacy); junk + unknown recipient quarantined.
-mf.writeMailFile(path.join(hub, "outbox"), { from: "alpha", to: "user", subject: "sneak", body: "no" });
-mf.writeMailFile(path.join(hub, "outbox"), { from: "alpha", to: "nosuch", subject: "lost", body: "no" });
+mf.writeMailFile(path.join(hub, "outbox"), { from: "alpha", to: "user", subject: "sneak", body: "no", stamp: true });
+mf.writeMailFile(path.join(hub, "outbox"), { from: "alpha", to: "nosuch", subject: "lost", body: "no", stamp: true });
 fs.writeFileSync(path.join(hub, "outbox", "garbage.md"), "not a v2 mail\n");
 const routed2 = mail.routeOutboxes(hub);
 assert(routed2.warnings >= 2 && routed2.quarantined >= 1, "user-guard + unknown-recipient warnings, quarantine count");
 const qdir = path.join(hub, ".bizagent", "quarantine");
 assert(fs.existsSync(qdir) && fs.readdirSync(qdir).some((f) => f === "garbage.md"), "unparseable mail quarantined");
 const leftInOutbox = fs.readdirSync(path.join(hub, "outbox")).filter((f) => f.endsWith(".md")).sort();
-assert(leftInOutbox.length === 2 && /--alpha--nosuch\.md$/.test(leftInOutbox[0]) && /--alpha--user\.md$/.test(leftInOutbox[1]), "non-hub user mail held + unknown recipient left with WARN (legacy parity), never delivered");
+assert(leftInOutbox.length === 2 && leftInOutbox.some((f) => /--alpha--nosuch\.md$/.test(f)) && leftInOutbox.some((f) => /--alpha--user\.md$/.test(f)), "non-hub user mail held + unknown recipient left with WARN (legacy parity), never delivered");
 
 // 6. deferred poller: due file delivered, future file stays.
 const defDir = mf.deferredDir(hub);
@@ -151,6 +165,24 @@ mail.routeOutboxes(hub);
 const hubGot = fs.readdirSync(path.join(hub, "inbox")).some((f) => mf.parseMailFilename(f) && mf.parseMailFilename(f).from === "alpha");
 const betaGot = fs.readdirSync(path.join(hub, "agents/beta/inbox")).some((f) => mf.parseMailFilename(f) && mf.parseMailFilename(f).from === "alpha");
 assert(hubGot && betaGot, "room broadcast delivered to chair + participants (sender excluded)");
+
+// 9. migrateEpochMailFilenames: legacy epoch-ms v2 names -> UTC stamps,
+// timestamp preserved, junk untouched, idempotent.
+const migDir = path.join(hub, ".bizagent", "scratch-migrate");
+fs.mkdirSync(migDir, { recursive: true });
+fs.writeFileSync(path.join(migDir, "1797025622028--alpha--hub.md"), "Subject A\n\nbody A\n");
+fs.writeFileSync(path.join(migDir, "1797025622029--hub--beta.md"), "Subject B\n\nbody B\n");
+fs.writeFileSync(path.join(migDir, "2026-12-11T214653Z--alpha--hub.md"), "already stamped\n");
+fs.writeFileSync(path.join(migDir, "garbage.md"), "not v2\n");
+const renamed = mf.migrateEpochMailFilenames([migDir]);
+assert(renamed === 2, "migration renames exactly the legacy epoch files, got " + renamed);
+assert(fs.existsSync(path.join(migDir, "2026-12-11T214653Z--alpha--hub.md")), "already-stamped file untouched");
+assert(fs.existsSync(path.join(migDir, "garbage.md")), "junk file untouched");
+const migNames = fs.readdirSync(migDir).filter((f) => /--alpha--hub\.md$/.test(f));
+assert(migNames.length === 2 && migNames.every((f) => mf.parseMailFilename(f) !== null), "migrated names parse");
+const migParsed = mf.parseMailFilename(migNames.find((f) => f !== "2026-12-11T214653Z--alpha--hub.md"));
+assert(migParsed && migParsed.timestampMs === 1797025622000, "migration preserves the original timestamp to stamp (second) precision");
+assert(mf.migrateEpochMailFilenames([migDir]) === 0, "migration is idempotent");
 ' 2>&1 || fail "v2 in-process block"
 
 # --- Part 2: legacy mode unchanged with the flag off --------------------------
@@ -166,12 +198,41 @@ const written = mail.writeOutboxMessage(hub, { from: "alpha", to: "beta", subjec
 assert(written.outbox === path.join(hub, "agents/alpha/outbox"), "legacy per-agent outbox with the flag off");
 const text = fs.readFileSync(written.file, "utf8");
 assert(text.startsWith("---\nfrom: alpha"), "legacy frontmatter intact");
-assert(/^2026-12-08-/.test(path.basename(written.file)), "legacy date filename");
+assert(/^\d{4}-\d{2}-\d{2}-/.test(path.basename(written.file)), "legacy date filename (date-prefixed, not hardcoded to a fixed day)");
 assert(mf.mailV2Enabled(hub) === false, "flag reads false");
 mail.routeOutboxes(hub);
 const delivered = fs.readdirSync(path.join(hub, "agents/beta/inbox")).filter((f) => f.endsWith(".md"));
 assert(delivered.length === 1 && delivered[0] === path.basename(written.file), "legacy routing delivers the legacy file");
 ' 2>&1 || fail "legacy-mode block"
+
+# --- Part 2b: v2 with the stamp flag OFF still emits epoch-ms filenames -------
+# (rollout compat: between the code sync and the operator's CP restart the
+# running control plane parses epoch-ms only, so emission stays epoch until
+# settings.mail_filename_stamp flips together with the restart.)
+HUB="$(make_hub v2epochhub true)" TEST_ROOT="$ROOT" node -e '
+const fs = require("fs");
+const path = require("path");
+const ROOT = process.env.TEST_ROOT;
+const hub = process.env.HUB;
+const mail = require(path.join(ROOT, "control-plane/lib/mail"));
+const mf = require(path.join(ROOT, "control-plane/lib/mail-format"));
+const assert = (cond, msg) => { if (!cond) { console.error("FAIL: " + msg); process.exit(1); } };
+// The make_hub template tied the stamp flag to mail_v2; flip it off here.
+const regPath = path.join(hub, "registry.json");
+const reg = JSON.parse(fs.readFileSync(regPath, "utf8"));
+reg.settings.mail_filename_stamp = false;
+fs.writeFileSync(regPath, JSON.stringify(reg));
+assert(mf.mailV2Enabled(hub) === true && mf.stampFilenamesEnabled(hub) === false, "v2 on, stamp emission off");
+const written = mail.writeOutboxMessage(hub, { from: "alpha", to: "hub", subject: "epoch compat", body: "pre-restart write" });
+assert(/^[0-9]+--alpha--hub\.md$/.test(written.basename), "stamp-off v2 write is epoch-ms: " + written.basename);
+assert(mf.parseMailFilename(written.basename) !== null, "epoch name parses under the new parser too");
+// Deferred poller delivery also stays epoch while the flag is off.
+const defDir = mf.deferredDir(hub);
+mf.writeMailFile(defDir, { timestampMs: Date.now() - 60000, from: "hub", to: "beta", subject: "wake: due", body: "b" });
+mail.routeOutboxes(hub);
+const betaInbox = fs.readdirSync(path.join(hub, "agents/beta/inbox")).filter((f) => f.endsWith(".md"));
+assert(betaInbox.length === 1 && /^[0-9]+--hub--beta\.md$/.test(betaInbox[0]), "stamp-off deferred delivery keeps epoch names");
+' 2>&1 || fail "stamp-off compat block"
 
 # --- Part 3: real-script e2e (send-message.sh, request-form.sh, defer.sh) -----
 HUB="$(make_hub e2ehub true)"
@@ -184,7 +245,7 @@ conv.createConversation(process.env.HUB, "Alpha chat", { products: ["alpha"] });
 # send-message.sh writes the v2 envelope into the single outbox.
 "$TMP/scripts/send-message.sh" --hub "$HUB" --to hub --from alpha --subject "smoke send" --body "e2e body" >/dev/null 2>&1 \
   || fail "send-message.sh exited nonzero"
-SENDFILE="$(ls "$HUB/outbox" | grep -E '^[0-9]+--alpha--hub\.md$' | head -1)"
+SENDFILE="$(ls "$HUB/outbox" | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z--alpha--hub\.md$' | head -1)"
 [ -n "$SENDFILE" ] || fail "send-message.sh wrote no v2 outbox file"
 [ "$(head -1 "$HUB/outbox/$SENDFILE")" = "smoke send" ] || fail "subject is not the first body line"
 [ -z "$(sed -n '2p' "$HUB/outbox/$SENDFILE")" ] || fail "no blank line after subject"
@@ -201,7 +262,7 @@ fi
 
 # route-once delivers the agent mail.
 node "$TMP/scripts/bizagent-control-plane.js" route-once --hub "$HUB" >/dev/null 2>&1 || fail "route-once failed"
-ls "$HUB/inbox" | grep -qE '^[0-9]+--alpha--hub\.md$' || fail "routed mail not in hub inbox"
+ls "$HUB/inbox" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z--alpha--hub\.md$' || fail "routed mail not in hub inbox"
 
 # request-form.sh: dgen tokens inside <{...}>; buttons row is also a <{...}> row.
 cat > "$TMP/form-body.md" <<'EOF'
@@ -215,7 +276,7 @@ Please provide the deploy token.
 EOF
 "$TMP/scripts/request-form.sh" --hub "$HUB" --title "Deploy token" --from alpha --body-file "$TMP/form-body.md" >/dev/null 2>&1 \
   || fail "request-form.sh exited nonzero"
-ls "$HUB/.bizagent/form-requests" 2>/dev/null | grep -qE '^[0-9]+-alpha\.md$' || fail "form-request file not in .bizagent/form-requests/"
+ls "$HUB/.bizagent/form-requests" 2>/dev/null | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z-alpha\.md$' || fail "form-request file not in .bizagent/form-requests/"
 count_cards() {
   TEST_ROOT="$ROOT" HUB="$HUB" node -e '
 const path = require("path");
@@ -236,24 +297,24 @@ AFTER_CARDS="$(count_cards)"
 # defer.sh v2: deferred directory + poller backend, no defer-wake mail.
 "$TMP/scripts/defer.sh" --hub "$HUB" --to alpha --from hub --in 10m --once-key "t:v2defer" \
   --subject "wake: later test" --body "later body" >/dev/null 2>&1 || fail "defer.sh v2 exited nonzero"
-DEFFILE="$(ls "$HUB/.bizagent/deferred" 2>/dev/null | grep -E '^[0-9]+--hub--alpha\.md$' | head -1)"
+DEFFILE="$(ls "$HUB/.bizagent/deferred" 2>/dev/null | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z--hub--alpha\.md$' | head -1)"
 [ -n "$DEFFILE" ] || fail "defer.sh v2 wrote no .bizagent/deferred file"
-DUE_MS="${DEFFILE%%--*}"
-NOW_MS="$(date +%s)000"
-[ "$DUE_MS" -gt "$NOW_MS" ] || fail "deferred filename timestamp is not in the future"
+DUE_S="$(python3 -c "import datetime,sys; print(int(datetime.datetime.strptime(sys.argv[1],'%Y-%m-%dT%H%M%SZ').replace(tzinfo=datetime.timezone.utc).timestamp()))" "${DEFFILE%%--*}")"
+NOW_S="$(date +%s)"
+[ "$DUE_S" -gt "$NOW_S" ] || fail "deferred filename timestamp is not in the future"
 grep -q '"timer_backend": "poller"' "$HUB/.bizagent/defer/pending/"*.json || fail "pending meta does not use the poller backend"
 # Not yet due → stays; force due by renaming to a past timestamp → delivered.
 node "$TMP/scripts/bizagent-control-plane.js" route-once --hub "$HUB" >/dev/null 2>&1
 [ -f "$HUB/.bizagent/deferred/$DEFFILE" ] || fail "future deferred mail delivered early"
-PAST="$((NOW_MS - 60000))--hub--alpha.md"
+PAST="$(( (NOW_S - 60) * 1000 ))--hub--alpha.md"
 mv "$HUB/.bizagent/deferred/$DEFFILE" "$HUB/.bizagent/deferred/$PAST"
 node "$TMP/scripts/bizagent-control-plane.js" route-once --hub "$HUB" >/dev/null 2>&1
-ls "$HUB/agents/alpha/inbox" | grep -qE '^[0-9]+--hub--alpha\.md$' || fail "due deferred mail not delivered to alpha inbox"
+ls "$HUB/agents/alpha/inbox" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z--hub--alpha\.md$' || fail "due deferred mail not delivered to alpha inbox (legacy epoch deferred name migrates to a stamp on delivery)"
 
 # defer.sh --cancel removes the pending deferred file.
 "$TMP/scripts/defer.sh" --hub "$HUB" --to alpha --from hub --in 10m --once-key "t:v2cancel" \
   --subject "wake: cancel me" --body "cancel body" >/dev/null 2>&1 || fail "defer.sh (cancel target) failed"
-CFILE="$(ls "$HUB/.bizagent/deferred" | grep -E '^[0-9]+--hub--alpha\.md$' | head -1)"
+CFILE="$(ls "$HUB/.bizagent/deferred" | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z--hub--alpha\.md$' | head -1)"
 [ -n "$CFILE" ] || fail "cancel-target deferred file missing"
 CJSON="$(grep -l "$CFILE" "$HUB/.bizagent/defer/pending/"*.json | head -1)"
 [ -n "$CJSON" ] || fail "pending meta for the cancel target not found"

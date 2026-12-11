@@ -7,6 +7,7 @@ const {
   mailSubjectFrom,
   parseMailFilename,
   recordMailConversationId,
+  formatStamp,
 } = require('./mail-format');
 
 const MAX_RECENT_TURNS = 12;
@@ -619,7 +620,9 @@ function buildHubTurnPrompt(hub, opts) {
   const safety = require('./hub-turn-safety');
   const reservedBodyAbs = safety.prepareReservedReplyBody(hub, convId);
 
-  const turnId = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  // Turn id: UTC stamp + hex suffix (readable at a glance; hex keeps it unique
+  // within the same second). Same id is used in latency logs as turn_id.
+  const turnId = `${formatStamp(Date.now())}-${Math.random().toString(16).slice(2, 8)}`;
   const turnFile = path.join(hubTurnsDir(hub), `hub-${turnId}.md`);
 
   logLatency(hub, 'build_hub_turn_prompt', (Date.now() - start) / 1000, {
@@ -855,7 +858,7 @@ function buildAgentTurnPrompt(hub, slug) {
     ].join('\n');
   });
 
-  const turnId = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const turnId = `${formatStamp(Date.now())}-${Math.random().toString(16).slice(2, 8)}`;
   const turnFile = path.join(hubTurnsDir(hub), `agent-${slug}-${turnId}.md`);
   const subjectHint = subjects.length ? subjects.join('; ') : '(none)';
 

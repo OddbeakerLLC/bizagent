@@ -2892,6 +2892,36 @@ function start(hubInput) {
     // unrouted outbox mail, stale locks/pidfiles, interrupted dispatches).
     // Runs before writePidFile so a stale predecessor pidfile is still visible.
     runStartupRecovery(config, require("./lib/dispatcher"));
+    // One-time-per-boot filename migration (2026-12-11 operator decision):
+    // rename legacy epoch-ms v2 mail filenames to the human-readable UTC stamp
+    // format on the live pending surfaces (outbox, inboxes, deferred,
+    // form-requests). Runs only while the stamp-emission flag is on — the same
+    // window in which writers emit stamps — so a directory never mixes the two
+    // formats for longer than one boot. Archives/quarantine are historical
+    // record and untouched.
+    try {
+      const mailFormat = require("./lib/mail-format");
+      if (mailFormat.stampFilenamesEnabled(config.hub)) {
+        const migrated = mailFormat.migrateEpochMailFilenames([
+          path.join(config.hub, "outbox"),
+          path.join(config.hub, "inbox"),
+          path.join(config.hub, ".bizagent", "deferred"),
+          path.join(config.hub, ".bizagent", "form-requests"),
+          ...(() => {
+            try {
+              return fs.readdirSync(path.join(config.hub, "agents"), { withFileTypes: true })
+                .filter((e) => e.isDirectory())
+                .map((e) => path.join(config.hub, "agents", e.name, "inbox"));
+            } catch (_err) {
+              return [];
+            }
+          })(),
+        ]);
+        if (migrated > 0) {
+          logEvent(config.hub, { event: "mail_filename_stamp_migration", renamed: migrated });
+        }
+      }
+    } catch (_err) { /* never block boot over a rename sweep */ }
     // Own the pidfile for the lifetime of this process (systemd, nohup, or bare node).
     writePidFile(config.hub);
     runTick(config);

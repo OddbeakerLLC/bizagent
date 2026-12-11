@@ -6,7 +6,8 @@
 #     (--body TEXT | --body-file PATH | body on stdin) [--conversation-id ID]
 #     [--allow-stale-body-file]
 #
-# The filename is the envelope: `<epoch-ms>--<from>--<to>.md`; the body is the
+# The filename is the envelope: `<utc-stamp>--<from>--<to>.md` where the stamp
+# is human-readable UTC (`2026-12-11T214653Z`); the body is the
 # subject line, a blank line, and the message. The script only writes the mail
 # file into the hub's single outbox — the control-plane router does delivery.
 #

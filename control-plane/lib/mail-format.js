@@ -1,9 +1,19 @@
 /**
  * mail-format.js — filename-is-the-envelope mail format ("v2").
  *
- * Operator decisions (2026-12-08, docs/2026-12-08-framework-rework-plan.md):
- *  - Filename: `<epoch-ms>--<from>--<to>.md` (plain Unix epoch-ms; `--` field
- *    separator so slugs may keep their single hyphens). No YAML frontmatter.
+ * Operator decisions (2026-12-08, docs/2026-12-08-framework-rework-plan.md;
+ * timestamp format revised 2026-12-11, operator decision):
+ *  - Filename: `<utc-stamp>--<from>--<to>.md` where `<utc-stamp>` is a
+ *    human-readable UTC timestamp, `YYYY-MM-DDTHHMMSSZ` (e.g.
+ *    `2026-12-11T214653Z`). Fixed width, so lexicographic filename sort is
+ *    chronological; the `Z` makes UTC unambiguous; no `--` inside the stamp so
+ *    the field separator stays parseable. (Originally plain Unix epoch-ms;
+ *    switched so filenames read at a glance without a conversion step.)
+ *    Legacy epoch-ms v2 filenames still parse (see parseMailFilename) and are
+ *    renamed to the stamp format at CP boot (migrateEpochMailFilenames).
+ *    EMISSION of stamps is flag-gated (`settings.mail_filename_stamp`) so the
+ *    format switch rides the operator's CP-restart window: while the flag is
+ *    off, writers emit epoch-ms names the running pre-restart CP still parses.
  *  - Body: subject line, blank line, message body. Nothing else.
  *  - One hub-wide outbox for the entire hub; the filename carries from/to and
  *    the send path just writes there (routing still happens in the router).
@@ -15,7 +25,7 @@
  *  - Cutover assumes empty mailboxes: no legacy-format parsing window.
  *
  * Room mail (multi-agent chat rooms) keeps its metadata in the filename:
- * `<epoch-ms>--<from>--room--<roomId>--<roomKind>.md` — `to` is the literal
+ * `<utc-stamp>--<from>--room--<roomId>--<roomKind>.md` — `to` is the literal
  * `room`, followed by the room's conversation id and the room kind.
  *
  * Conversation threading: the v2 body/filename has no conversation_id home.
@@ -33,6 +43,32 @@ const SEP = '--';
 const ROOM_TO = 'room';
 const VALID_SLUG = /^[A-Za-z0-9_-]+$/;
 
+/** Human-readable UTC filename stamp: `YYYY-MM-DDTHHMMSSZ` (fixed width). */
+const STAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})(\d{2})(\d{2})Z$/;
+
+/**
+ * Format an epoch-ms value as the UTC filename stamp (truncated to whole
+ * seconds — the stamp is deliberately second-precision so it stays readable;
+ * collision bumps move whole seconds, see writeMailFile).
+ */
+function formatStamp(ms) {
+  const t = Number.isFinite(ms) ? Math.floor(ms) : Date.now();
+  const d = new Date(Math.floor(t / 1000) * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}` +
+    `T${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}Z`;
+}
+
+/** Inverse of formatStamp. Strict: rejects out-of-calendar values. Returns ms. */
+function parseStamp(str) {
+  const m = STAMP_RE.exec(String(str || ''));
+  if (!m) return null;
+  const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+  if (!Number.isFinite(ms)) return null;
+  // Round-trip guard: rejects e.g. month 13 / Feb 30 that Date.UTC would roll over.
+  return formatStamp(ms) === m[0] ? ms : null;
+}
+
 /** Registry settings flag that activates the v2 mail machinery. */
 function mailV2Enabled(hub) {
   try {
@@ -44,11 +80,32 @@ function mailV2Enabled(hub) {
 }
 
 /**
+ * Registry settings flag that switches filename timestamps from epoch-ms to
+ * the human-readable UTC stamp (2026-12-11 operator decision). Emission is
+ * gated so the switch can ride the operator's CP-restart window: while the
+ * flag is off every writer keeps emitting epoch-ms names, which the running
+ * (pre-restart) control plane still parses. The parser accepts BOTH formats
+ * unconditionally, so flipping the flag never orphans in-flight mail — the
+ * boot migration renames leftover epoch names once stamps are active.
+ */
+function stampFilenamesEnabled(hub) {
+  try {
+    const registry = loadRegistry(hub);
+    return Boolean(registry && registry.settings && registry.settings.mail_filename_stamp === true);
+  } catch (_err) {
+    return false;
+  }
+}
+
+/**
  * Build a v2 mail filename. `to: room` room mail carries roomId + roomKind.
+ * `opts.stamp` selects the UTC-stamp timestamp (default: epoch-ms — emission
+ * format is flag-gated, see stampFilenamesEnabled).
  */
 function buildMailFilename(opts = {}) {
   const ts = Number.isFinite(opts.timestampMs) ? Math.floor(opts.timestampMs) : Date.now();
-  const parts = [ts, opts.from, opts.to];
+  const tsField = opts.stamp ? formatStamp(ts) : String(Math.floor(ts));
+  const parts = [tsField, opts.from, opts.to];
   if (opts.to === ROOM_TO) parts.push(opts.roomId || '', opts.roomKind || '');
   return `${parts.join(SEP)}.md`;
 }
@@ -57,6 +114,9 @@ function buildMailFilename(opts = {}) {
  * Parse a v2 mail filename. Returns null for anything that is not exactly the
  * v2 envelope (legacy `YYYY-MM-DD-from-slug.md` files parse as null — under
  * v2 they are quarantined by the router, per the empty-mailbox cutover).
+ * The timestamp field is the UTC stamp (`2026-12-11T214653Z`); the original
+ * epoch-ms form (`1797025622028`) is still accepted so v2 mail written before
+ * the 2026-12-11 stamp switch keeps routing — boot migrates those names.
  */
 function parseMailFilename(name) {
   const base = String(name || '');
@@ -65,7 +125,9 @@ function parseMailFilename(name) {
   const sep1 = stem.indexOf(SEP);
   if (sep1 <= 0) return null;
   const tsRaw = stem.slice(0, sep1);
-  if (!/^\d+$/.test(tsRaw)) return null;
+  let timestampMs = parseStamp(tsRaw);
+  if (timestampMs === null && /^\d+$/.test(tsRaw)) timestampMs = Number(tsRaw); // legacy epoch-ms
+  if (timestampMs === null) return null;
   const parts = stem.slice(sep1 + SEP.length).split(SEP);
   if (parts.length < 2) return null;
   const from = parts[0];
@@ -83,7 +145,7 @@ function parseMailFilename(name) {
   }
   if (!VALID_SLUG.test(from) || !VALID_SLUG.test(to)) return null;
   if ((roomId && !VALID_SLUG.test(roomId)) || (roomKind && !VALID_SLUG.test(roomKind))) return null;
-  return { timestampMs: Number(tsRaw), from, to, roomId, roomKind };
+  return { timestampMs, from, to, roomId, roomKind };
 }
 
 /** Subject line + blank line + body (trailing newline normalized). */
@@ -104,8 +166,9 @@ function parseMailBody(text) {
 }
 
 /**
- * Write a v2 mail file. Uniqueness comes from bumping the epoch-ms by 1 ms
- * on collision (no random suffix — the filename stays fully parseable).
+ * Write a v2 mail file. Uniqueness comes from bumping the timestamp by one
+ * second on collision (no random suffix — the filename stays fully parseable).
+ * `opts.stamp` selects the UTC-stamp filename format (flag-gated emission).
  */
 function writeMailFile(dir, opts = {}) {
   ensureDir(dir);
@@ -117,11 +180,49 @@ function writeMailFile(dir, opts = {}) {
       return { file, basename: path.basename(file), timestampMs: ts };
     } catch (err) {
       if (!err || err.code !== 'EEXIST') throw err;
-      ts += 1;
+      ts += 1000;
       file = path.join(dir, buildMailFilename({ ...opts, timestampMs: ts }));
     }
   }
   throw new Error(`could not allocate unique v2 mail filename in ${dir}`);
+}
+
+/**
+ * One-time rollout migration (2026-12-11 operator decision): rename legacy
+ * epoch-ms v2 mail filenames (`<epoch-ms>--<from>--<to>.md`) to the
+ * human-readable UTC stamp format, preserving each file's timestamp (the
+ * scheduled send time of deferred mail survives). Only live pending surfaces
+ * are migrated — archive/ and quarantine/ are historical record and stay as
+ * written. Idempotent: stamp-named files never match the legacy pattern.
+ * Returns the number of renames.
+ */
+function migrateEpochMailFilenames(dirs) {
+  let renamed = 0;
+  for (const dir of Array.isArray(dirs) ? dirs : [dirs]) {
+    let names = [];
+    try {
+      names = fs.readdirSync(dir);
+    } catch (_err) {
+      continue; // directory does not exist yet — nothing to migrate
+    }
+    for (const name of names) {
+      if (!name.endsWith('.md') || !/^\d+--/.test(name)) continue;
+      const parsed = parseMailFilename(name);
+      if (!parsed) continue;
+      const file = path.join(dir, name);
+      let ts = parsed.timestampMs;
+      let dest = path.join(dir, buildMailFilename({ ...parsed, timestampMs: ts, stamp: true }));
+      while (fs.existsSync(dest)) {
+        ts += 1000;
+        dest = path.join(dir, buildMailFilename({ ...parsed, timestampMs: ts, stamp: true }));
+      }
+      try {
+        fs.renameSync(file, dest);
+        renamed += 1;
+      } catch (_err) { /* vanished mid-scan or transient — retried next boot */ }
+    }
+  }
+  return renamed;
 }
 
 /** Read + parse a v2 mail file. Returns null when missing or not v2. */
@@ -204,6 +305,7 @@ function deferredDir(hub) {
  */
 function deliverDueDeferredMail(hub, nowMs = Date.now()) {
   const dir = deferredDir(hub);
+  const stamp = stampFilenamesEnabled(hub);
   let names = [];
   try {
     names = fs.readdirSync(dir).filter((n) => n.endsWith('.md')).sort();
@@ -228,12 +330,15 @@ function deliverDueDeferredMail(hub, nowMs = Date.now()) {
       continue;
     }
     ensureDir(dest);
+    // Rebuild the destination name in the ACTIVE format (a legacy epoch-ms
+    // deferred name normalizes to the UTC stamp on delivery once stamps are
+    // enabled); bump on collision.
     let ts = parsed.timestampMs;
-    let destName = name;
+    let destName = buildMailFilename({ ...parsed, timestampMs: ts, stamp });
     let destFile = path.join(dest, destName);
     while (fs.existsSync(destFile)) {
-      ts += 1;
-      destName = buildMailFilename({ ...parsed, timestampMs: ts });
+      ts += 1000;
+      destName = buildMailFilename({ ...parsed, timestampMs: ts, stamp });
       destFile = path.join(dest, destName);
     }
     try {
@@ -272,13 +377,17 @@ module.exports = {
   buildMailFilename,
   deferredDir,
   deliverDueDeferredMail,
+  formatStamp,
   lookupMailConversationId,
   mailCidsFile,
   mailSubjectFrom,
   mailV2Enabled,
+  migrateEpochMailFilenames,
   parseMailBody,
   parseMailFilename,
+  parseStamp,
   readMailFile,
   recordMailConversationId,
+  stampFilenamesEnabled,
   writeMailFile,
 };

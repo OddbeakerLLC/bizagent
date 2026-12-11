@@ -18,11 +18,13 @@ const {
   buildMailBody,
   buildMailFilename,
   deliverDueDeferredMail,
+  formatStamp,
   lookupMailConversationId,
   mailV2Enabled,
   parseMailBody,
   parseMailFilename,
   recordMailConversationId,
+  stampFilenamesEnabled,
   writeMailFile,
 } = require('./mail-format');
 const {
@@ -210,7 +212,11 @@ function quarantineOutboxFile(hub, file, reason) {
   const base = path.basename(file);
   let dest = path.join(destDir, base);
   if (fs.existsSync(dest)) {
-    dest = path.join(destDir, `${Date.now()}-${base}`);
+    // Collision suffix: UTC stamp + counter (second-precision stamp alone can
+    // collide within the same second; the counter keeps it unique).
+    const stamp = formatStamp(Date.now());
+    dest = path.join(destDir, `${stamp}-${base}`);
+    for (let n = 1; fs.existsSync(dest); n += 1) dest = path.join(destDir, `${stamp}-${n}-${base}`);
   }
   try {
     fs.renameSync(file, dest);
@@ -260,7 +266,11 @@ function quarantineInboxMail(hub, slug, reason) {
   for (const file of files) {
     const base = path.basename(file);
     let dest = path.join(destDir, base);
-    if (fs.existsSync(dest)) dest = path.join(destDir, `${Date.now()}-${base}`);
+    if (fs.existsSync(dest)) {
+      const stamp = formatStamp(Date.now());
+      dest = path.join(destDir, `${stamp}-${base}`);
+      for (let n = 1; fs.existsSync(dest); n += 1) dest = path.join(destDir, `${stamp}-${n}-${base}`);
+    }
     try {
       fs.renameSync(file, dest);
     } catch (_err) {
@@ -445,7 +455,8 @@ function handleFormRequestOutbox(hub, { file, text, from }) {
 }
 
 // --- v2 mail (filename-is-the-envelope) --------------------------------------
-// Operator decisions 2026-12-08: single hub-wide outbox, epoch-ms filenames,
+// Operator decisions 2026-12-08: single hub-wide outbox, filename-is-the-envelope
+// (UTC stamp filenames — `YYYY-MM-DDTHHMMSSZ`, revised from epoch-ms 2026-12-11),
 // no frontmatter, deferred directory instead of defer-wake mail, form requests
 // on their own channel. Activated by registry settings.mail_v2 === true.
 
@@ -524,6 +535,7 @@ function handleRoomOutboxV2(hub, { file, parsed, subject, body }) {
       to: toSlug,
       subject,
       body,
+      stamp: stampFilenamesEnabled(hub),
     });
     recordMailConversationId(hub, written.basename, conv.id);
     return true;
@@ -622,7 +634,7 @@ function routeOutboxesV2(hub) {
       if (!cid) {
         cid = resolveMailConversationV2(hub, { from, to, subject }, base);
       }
-      const written = writeMailFile(dest, { timestampMs: parsed.timestampMs, from, to, subject, body });
+      const written = writeMailFile(dest, { timestampMs: parsed.timestampMs, from, to, subject, body, stamp: stampFilenamesEnabled(hub) });
       fs.unlinkSync(file);
       recordUserInboxDelivery(hub, written.file);
       delivered += 1;
@@ -634,7 +646,7 @@ function routeOutboxesV2(hub) {
     if (isAgentToHub) {
       let cid = lookupMailConversationId(hub, base);
       if (!cid) cid = resolveMailConversationV2(hub, { from, to, subject }, base);
-      const written = writeMailFile(dest, { timestampMs: parsed.timestampMs, from, to, subject, body });
+      const written = writeMailFile(dest, { timestampMs: parsed.timestampMs, from, to, subject, body, stamp: stampFilenamesEnabled(hub) });
       fs.unlinkSync(file);
       if (cid) {
         try { postAgentCompletionNotice(hub, cid, from); } catch (_err) { /* non-fatal */ }
@@ -646,7 +658,7 @@ function routeOutboxesV2(hub) {
       continue;
     }
 
-    const written = writeMailFile(dest, { timestampMs: parsed.timestampMs, from, to, subject, body });
+    const written = writeMailFile(dest, { timestampMs: parsed.timestampMs, from, to, subject, body, stamp: stampFilenamesEnabled(hub) });
     fs.unlinkSync(file);
     if (isHubToAgent) {
       let stampId = lookupMailConversationId(hub, base) || getStampConversationId(hub) || '';
@@ -923,7 +935,7 @@ function writeOutboxMessage(hub, opts = {}) {
   }
 
   // v2 (filename-is-the-envelope): no frontmatter, single hub-wide outbox,
-  // epoch-ms filename. Forms and defers have their own channels — kind /
+  // UTC-stamp filename. Forms and defers have their own channels — kind /
   // requesting_agent are refused rather than silently dropped.
   if (mailV2Enabled(hub)) {
     const v2Kind = String(opts.kind || '').trim();
@@ -937,7 +949,7 @@ function writeOutboxMessage(hub, opts = {}) {
     if (existing) {
       return { file: existing, basename: path.basename(existing), outbox };
     }
-    const written = writeMailFile(outbox, { from, to, subject, body });
+    const written = writeMailFile(outbox, { from, to, subject, body, stamp: stampFilenamesEnabled(hub) });
     if (conversationId) recordMailConversationId(hub, written.basename, conversationId);
     return { file: written.file, basename: written.basename, outbox };
   }

@@ -289,7 +289,11 @@ function spawnHelperProcess({
 }) {
   const turnsDir = path.join(hub, '.bizagent', 'prompts', 'turns');
   fs.mkdirSync(turnsDir, { recursive: true });
-  const id = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  // UTC stamp id (readable at a glance; matches CP turn files since 2026-12-11).
+  const now = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  const stamp = `${now.getUTCFullYear()}-${p(now.getUTCMonth() + 1)}-${p(now.getUTCDate())}T${p(now.getUTCHours())}${p(now.getUTCMinutes())}${p(now.getUTCSeconds())}Z`;
+  const id = `${stamp}-${Math.random().toString(16).slice(2, 8)}`;
   const promptFile = path.join(turnsDir, `helper-${parentSlug}-${id}.md`);
   const resultFile = path.join(turnsDir, `helper-${parentSlug}-${id}.result.txt`);
   fs.writeFileSync(

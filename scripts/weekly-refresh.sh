@@ -218,7 +218,7 @@ check_agent_no_update() {
 
   local outbox="$HUB/agents/$slug/outbox"
   # v2 mail layout (scripts audit 2026-12-08): one hub-wide outbox — agent
-  # replies land there as <epoch-ms>--<slug>--hub.md and the per-agent outbox
+  # replies land there as <utc-stamp>--<slug>--hub.md and the per-agent outbox
   # is not scanned. Search both; the pattern-filtered hub outbox is empty
   # noise under the legacy layout (legacy filenames use single hyphens).
   local hub_outbox="$HUB/outbox"
@@ -257,7 +257,7 @@ archive_inbox_message() {
   
   # Find and archive the KS refresh request. Legacy filename carries the
   # subject slug (*ks-refresh*); v2 filename-is-the-envelope is
-  # <epoch-ms>--hub--<slug>.md (subject lives in the body, not the name).
+  # <utc-stamp>--hub--<slug>.md (subject lives in the body, not the name).
   local msg_file
   msg_file="$(find "$inbox" -maxdepth 1 \( -name "*ks-refresh*.md" -o -name "*--hub--$slug.md" \) -type f 2>/dev/null | head -1)"
   
@@ -280,7 +280,7 @@ archive_hub_inbox_message() {
   
   local msg_file
   # Legacy filename carries the subject slug; v2 filename-is-the-envelope for
-  # the hub->hub synthesis request is <epoch-ms>--hub--hub.md (subject in body).
+  # the hub->hub synthesis request is <utc-stamp>--hub--hub.md (subject in body).
   msg_file="$(find "$inbox" -maxdepth 1 \( -name "*company-synthesis*.md" -o -name "*--hub--hub.md" \) -type f 2>/dev/null | head -1)"
   
   if [[ -n "$msg_file" ]]; then

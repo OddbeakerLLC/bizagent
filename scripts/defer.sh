@@ -632,9 +632,15 @@ CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # --- v2 mail format: deferred directory, no timer, no defer-wake mail --------
 # The wake mail file is written into .bizagent/deferred/ with the future send
-# timestamp (epoch-ms) in the filename; the CP poller moves due files into the
+# timestamp in the filename (UTC stamp or epoch-ms per settings.mail_filename_stamp);
+# the CP poller moves due files into the
 # recipient's inbox on the next route tick. No systemd/at/sleep backends.
 MAIL_V2="$(node -e "const m=require(process.argv[1]);process.stdout.write(m.mailV2Enabled(process.argv[2])?'1':'0')" \
+  "$ROOT/control-plane/lib/mail-format.js" "$HUB" 2>/dev/null || echo 0)"
+# Filename timestamp format (2026-12-11): UTC stamp only when the registry flag
+# is on — the running control plane must be able to parse what we write here,
+# and stamp parsing/emission activate together at the operator's CP restart.
+STAMP_FLAG="$(node -e "const m=require(process.argv[1]);process.stdout.write(m.stampFilenamesEnabled&&m.stampFilenamesEnabled(process.argv[2])?'1':'0')" \
   "$ROOT/control-plane/lib/mail-format.js" "$HUB" 2>/dev/null || echo 0)"
 if [ "$MAIL_V2" = "1" ]; then
   # Body-file freshness guard (shared-/tmp safety; same rule as send-message.sh).
@@ -649,12 +655,26 @@ if [ "$MAIL_V2" = "1" ]; then
     fi
   fi
   mkdir -p "$DEFERRED_DIR"
-  DUE_MS="$(python3 -c "import time,sys; print(int(time.time()*1000)+int(sys.argv[1])*1000)" "$SECS")"
-  DEFERRED_FILE="${DUE_MS}--${FROM}--${TO}.md"
-  while [ -f "$DEFERRED_DIR/$DEFERRED_FILE" ]; do
-    DUE_MS=$((DUE_MS + 1))
+  # Filename carries the future send timestamp. Format is flag-gated: UTC stamp
+  # (YYYY-MM-DDTHHMMSSZ, fixed width — lexicographic sort is chronological) when
+  # settings.mail_filename_stamp is on, epoch-ms otherwise. Collision bump is
+  # one second under the stamp, one millisecond under epoch-ms.
+  if [ "$STAMP_FLAG" = "1" ]; then
+    DUE_S=$(( $(date -u +%s) + SECS ))
+    due_stamp() { date -u -d "@$1" +%Y-%m-%dT%H%M%SZ 2>/dev/null || python3 -c "import datetime,sys; print((datetime.datetime(1970,1,1,tzinfo=datetime.timezone.utc)+datetime.timedelta(seconds=int(sys.argv[1]))).strftime('%Y-%m-%dT%H%M%SZ'))" "$1"; }
+    DEFERRED_FILE="$(due_stamp "$DUE_S")--${FROM}--${TO}.md"
+    while [ -f "$DEFERRED_DIR/$DEFERRED_FILE" ]; do
+      DUE_S=$((DUE_S + 1))
+      DEFERRED_FILE="$(due_stamp "$DUE_S")--${FROM}--${TO}.md"
+    done
+  else
+    DUE_MS="$(python3 -c "import time,sys; print(int(time.time()*1000)+int(sys.argv[1])*1000)" "$SECS")"
     DEFERRED_FILE="${DUE_MS}--${FROM}--${TO}.md"
-  done
+    while [ -f "$DEFERRED_DIR/$DEFERRED_FILE" ]; do
+      DUE_MS=$((DUE_MS + 1))
+      DEFERRED_FILE="${DUE_MS}--${FROM}--${TO}.md"
+    done
+  fi
   printf '%s\n\n%s\n' "$SUBJECT" "$BODY" > "$DEFERRED_DIR/$DEFERRED_FILE"
   if [ -n "$CID" ]; then
     # Conversation threading without frontmatter: record the id in the CP's
