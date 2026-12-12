@@ -375,4 +375,113 @@ check(LEG, path.join(LEG, 'agents', 'alpha', 'outbox'), 'legacy');
 console.log('  send-destination surfaces: v2 -> hub outbox, legacy -> per-agent outbox');
 NODE
 
+# --- Part 5: messaging tool contract (inbox_read / mail_get / send_message) ----
+# docs/2026-12-11-messaging-tool-contract.md — the tools are a layer ABOVE v2:
+# real writeMailFile -> inbox_read -> mail_get -> send_message round-trip with
+# the v2 filename parseable at every hop, one-message-per-call inbox walking,
+# room skip, truncation + mail_get, contract error strings, and Option A
+# archive semantics (handled trigger: read alone archives nothing).
+MT_HUB="$TMP/mt-hub"
+mkdir -p "$MT_HUB/agents/alpha/inbox/archive" "$MT_HUB/agents/beta/inbox" "$MT_HUB/outbox" \
+         "$MT_HUB/company" "$MT_HUB/.bizagent/uploads" "$MT_HUB/scripts"
+ln -s "$TMP/scripts/send-message.sh" "$MT_HUB/scripts/send-message.sh"
+ln -s "$TMP/scripts/bizagent-control-plane.js" "$MT_HUB/scripts/bizagent-control-plane.js"
+cat > "$MT_HUB/registry.json" <<'JSON'
+{"settings":{"mail_v2":true,"mail_filename_stamp":true,"mail_tools":true},"products":[{"slug":"alpha","name":"Alpha","projects":[]},{"slug":"beta","name":"Beta","projects":[]}]}
+JSON
+node - "$TMP" "$ROOT" "$MT_HUB" <<'NODE' || fail "messaging tool contract block failed"
+const path = require('path');
+const fs = require('fs');
+const tmp = process.argv[2];
+const root = process.argv[3];
+const hub = process.argv[4];
+const mf = require(path.join(root, 'control-plane/lib/mail-format'));
+const mt = require(path.join(root, 'agent-runtime/src/mail-tools'));
+const assert = (cond, msg) => { if (!cond) { console.error('FAIL: ' + msg); process.exit(1); } };
+
+process.env.BIZAGENT_AGENT_SLUG = 'alpha';
+delete process.env.BIZAGENT_CONVERSATION_ID;
+mt.resetTurnState();
+
+// Gate: on here; off without the flag.
+assert(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: 'alpha' }) === true, 'mail_tools gate on');
+assert(mt.mailToolsEnabled({ hubRoot: tmp + '/e2elegacy', agentSlug: 'alpha' }) === false, 'gate off without the flag');
+
+// Seed: two pending mails (oldest last-written on purpose) + one room mail.
+const inbox = path.join(hub, 'agents/alpha/inbox');
+mf.writeMailFile(inbox, { timestampMs: Date.parse('2026-12-12T10:00:00Z'), from: 'hub', to: 'alpha', stamp: true, subject: 'Newer task', body: 'second' });
+mf.writeMailFile(inbox, { timestampMs: Date.parse('2026-12-12T09:00:00Z'), from: 'hub', to: 'alpha', stamp: true, subject: 'Older task', body: 'first' });
+mf.writeMailFile(inbox, { timestampMs: Date.parse('2026-12-12T08:00:00Z'), from: 'hub', to: 'room', roomId: '2026-12-08-room-x-abc123', roomKind: 'floor-speech', stamp: true, subject: 'Room speech', body: 'room' });
+
+// inbox_read: OLDEST first, ONE per call; read is non-destructive.
+const r1 = mt.inboxRead({ hubRoot: hub, agentSlug: 'alpha' });
+assert(r1.count === 1 && r1.messages[0].subject === 'Older task', 'oldest message first, one per call');
+assert(mf.parseMailFilename(r1.messages[0].id + '.md'), 'inbox id is a parseable v2 basename');
+assert(fs.readdirSync(inbox).some((f) => f === r1.messages[0].id + '.md'), 'read alone archives nothing (Option A)');
+const r2 = mt.inboxRead({ hubRoot: hub, agentSlug: 'alpha' });
+assert(r2.messages[0].subject === 'Newer task' && r2.more === 0, 'second call walks to the next message');
+const r3 = mt.inboxRead({ hubRoot: hub, agentSlug: 'alpha' });
+assert(r3.count === 0 && r3.note === 'no pending mail', 'empty inbox: count 0 + no pending mail note');
+assert(fs.readdirSync(inbox).some((f) => f.includes('--room--')), 'room mail left for the room protocol, never returned');
+
+// mail_get: full body only for ids inbox_read returned this turn.
+const long = 'z'.repeat(9000);
+mf.writeMailFile(inbox, { timestampMs: Date.parse('2026-12-12T11:00:00Z'), from: 'hub', to: 'alpha', stamp: true, subject: 'Long', body: long });
+const r4 = mt.inboxRead({ hubRoot: hub, agentSlug: 'alpha' });
+assert(r4.messages[0].body.endsWith('…[truncated, use mail_get]'), 'truncation marker');
+const g = mt.mailGet({ id: r4.messages[0].id, hubRoot: hub, agentSlug: 'alpha' });
+assert(g.body === long && g.subject === 'Long', 'mail_get returns the full body');
+let threw = '';
+try { mt.mailGet({ id: '1797025622028--hub--alpha', hubRoot: hub, agentSlug: 'alpha' }); } catch (e) { threw = e.message; }
+assert(threw === "'1797025622028--hub--alpha' was not returned by inbox_read this turn", 'mail_get scope error: ' + threw);
+
+// send_message: real v2 send path; filename round-trips; contract errors.
+const sent = mt.sendMessage({ to: 'hub', subject: 'Tool reply', body: 'Done.', hubRoot: hub, agentSlug: 'alpha' });
+assert(sent.ok === true && mf.parseMailFilename(sent.id + '.md'), 'send_message id round-trips through parseMailFilename');
+const outboxNames = fs.readdirSync(path.join(hub, 'outbox')).filter((f) => f === sent.id + '.md');
+assert(outboxNames.length === 1, 'mail written into the single hub-wide outbox');
+const written = mf.readMailFile(path.join(hub, 'outbox', sent.id + '.md'));
+assert(written.subject === 'Tool reply' && written.body === 'Done.', 'subject + body round-trip');
+fs.writeFileSync(path.join(hub, 'company', 'spec.png'), 'png');
+const sent2 = mt.sendMessage({ to: 'hub', subject: 'Img', body: 'See.', attach: ['company/spec.png'], hubRoot: hub, agentSlug: 'alpha' });
+const written2 = mf.readMailFile(path.join(hub, 'outbox', sent2.id + '.md'));
+assert(/Attachments:\n- `company\/spec\.png` \(spec\.png\)/.test(written2.body), 'Attachments block rendered by the tool');
+const errors = [];
+const trySend = (opts) => { try { mt.sendMessage({ hubRoot: hub, agentSlug: 'alpha', ...opts }); } catch (e) { errors.push(e.message); } };
+trySend({ to: 'prodcut', body: 'x' });
+trySend({ to: 'hub' });
+trySend({ to: 'hub', body: '   ' });
+trySend({ to: 'hub', body: 'x', attach: ['../etc/passwd.png'] });
+trySend({ to: 'hub', body: 'x', attach: ['company/missing.png'] });
+trySend({ to: 'hub', body: 'x', attach: Array.from({ length: 9 }, (_, i) => 'company/f' + i + '.png') });
+assert(errors[0] === "unknown recipient 'prodcut' — valid: hub, alpha, beta", 'unknown recipient error');
+assert(errors[1] === "send_message requires 'body'", 'missing body error');
+assert(errors[2] === "'body' is empty — nothing to send", 'empty body error');
+assert(errors[3] === "attachment '../etc/passwd.png' is outside .bizagent/uploads/ and company/", 'traversal attach error');
+assert(errors[4] === "attachment 'company/missing.png' does not exist", 'missing attach error');
+assert(errors[5] === 'too many attachments (9) — max 8', 'attach cap error');
+
+// Archive Option A ("handled" trigger): clean exit archives what was read.
+const moved = mt.archiveHandledInboxMail({ hubRoot: hub, agentSlug: 'alpha' });
+assert(moved === 3, 'all ids read this turn archived on clean exit: ' + moved);
+assert(fs.readdirSync(inbox).filter((f) => f.endsWith('.md') && !f.includes('--room--')).length === 0, 'inbox empty after archive (room mail excluded by design)');
+assert(fs.readdirSync(path.join(inbox, 'archive')).length === 3, 'archived mail in inbox/archive');
+assert(mt.archiveHandledInboxMail({ hubRoot: hub, agentSlug: 'alpha' }) === 0, 'archive is idempotent');
+
+// Crash semantics: ids recorded but no clean exit -> mail stays pending.
+mt.resetTurnState();
+mf.writeMailFile(inbox, { timestampMs: Date.parse('2026-12-12T12:00:00Z'), from: 'hub', to: 'alpha', stamp: true, subject: 'Survives', body: 'crash' });
+mt.inboxRead({ hubRoot: hub, agentSlug: 'alpha' });
+mt.resetTurnState(); // simulate death before the clean-exit hook
+assert(fs.readdirSync(inbox).some((f) => f.endsWith('--hub--alpha.md')), 'crash leaves mail pending');
+
+// Tool-layer gating through executeToolCall (flag off -> refused, not thrown).
+process.env.BIZAGENT_HUB = tmp + '/e2elegacy';
+const { executeToolCall } = require(path.join(root, 'agent-runtime/src/tools'));
+executeToolCall({ function: { name: 'inbox_read', arguments: '{}' } }).then((refused) => {
+  assert(refused.success === false && /mail tools are disabled/.test(refused.error), 'executeToolCall refuses when disabled');
+  console.log('  messaging tool contract: inbox_read/mail_get/send_message + Option A archive green');
+});
+NODE
+
 echo "  ok: mail v2"

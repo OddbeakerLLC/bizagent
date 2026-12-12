@@ -26,6 +26,22 @@ const approved = ["inbox", "outbox", "archive", "journal", "docs", "project", "l
 if (JSON.stringify(KINDS) !== JSON.stringify(approved)) process.exit(1);
 NODE
 
+# Messaging tool contract (docs/2026-12-11-messaging-tool-contract.md):
+# inbox_read / mail_get / send_message built-ins behind settings.mail_tools.
+[ -f "$ROOT/agent-runtime/src/mail-tools.js" ] || fail "mail-tools.js missing"
+[ -f "$ROOT/agent-runtime/test/mail-tools.test.js" ] || fail "mail-tools.test.js missing"
+for tool in inbox_read mail_get send_message; do
+  grep -q "'$tool'" "$ROOT/agent-runtime/src/tools.js" || fail "tools.js missing $tool"
+  grep -q "name: '$tool'" "$ROOT/agent-runtime/src/mail-tools.js" || fail "mail-tools.js missing $tool definition"
+done
+grep -q "archiveHandledInboxMail" "$ROOT/agent-runtime/src/index.js" || fail "index.js missing clean-exit archive hook"
+grep -q "mailToolsEnabled" "$ROOT/agent-runtime/src/index.js" || fail "index.js missing mail_tools gating"
+node - "$ROOT" <<'NODE' || fail "mail tools contract constants check failed"
+const mt = require(process.argv[2] + "/agent-runtime/src/mail-tools");
+if (JSON.stringify(mt.MAIL_TOOL_NAMES) !== JSON.stringify(["inbox_read", "mail_get", "send_message"])) process.exit(1);
+if (mt.MAX_INBOX_BODY_CHARS !== 8000 || mt.MAX_ATTACHMENTS !== 8) process.exit(1);
+NODE
+
 # Standby helper pool
 [ -f "$ROOT/agent-runtime/src/helpers.js" ] || fail "helpers.js missing"
 [ -f "$ROOT/agent-runtime/test/helpers.test.js" ] || fail "helpers.test.js missing"

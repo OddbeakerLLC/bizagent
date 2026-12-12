@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-08
 - **Author:** bizagent (Agent BA), per hub dispatch
-- **Status:** APPROVED — operator decisions locked 2026-12-08 (hub mail); rollout step 1 implemented behind `registry.settings.mail_v2` (see §10). Step 2 (`directory_path` tool) and the §4d vision-attachment replacement implemented 2026-12-08. Steps 3–5 pending.
+- **Status:** APPROVED — operator decisions locked 2026-12-08 (hub mail); rollout step 1 implemented behind `registry.settings.mail_v2` (see §10). Step 2 (`directory_path` tool) and the §4d vision-attachment replacement implemented 2026-12-08. Step 2.5 (messaging tool contract, §2.5) implemented 2026-12-12 behind `registry.settings.mail_tools`. Steps 3–5 pending.
 - **Source spec:** operator-approved four-point rework (verbatim intent relayed by hub mail 2026-12-08).
 - **Guiding principle (operator):** to an agent, BizAgent should feel like a handful of tool calls — framework navigation trivial and automated. Scripts only where unavoidable (sending); everything else a tool call.
 
@@ -72,6 +72,17 @@
 - Purely additive: old prompts keep working while new templates teach the tool. No CP restart dependency beyond the runtime being launched fresh per dispatch (it already is).
 - **Kind list APPROVED as written (2026-12-08).** v1 enum: `inbox`, `outbox`, `archive`, `journal`, `docs`, `project` (dev directory, requires project name), `logs`, `session` (requires conversation id), `root`.
 - Security note: the tool must validate slug/kind against the registry exactly like `bx.sh` (`valid_slug`) so it cannot be used to probe arbitrary paths; it returns paths, it does not verify or create anything.
+
+## 2.5 Messaging tool contract (inbox_read / mail_get / send_message)
+
+**Status: IMPLEMENTED (2026-12-12).** The operator-approved messaging tool contract is canonically documented in `docs/2026-12-11-messaging-tool-contract.md` (draft at `.bizagent/uploads/hub/2026-08-14-bizagent-78cf12/20261210144959-c785-convo.md`, decisions resolved there). Summary:
+
+- Three built-in agent-runtime tools in `agent-runtime/src/mail-tools.js`, registered via `tools.js` (`MAIL_TOOLS`) and offered by `activeTools()` only when enabled: `inbox_read` (OLDEST pending message, ONE per call — operator decision, no bulk pass; empty inbox → `no pending mail` note), `mail_get` (full body of an id returned by `inbox_read` this turn; serves the 8,000-char truncation), `send_message` (subject+body to one registry-validated slug, optional ≤8 image attachments under `.bizagent/uploads/`/`company/` with the `Attachments:` block rendered by the tool; writes through the existing v2 send path `scripts/send-message.sh` → `writeOutboxMessage` → `writeMailFile`, conversation id threaded from the environment).
+- Archive semantics: **Option A with the "handled" trigger** — `inbox_read` is non-destructive; the runtime records every id it returned and archives them (inbox → `inbox/archive/`) on a clean turn exit (`agent-runtime/src/index.js` hook after `runAgent`); crash / non-zero exit leaves mail pending. No agent-side archive call.
+- Rollout gate: `registry.settings.mail_tools` (default OFF) or the product's own `mail_tools: true`; while off the tools are not offered and `executeToolCall` refuses them. Helpers never get them; `send_message` is in DESTRUCTIVE_TOOLS (interactive confirm).
+- Vision: mail bodies returned by `inbox_read`/`mail_get` feed the same read-triggered attachment path as `read_file` (§4e) — `test-vision-mail.sh` stays green.
+- No path knowledge, no scripts in the agent-facing surface for these operations; `directory_path` mail kinds and `bx.sh read|archive` remain as backward-compatible aliases until step 5.
+- Tests: `agent-runtime/test/mail-tools.test.js` (23 units), `tests/test-mail-v2.sh` Part 5 (real-script round-trip + error strings + archive), `tests/test-crash-resilience.sh` §6 (crash leaves mail pending), `tests/test-agent-runtime.sh` wiring block.
 
 ## 3. Sending is a script, not a write
 
@@ -226,6 +237,7 @@ Tests land with each feature behind the cutover flag so the suite stays green in
 **Suggested sequencing (each step independently revertible):**
 1. Filename/format module + new send script + single hub-wide outbox + deferred directory, behind a settings flag (`registry.settings.mail_v2`); CP-internal writers migrate. **Status: IMPLEMENTED (2026-12-08)** — `control-plane/lib/mail-format.js`, v2 branches in `mail.js`/`conversations.js`/`forms.js`/`hub-memory.js`/`hub-turn-safety.js`/`dispatcher.js`, `scripts/send-message.sh` + `scripts/request-form.sh`, `defer.sh` v2 poller backend; `tests/test-mail-v2.sh` green; full suite green with the flag off (46/3 = documented baseline). Not yet enabled on the live hub — activation is a CP-restart-window decision.
 2. `directory_path` tool (feature 2) — additive, ships anytime. **Status: IMPLEMENTED (2026-12-08)** — `agent-runtime/src/directory-path.js` + registration in `agent-runtime/src/tools.js`; operator-approved kind enum (`inbox|outbox|archive|journal|docs|project|logs|session|root`), slug validated against registry.json like `bx.sh valid_slug`, `project` resolved from the registry projects list (own product by default), `session` sanitized like `safeConversationFileStem`; returns one path, verifies/creates nothing. Tests: `agent-runtime/test/directory-path.test.js` + registration checks in `tests/test-agent-runtime.sh`. Additive — no flag needed (the plan gates nothing on it); templates adopt it at step 3.
+2.5. Messaging tool contract (inbox_read / mail_get / send_message) — the tool layer steps 3–5 adopt. **Status: IMPLEMENTED (2026-12-12)** — see §2.5 and `docs/2026-12-11-messaging-tool-contract.md`; behind `registry.settings.mail_tools` (default off) / per-product `mail_tools: true`. Additive — no template or injection change in this step.
 3. Templates/prompts flip to the new script + tool (features 2+3 adoption).
 4. Inbox self-serve (feature 4, option a) — LAST, gated on the vision-attachment replacement (§4d); injection removal does not ship until that replacement works and `test-vision-mail.sh` is green. **Gate status: the replacement is DESIGNED + IMPLEMENTED (§4e) and `tests/test-vision-mail.sh` is green (its stale pre-existing cache-bust assertion fixed) — step 4 itself remains pending, scheduled separately with the operator.**
 5. Drain/retire: remove the legacy parser branches, retire `write-message.sh`/`bx.sh path` (empty-mailbox cutover; archive stays legacy read-only).

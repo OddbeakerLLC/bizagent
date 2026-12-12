@@ -23,7 +23,13 @@ const readline = require('readline');
 const { spawnSync } = require('child_process');
 const { createClient, chatCompletion, sanitizeMessages, isLlmApiMode } = require('./client');
 const { resolveProvider, listProviders } = require('./providers');
-const { TOOLS, DESTRUCTIVE_TOOLS, executeToolCall, helperToolsForKind } = require('./tools');
+const { TOOLS, DESTRUCTIVE_TOOLS, executeToolCall, helperToolsForKind, MAIL_TOOLS } = require('./tools');
+const {
+  archiveHandledInboxMail,
+  bodiesTextForVision,
+  isMailTool,
+  mailToolsEnabled,
+} = require('./mail-tools');
 const { buildSystemPrompt } = require('./system-prompt');
 const { startMcpFromHub, stopMcp, getMcpSession } = require('./mcp-client');
 const { isHelperProcess } = require('./helpers');
@@ -341,6 +347,12 @@ async function listToolsAndExit() {
   for (const t of TOOLS) {
     console.log(`${t.function.name}\t${t.function.description.slice(0, 80)}`);
   }
+  // Messaging tool contract: listed only when the rollout flag is on.
+  if (!helperMode() && mailToolsEnabled()) {
+    for (const t of MAIL_TOOLS) {
+      console.log(`${t.function.name}\t${t.function.description.slice(0, 80)}`);
+    }
+  }
   for (const t of mcpTools) {
     console.log(`${t.function.name}\t${t.function.description.slice(0, 80)}`);
   }
@@ -399,7 +411,12 @@ function activeTools() {
   }
   const session = getMcpSession();
   const mcpTools = session ? session.getOpenAiTools() : [];
-  return mcpTools.length ? TOOLS.concat(mcpTools) : TOOLS;
+  // Messaging tool contract (docs/2026-12-11-messaging-tool-contract.md):
+  // inbox_read / mail_get / send_message ship behind the mail_tools rollout
+  // flag (default off) — offered only when enabled, never to helpers.
+  const mailTools = mailToolsEnabled() ? MAIL_TOOLS : [];
+  const base = TOOLS.concat(mailTools);
+  return mcpTools.length ? base.concat(mcpTools) : base;
 }
 
 module.exports = {
@@ -765,17 +782,26 @@ if (require.main === module) {
           // Vision replacement (framework rework §4d): a read_file of a mail
           // with an `Attachments:` block queues the referenced images; they
           // are attached as a user message after this batch of tool results.
+          // The messaging tools (inbox_read / mail_get) return mail bodies as
+          // tool results, so they feed the same path — an attachment block in
+          // a mail read through the contract tools attaches exactly like one
+          // read through read_file.
+          const visionSourceText =
+            name === 'read_file'
+              ? result && result.success !== false && typeof result.content === 'string'
+                ? result.content
+                : ''
+              : isMailTool(name)
+                ? bodiesTextForVision(result)
+                : '';
           if (
-            name === 'read_file' &&
+            visionSourceText &&
             !helper &&
             visionReadAttachEnabled() &&
-            midTurnVisionCount < MAX_IMAGES &&
-            result &&
-            result.success !== false &&
-            typeof result.content === 'string'
+            midTurnVisionCount < MAX_IMAGES
           ) {
             try {
-              const rels = collectAttachmentImages(result.content, {
+              const rels = collectAttachmentImages(visionSourceText, {
                 hubRoot: process.env.BIZAGENT_HUB || process.cwd(),
                 seen: seenVisionPaths,
                 budget: MAX_IMAGES - midTurnVisionCount,
@@ -880,6 +906,11 @@ if (require.main === module) {
         if (input.trim().toLowerCase() === 'exit') break;
         if (!input.trim()) continue;
         await runAgent(input);
+        try {
+          archiveHandledInboxMail();
+        } catch (_err) {
+          /* best-effort */
+        }
       }
     }
 
@@ -898,6 +929,14 @@ if (require.main === module) {
           // Images the control plane marked in the turn prompt (vision).
           const imageBlocks = loadVisionBlocks(parseVisionPaths(initialPrompt));
           await runAgent(initialPrompt, imageBlocks);
+          // Messaging tool contract, archive Option A ("handled" trigger):
+          // mail ids this turn's inbox_read returned are archived on a clean
+          // exit; a crash or non-zero exit leaves them pending. Best-effort.
+          try {
+            archiveHandledInboxMail();
+          } catch (err) {
+            console.error(`mail-tools: archive error: ${err && err.message}`);
+          }
         } else {
           await interactiveLoop();
         }

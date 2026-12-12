@@ -5,6 +5,7 @@ const fsSync = require('fs');
 const path = require('path');
 const { execFile, exec } = require('child_process');
 const { promisify } = require('util');
+const { MAIL_TOOLS, isMailTool, mailToolsEnabled } = require('./mail-tools');
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -323,6 +324,9 @@ const DESTRUCTIVE_TOOLS = new Set([
   'delete_file',
   'search_replace',
   'execute_shell_command',
+  // send_message writes real mail — interactive runs confirm it (dispatch
+  // runs with -y auto-approve). Helpers are blocked from it separately.
+  'send_message',
 ]);
 
 function truncate(str, max) {
@@ -650,6 +654,8 @@ async function executeToolCall(toolCall) {
     journal_search: ['query'],
     directory_path: ['kind'],
     hire_helper: ['kind', 'justification', 'prompt', 'done_when'],
+    mail_get: ['id'],
+    send_message: ['to', 'body'],
   };
   const required = REQUIRED_TOOL_PARAMS[toolCall.function.name];
   if (required) {
@@ -708,6 +714,30 @@ async function executeToolCall(toolCall) {
       result = await Promise.resolve().then(() => directoryPath(args));
       break;
     }
+    case 'inbox_read':
+    case 'mail_get':
+    case 'send_message': {
+      // Messaging tool contract (docs/2026-12-11-messaging-tool-contract.md):
+      // shipped behind registry.settings.mail_tools (default off) / the
+      // product's own mail_tools flag. While disabled the tools are not
+      // offered (activeTools filters them) and refuse to execute.
+      if (!mailToolsEnabled()) {
+        result = {
+          success: false,
+          error:
+            'mail tools are disabled on this hub — they need registry.settings.mail_tools: true (or the agent product\'s mail_tools flag)',
+        };
+        break;
+      }
+      const mt = require('./mail-tools');
+      result =
+        toolCall.function.name === 'inbox_read'
+          ? await Promise.resolve().then(() => mt.inboxRead(args))
+          : toolCall.function.name === 'mail_get'
+            ? await Promise.resolve().then(() => mt.mailGet(args))
+            : await Promise.resolve().then(() => mt.sendMessage(args));
+      break;
+    }
     case 'journal_search': {
       const { journalSearchTool } = require('./journal-search');
       result = await journalSearchTool(args);
@@ -726,10 +756,13 @@ async function executeToolCall(toolCall) {
 
 module.exports = {
   TOOLS,
+  MAIL_TOOLS,
   HELPER_TOOLS,
   DESTRUCTIVE_TOOLS,
   executeToolCall,
   helperToolsForKind,
+  isMailTool,
+  mailToolsEnabled,
   // exported for tests
   searchReplaceTool,
   readFileTool,

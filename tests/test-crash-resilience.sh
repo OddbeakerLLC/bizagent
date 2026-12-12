@@ -233,5 +233,32 @@ const crashLog = fs.readFileSync(path.join(crashHub, "logs", "structured.log"), 
 assert(crashLog.includes("control_plane_crash") && crashLog.includes("uncaughtException"),
   "crash checkpointed to structured log before exit");
 
+// --- 6. Messaging tool contract: Option A archive survives crashes ----------
+// docs/2026-12-11-messaging-tool-contract.md — inbox_read is non-destructive;
+// the runtime archives ids it returned only on a clean turn exit. A kill
+// mid-turn (no archive call) leaves the mail pending (at-least-once).
+const mtHub = fs.mkdtempSync(path.join(os.tmpdir(), "crash-mailtools-"));
+fs.mkdirSync(path.join(mtHub, "agents", "alpha", "inbox", "archive"), { recursive: true });
+fs.writeFileSync(path.join(mtHub, "registry.json"), JSON.stringify({
+  settings: { mail_v2: true, mail_filename_stamp: true, mail_tools: true },
+  products: [{ slug: "alpha", name: "Alpha", projects: [] }],
+}));
+const mt = require(path.join(ROOT, "agent-runtime/src/mail-tools"));
+const mailFormat = require(path.join(ROOT, "control-plane/lib/mail-format"));
+mt.resetTurnState();
+const crashInbox = path.join(mtHub, "agents", "alpha", "inbox");
+const crashMail = mailFormat.writeMailFile(crashInbox, {
+  timestampMs: Date.parse("2026-12-12T09:00:00Z"),
+  from: "hub", to: "alpha", stamp: true, subject: "Crash test task", body: "pending until handled",
+}).basename;
+const read1 = mt.inboxRead({ hubRoot: mtHub, agentSlug: "alpha" });
+assert(read1.count === 1 && read1.messages[0].id === crashMail.replace(/\.md$/, ""), "inbox_read returns the pending mail");
+assert(fs.existsSync(path.join(crashInbox, crashMail)), "kill mid-turn (no clean exit): mail still pending");
+assert(mt.archiveHandledInboxMail({ hubRoot: mtHub, agentSlug: "alpha" }) === 1, "clean exit archives the handled mail");
+assert(!fs.existsSync(path.join(crashInbox, crashMail)) &&
+  fs.existsSync(path.join(crashInbox, "archive", crashMail)), "archived mail moved to inbox/archive");
+mt.resetTurnState();
+fs.rmSync(mtHub, { recursive: true, force: true });
+
 console.log("crash-resilience: all assertions passed");
 '
