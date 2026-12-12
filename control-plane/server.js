@@ -2957,6 +2957,13 @@ function start(hubInput) {
     try {
       require("./lib/gc-watch").startGcWatch(config.hub, logEvent);
     } catch (_err) { /* monitoring must never break boot */ }
+    // Optional Gmail mailbox monitor (settings.gmail_watch.enabled, default
+    // off). Read-only guardrail: EXAMINE-mode scan, the only mailbox write is
+    // the \Seen flag; no send/delete/move path exists in the module. No-op
+    // (and dependency-free) while disabled.
+    try {
+      require("./lib/gmail-watch").startGmailWatch(config.hub, logEvent);
+    } catch (_err) { /* optional integration must never break boot */ }
   };
   // Listen errors (port busy, permissions, ...) previously fell through to the
   // uncaughtException crash handler, which only writes a structured-log event —
