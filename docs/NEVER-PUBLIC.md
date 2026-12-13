@@ -49,6 +49,11 @@ watchers). The arrangement:
 - Conversely, syncing public → live must never delete a hub's overlay files —
   that is what the preserve list guarantees.
 
+The same rule covers private-only spikes: `sandbox/protocol-v2/` (and its test
+`tests/test-sandbox-v2.sh`) was removed from this repo (private-only harness
+work; preserved in the private ops repo next to its spec doc) and is on the
+forbidden-path list — do not re-add it here.
+
 ## Enforcement (three layers)
 
 1. **`.gitignore`** — operational paths are ignored; they can't be added by

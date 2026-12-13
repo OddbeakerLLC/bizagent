@@ -15,7 +15,9 @@ git cat-file -e "$REV^{tree}" 2>/dev/null || { echo "check-forbidden-paths: not 
 # Keep this list in sync with docs/NEVER-PUBLIC.md.
 # gmail-watch: private-only overlay module — lives in the live hub / private
 # ops repo only, never in the public framework (see docs/NEVER-PUBLIC.md).
-FORBIDDEN='^(registry\.json|registry\.json\.bak|backburner\.json|HEALTH-ALERT\.md|journal/|\.agent/journal/|company/|knowledge-stack/|\.bizagent/(conversations/|prompts/|hub-session\.md|profile\.json)|control-plane/lib/gmail-watch\.js|tests/test-gmail-watch\.sh)'
+# sandbox/protocol-v2: private-only spike (removed from public 2026-12-13;
+# preserved in the private ops repo next to its hub-side spec doc).
+FORBIDDEN='^(registry\.json|registry\.json\.bak|backburner\.json|HEALTH-ALERT\.md|journal/|\.agent/journal/|company/|knowledge-stack/|\.bizagent/(conversations/|prompts/|hub-session\.md|profile\.json)|control-plane/lib/gmail-watch\.js|tests/test-gmail-watch\.sh|sandbox/protocol-v2/|tests/test-sandbox-v2\.sh)'
 
 files=$(git ls-tree -r --name-only "$REV" 2>/dev/null) || exit 2
 [ -z "$files" ] && exit 0

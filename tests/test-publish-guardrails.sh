@@ -45,6 +45,8 @@ check "gmail-watch module is not in the public tree (private-only overlay)" \
   "! test -e control-plane/lib/gmail-watch.js && ! test -e tests/test-gmail-watch.sh"
 check "no gmail_watch settings/wiring references in tracked framework files" \
   "! grep -rq 'gmail_watch\|gmail-watch' control-plane/ scripts/ templates/ install/ agent-runtime/src/ docs/ README.md AGENT.md tests/ --exclude=test-publish-guardrails.sh --exclude=check-forbidden-paths.sh 2>/dev/null"
+check "protocol-v2 sandbox spike is not in the public tree (private-only)" \
+  "! test -e sandbox/protocol-v2 && ! test -e tests/test-sandbox-v2.sh"
 check "server.js boots local overlay modules from .bizagent/overlay-modules.json" \
   "grep -q 'overlay-modules.json' control-plane/server.js && grep -q 'overlay_module_error' control-plane/server.js"
 check "factory-reset repair preserves local overlay files (overlay-preserve.txt)" \
@@ -98,6 +100,14 @@ echo 'private overlay module' > control-plane/lib/gmail-watch.js
 echo 'private overlay test' > tests/test-gmail-watch.sh
 git add -A -f && git commit -qm overlay
 bash scripts/check-forbidden-paths.sh HEAD >/dev/null 2>&1 && bad "gmail-watch overlay paths caught in tree" || ok "gmail-watch overlay paths caught in tree"
+git reset -q --hard HEAD~1
+
+# 4c. private-only sandbox spike paths are forbidden (protocol-v2 class)
+mkdir -p sandbox/protocol-v2 tests
+echo 'private spike' > sandbox/protocol-v2/dispatch.js
+echo 'private spike test' > tests/test-sandbox-v2.sh
+git add -A -f && git commit -qm spike
+bash scripts/check-forbidden-paths.sh HEAD >/dev/null 2>&1 && bad "protocol-v2 sandbox paths caught in tree" || ok "protocol-v2 sandbox paths caught in tree"
 git reset -q --hard HEAD~1
 
 # 5. pre-push range mode catches content committed earlier (not just tip)
