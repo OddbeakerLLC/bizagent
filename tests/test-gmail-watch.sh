@@ -38,6 +38,11 @@ grep -q "startGmailWatch" "$ROOT/control-plane/server.js" \
   || fail "server.js does not wire startGmailWatch"
 grep -q "settings.gmail_watch.enabled" "$ROOT/control-plane/lib/gmail-watch.js" \
   || fail "gmail-watch.js is not gated on settings.gmail_watch.enabled"
+grep -q "SENDER_SLUG = 'office-manager'" "$ROOT/control-plane/lib/gmail-watch.js" \
+  || fail "gmail-watch.js notify sender is not office-manager (gmail slug retired 2026-12-13)"
+if grep -q "SENDER_SLUG = 'gmail'" "$ROOT/control-plane/lib/gmail-watch.js"; then
+  fail "gmail-watch.js still sends as the retired gmail slug"
+fi
 grep -q "require('imapflow')" "$ROOT/control-plane/lib/gmail-watch.js" \
   || fail "imapflow is not lazy-required (module must load without the dependency)"
 
@@ -187,7 +192,7 @@ sent.length = 0; events.length = 0;
 let res = await gw.pollOnce(hub, client1, { logEvent: log, writeOutboxMessage: fakeWrite, recipientSlugs: () => new Set(['hub']) });
 assert.deepStrictEqual(client1.store.seenFlags, [8, 12], 'unseen messages flagged \\Seen; already-seen skipped');
 assert.strictEqual(sent.length, 2);
-assert.strictEqual(sent[0].from, 'gmail');
+assert.strictEqual(sent[0].from, 'office-manager');
 assert.strictEqual(sent[0].to, 'hub');
 assert.ok(sent[0].subject.startsWith('[gmail] alice@customer.example: Help'));
 assert.strictEqual(res.notified, 2);

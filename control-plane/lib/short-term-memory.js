@@ -227,7 +227,8 @@ function registeredSlugs(hub) {
 
 /**
  * One agent→hub summary mail → one card. Only mail addressed to hub from a
- * registered product slug counts (operator/hub/gmail traffic is not an
+ * registered product slug counts (operator/hub/office-manager notify traffic
+ * is not an
  * agent summary). Returns the number of cards written.
  */
 function indexMailSource(hub, cursor, slugs, nextTs) {

@@ -27,7 +27,10 @@
  *     means mark-seen + structured-log only — filing happens in the triage
  *     output, never as a mailbox move.
  *   - Notify path: an ordinary v2 mail into the hub outbox from the lightweight
- *     `gmail` sender slug, subject `[gmail] <sender>: <subject>`, body =
+ *     `office-manager` sender slug (Agent OM operationally owns the Gmail
+ *     watch; the gmail product slug was retired 2026-12-13), subject
+ *     `[gmail] <sender>: <subject>` (prefix kept — it names the mailbox the
+ *     message came from), body =
  *     sanitized headers + size-capped text preview (attachments noted, never
  *     downloaded in v1). The existing router/threading machinery takes over.
  *   - Seen-tracking is UIDVALIDITY-aware (`.bizagent/gmail-watch-state.json`)
@@ -54,7 +57,7 @@ const MIN_POLL_MINUTES = 1;
 const MAX_POLL_MINUTES = 1440;
 const PREVIEW_CAP = 4000;
 const MAX_SOURCE_BYTES = 512 * 1024; // skip body preview above this raw size
-const SENDER_SLUG = 'gmail';
+const SENDER_SLUG = 'office-manager';
 
 const RULES_FILE = () => path.join('company', 'gmail-triage.json');
 const STATE_FILE = () => path.join('.bizagent', 'gmail-watch-state.json');
@@ -261,7 +264,8 @@ function extractTextPreview(source, cap = PREVIEW_CAP) {
 }
 
 /**
- * Render the notify mail. Subject `[gmail] <sender>: <subject>`; body =
+ * Render the notify mail. Subject `[gmail] <sender>: <subject>` (prefix names
+ * the source mailbox); body =
  * sanitized headers + size-capped preview + attachment note. Generic — no
  * private data is baked into this file.
  */
