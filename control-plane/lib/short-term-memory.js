@@ -266,7 +266,7 @@ function indexMailSource(hub, cursor, slugs, nextTs) {
     const subject = mailSubjectFrom(body, name);
     const gist = subject ? `${subject} — ${firstMeaningfulLine(mailBodyText(body))}` : firstMeaningfulLine(body);
     writeCard(hub, {
-      timestampMs: nextTs(),
+      timestampMs: mailTimestampMs(name) || nextTs(),
       source: 'mail',
       agent: from,
       gist,
@@ -439,6 +439,14 @@ function journalAgentForDir(hub, dir) {
   return path.basename(path.dirname(path.dirname(dir)));
 }
 
+/** `YYYY-MM-DD.md` journal filename → its date at noon UTC (event time). */
+function fileDateTs(name) {
+  const m = String(name).match(/^(\d{4}-\d{2}-\d{2})\.md$/);
+  if (!m) return 0;
+  const ms = Date.parse(`${m[1]}T12:00:00Z`);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 function indexAppendSources(hub, cursor, dirs, extraFiles, sourceKind, nextTs) {
   let cards = 0;
   const files = [];
@@ -450,9 +458,13 @@ function indexAppendSources(hub, cursor, dirs, extraFiles, sourceKind, nextTs) {
     const content = consumeAppends(absFile, entry);
     if (!content) continue;
     const gists = sourceKind === 'session' ? cardsFromSessionContent(content) : cardsFromJournalContent(content);
+    // Event time when the source carries one (journal file date); discovery
+    // time otherwise (sessions). Keeps baseline backfill of historical
+    // journals from masquerading as fresh events at promote-and-wipe time.
+    const eventTs = sourceKind === 'journal' ? fileDateTs(path.basename(absFile)) : 0;
     for (const gist of gists.slice(-MAX_CARDS_PER_FILE)) {
       writeCard(hub, {
-        timestampMs: nextTs(),
+        timestampMs: eventTs || nextTs(),
         source: sourceKind,
         agent: sourceKind === 'session' ? 'operator' : journalAgentForDir(hub, path.dirname(absFile)),
         gist,
@@ -517,7 +529,7 @@ function rebuildIndex(hub, maxCards) {
     }
     cards.push({ name, ts: cardTimestampMs(name, body), body });
   }
-  cards.sort((a, b) => b.ts - a.ts || b.name.localeCompare(a.name));
+  cards.sort((a, b) => b.ts - a.ts || a.name.localeCompare(b.name));
   for (const card of cards.slice(maxCards)) {
     try {
       fs.unlinkSync(path.join(dir, card.name));

@@ -174,6 +174,15 @@ function writeV2Mail(hub, from, to, subject, body, timestampMs) {
   assert.strictEqual(r.journal, 1, 'project journal bullet expected');
   const projCard = listCards(hub).map((f) => fs.readFileSync(path.join(cardsDir(hub), f), 'utf8')).find((b) => /beakernet did a thing/.test(b));
   assert.match(projCard, /^agent: beakernet/m, 'project journal card must carry the project slug');
+
+  // Event time: a journal card carries the file's date, not discovery time —
+  // a baseline backfill of historical journals must age out (not promote).
+  const oldJ = path.join(hub, 'journal', '2026-11-01.md');
+  fs.writeFileSync(oldJ, '- **old backfill bullet from november**\n');
+  stm.indexShortTerm(hub, { nowMs: t0 + 5000 });
+  const oldCard = listCards(hub).map((f) => fs.readFileSync(path.join(cardsDir(hub), f), 'utf8')).find((b) => /old backfill bullet/.test(b));
+  assert.ok(oldCard, 'old journal bullet must still be indexed into a card');
+  assert.match(oldCard, /^timestamp: 2026-11-01T12:00:00/m, 'journal card timestamp must be the file date (event time), not discovery time');
 }
 
 // --- session source + rewrite skip -------------------------------------------------
