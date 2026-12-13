@@ -51,7 +51,7 @@ for f in "$STACK"/*; do
   [ -e "$f" ] || continue
   base="$(basename "$f")"
   case "$base" in
-    MANIFEST.md|00-company-*) continue ;;
+    MANIFEST.md|00-company-*|playbooks|short-term) continue ;;
   esac
   matched=false
   while IFS= read -r slug; do

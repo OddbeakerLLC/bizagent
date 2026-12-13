@@ -117,6 +117,18 @@ else
   echo "nightly: check-drift.sh missing — skip"
 fi
 
+# --- 0f. short-term memory promote-and-wipe --------------------------------
+# Promote short-term cards still inside the retention window into the
+# long-term stack (knowledge-stack/promotions/), then wipe the short-term
+# store so it stays small and fast. Cursor is untouched; idempotent.
+if [ -f "$HUB/scripts/short-term-promote.js" ]; then
+  echo "nightly: short-term memory promote-and-wipe..."
+  node "$HUB/scripts/short-term-promote.js" --hub "$HUB" \
+    || echo "nightly: short-term promote-and-wipe failed (continuing)"
+else
+  echo "nightly: short-term-promote.js missing — skip"
+fi
+
 # --- 1. route -------------------------------------------------------------
 "$HUB/scripts/router.sh"
 

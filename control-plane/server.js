@@ -2964,6 +2964,14 @@ function start(hubInput) {
     try {
       require("./lib/gmail-watch").startGmailWatch(config.hub, logEvent);
     } catch (_err) { /* optional integration must never break boot */ }
+    // Short-term memory tier indexer (settings.short_term_memory, on by
+    // default): a cursor-driven ~60s background pass over agent→hub summary
+    // mail, journal entries, and session-memory appends into
+    // knowledge-stack/short-term/ (cards + recency INDEX.md). No model
+    // calls; never breaks boot.
+    try {
+      require("./lib/short-term-memory").startShortTermMemory(config.hub, logEvent);
+    } catch (_err) { /* optional integration must never break boot */ }
   };
   // Listen errors (port busy, permissions, ...) previously fell through to the
   // uncaughtException crash handler, which only writes a structured-log event —
