@@ -208,7 +208,6 @@ function writeV2Mail(hub, from, to, subject, body, timestampMs) {
     'On it.',
     '```',
   ].join('\n'));
-
   let r = stm.indexShortTerm(hub, { nowMs: t0 });
   assert.strictEqual(r.session, 1, `one operator turn expected, got ${r.session}`);
   const card = listCards(hub).map((f) => fs.readFileSync(path.join(cardsDir(hub), f), 'utf8')).find((b) => /Ship the memory tier/.test(b));
@@ -216,8 +215,9 @@ function writeV2Mail(hub, from, to, subject, body, timestampMs) {
   assert.match(card, /^agent: operator/m, 'session card must carry agent: operator');
   assert.ok(!/On it/.test(fs.readFileSync(indexFile(hub), 'utf8')), 'hub turns must not be indexed from session memory');
 
-  // Append → only the new operator turn.
-  fs.appendFileSync(sess, '\n### You - 2026-12-13T12:01:00Z\n\n```text\nApprove the promote-and-wipe design.\n```\n');
+  // Append → only the new operator turn (role label = profile display name,
+  // not literally "You" — any non-Hub role is the operator).
+  fs.appendFileSync(sess, '\n### Tony - 2026-12-13T12:01:00Z\n\n```text\nApprove the promote-and-wipe design.\n```\n');
   r = stm.indexShortTerm(hub, { nowMs: t0 + 2000 });
   assert.strictEqual(r.session, 1, 'append must index only the new operator turn');
 

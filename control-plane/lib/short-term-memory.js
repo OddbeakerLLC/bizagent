@@ -411,15 +411,21 @@ function cardsFromJournalContent(content) {
   return bullets.slice(-MAX_CARDS_PER_FILE);
 }
 
-/** Operator turns (`### You - <ts>` sections) in appended session content. */
+/** Operator turns (`### <role> - <ts>` sections) in appended session content. */
 function cardsFromSessionContent(content) {
   const text = String(content || '');
-  const sections = text.split(/^### You - /m).slice(1);
+  const sections = text.split(/^### /m).slice(1);
   const gists = [];
   for (const section of sections) {
-    // Section body runs to the next `### ` heading. Turn content sits inside
-    // a ```text fence (renderRecentTurns) — keep its lines, drop the markers.
-    const body = section.split(/^### /m)[0];
+    // Section = "<role> - <timestamp>\n<body>" (renderRecentTurns shape). The
+    // operator role label is the profile display name (varies per hub) — any
+    // non-Hub role is an operator turn; Hub turns are not operator decisions.
+    const nl = section.indexOf('\n');
+    const heading = nl === -1 ? section : section.slice(0, nl);
+    const role = heading.replace(/\s*-.*$/, '').trim();
+    if (!role || /^hub$/i.test(role)) continue;
+    // Turn content sits inside a ```text fence — keep its lines, drop markers.
+    const body = nl === -1 ? '' : section.slice(nl + 1);
     const lines = [];
     for (const line of body.split(/\r?\n/)) {
       const t = line.trim();
