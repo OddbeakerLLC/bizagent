@@ -2957,13 +2957,31 @@ function start(hubInput) {
     try {
       require("./lib/gc-watch").startGcWatch(config.hub, logEvent);
     } catch (_err) { /* monitoring must never break boot */ }
-    // Optional Gmail mailbox monitor (settings.gmail_watch.enabled, default
-    // off). Read-only guardrail: EXAMINE-mode scan, the only mailbox write is
-    // the \Seen flag; no send/delete/move path exists in the module. No-op
-    // (and dependency-free) while disabled.
+    // Optional local overlay modules (private installs only — the public
+    // framework ships none): .bizagent/overlay-modules.json lists entries
+    // "<module-path>#<exportName>" (module path relative to the hub root;
+    // "#<exportName>" optional, default export when absent). Each is started
+    // at boot with (hub, logEvent). A missing/invalid list is a no-op and a
+    // failing module is logged — never breaks boot. See docs/NEVER-PUBLIC.md
+    // (private-only overlay arrangement).
     try {
-      require("./lib/gmail-watch").startGmailWatch(config.hub, logEvent);
-    } catch (_err) { /* optional integration must never break boot */ }
+      const overlayList = JSON.parse(
+        fs.readFileSync(path.join(config.hub, ".bizagent", "overlay-modules.json"), "utf8")
+      );
+      for (const entry of Array.isArray(overlayList) ? overlayList : []) {
+        try {
+          const hash = String(entry).indexOf("#");
+          const modPath = hash === -1 ? String(entry) : String(entry).slice(0, hash);
+          const fnName = hash === -1 ? "" : String(entry).slice(hash + 1);
+          let mod = require(path.resolve(config.hub, modPath));
+          if (fnName) mod = mod[fnName];
+          if (typeof mod === "function") mod(config.hub, logEvent);
+          else throw new Error("overlay export is not a function");
+        } catch (err) {
+          logEvent({ event: "overlay_module_error", module: String(entry), error: (err && err.message) || String(err) });
+        }
+      }
+    } catch (_err) { /* no overlay list — no-op */ }
     // Short-term memory tier indexer (settings.short_term_memory, on by
     // default): a cursor-driven ~60s background pass over agent→hub summary
     // mail, journal entries, and session-memory appends into

@@ -174,6 +174,13 @@ grep -q "hub-turn-safety" "$ROOT/control-plane/lib/dispatcher.js" \
   || fail "dispatcher does not wire hub-turn safety net"
 grep -q "drainHubTurnSafety" "$ROOT/control-plane/server.js" \
   || fail "server tick does not drain hub-turn safety net"
+# Local overlay module boot hook (private installs; see docs/NEVER-PUBLIC.md):
+# server.js starts modules listed in .bizagent/overlay-modules.json at boot,
+# failures logged as overlay_module_error and never fatal.
+grep -q "overlay-modules.json" "$ROOT/control-plane/server.js" \
+  || fail "server.js missing the local overlay module boot hook"
+grep -q "overlay_module_error" "$ROOT/control-plane/server.js" \
+  || fail "server.js overlay hook does not log overlay_module_error"
 grep -q "launch-ack" "$ROOT/control-plane/public/app.js" \
   || fail "UI does not style launch-ack status messages"
 grep -q "Working. Stand by" "$ROOT/control-plane/lib/conversations.js" \

@@ -41,6 +41,18 @@ check "migrate script requires an explicit target" \
   "grep -q 'no migration target' scripts/migrate-to-bizagent-host.sh"
 check "no /home/bizagent paths in tracked docs" \
   "! grep -rq '/home/bizagent' docs/"
+check "gmail-watch module is not in the public tree (private-only overlay)" \
+  "! test -e control-plane/lib/gmail-watch.js && ! test -e tests/test-gmail-watch.sh"
+check "no gmail_watch settings/wiring references in tracked framework files" \
+  "! grep -rq 'gmail_watch\|gmail-watch' control-plane/ scripts/ templates/ install/ agent-runtime/src/ docs/ README.md AGENT.md tests/ --exclude=test-publish-guardrails.sh --exclude=check-forbidden-paths.sh 2>/dev/null"
+check "server.js boots local overlay modules from .bizagent/overlay-modules.json" \
+  "grep -q 'overlay-modules.json' control-plane/server.js && grep -q 'overlay_module_error' control-plane/server.js"
+check "factory-reset repair preserves local overlay files (overlay-preserve.txt)" \
+  "grep -q 'overlay-preserve.txt' scripts/factory-reset.sh && grep -q 'overlay_stash' scripts/factory-reset.sh && grep -q 'overlay_restore' scripts/factory-reset.sh"
+check "check-drift excludes overlay-preserve paths from the drift report" \
+  "grep -q 'overlay-preserve.txt' scripts/check-drift.sh"
+check "never-public doc documents the private-only overlay arrangement" \
+  "grep -q 'Private-only overlay modules' docs/NEVER-PUBLIC.md && grep -q 'overlay-modules.json' docs/NEVER-PUBLIC.md && grep -q 'overlay-preserve.txt' docs/NEVER-PUBLIC.md"
 
 # --- functional: temp repo behavior ------------------------------------------
 ROOT=$(pwd)
@@ -79,6 +91,14 @@ git add -A -f && git commit -qm ops
 bash scripts/check-forbidden-paths.sh HEAD >/dev/null 2>&1 && bad "forbidden paths caught in tree" || ok "forbidden paths caught in tree"
 git reset -q --hard HEAD~1
 bash scripts/check-forbidden-paths.sh HEAD >/dev/null 2>&1 && ok "clean tree passes forbidden-path check" || bad "clean tree passes forbidden-path check"
+
+# 4b. private-only overlay module paths are forbidden (gmail-watch class)
+mkdir -p control-plane/lib tests
+echo 'private overlay module' > control-plane/lib/gmail-watch.js
+echo 'private overlay test' > tests/test-gmail-watch.sh
+git add -A -f && git commit -qm overlay
+bash scripts/check-forbidden-paths.sh HEAD >/dev/null 2>&1 && bad "gmail-watch overlay paths caught in tree" || ok "gmail-watch overlay paths caught in tree"
+git reset -q --hard HEAD~1
 
 # 5. pre-push range mode catches content committed earlier (not just tip)
 echo 'venice_ABCDEFGHIJK' > old-leak.md

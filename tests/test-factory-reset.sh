@@ -49,6 +49,13 @@ echo 'old' >"$TMP/hub/scripts/old-only.sh"
 # rsync --delete wipe that destroyed operator docs on every repair/upgrade).
 echo 'FRAMEWORK_DOC_OLD' >"$TMP/hub/docs/ARCHITECTURE.md"
 echo 'OPERATOR_DOC_KEEP_ME' >"$TMP/hub/docs/2026-11-22-operator-story.md"
+# Local overlay preserve: a private-only module (present in the hub, absent
+# from the framework source) listed in .bizagent/overlay-preserve.txt must
+# survive repair's rsync --delete; an unlisted sibling must be wiped.
+mkdir -p "$TMP/hub/control-plane/lib"
+echo 'OVERLAY_MODULE_KEEP' >"$TMP/hub/control-plane/lib/overlay-module.js"
+echo 'OVERLAY_UNLISTED_WIPE' >"$TMP/hub/control-plane/lib/unlisted-module.js"
+printf '# private-only overlay paths (one hub-relative path per line)\ncontrol-plane/lib/overlay-module.js\n' >"$TMP/hub/.bizagent/overlay-preserve.txt"
 
 # Framework source: subset of real hub
 mkdir -p "$TMP/fw/control-plane/public" "$TMP/fw/scripts" "$TMP/fw/templates" "$TMP/fw/tests" "$TMP/fw/docs"
@@ -103,6 +110,12 @@ grep -q 'OPERATOR_DOC_KEEP_ME' "$TMP/hub/docs/2026-11-22-operator-story.md" \
   || fail "repair did not create .bizagent/backups"
 ls "$TMP/hub/.bizagent/backups"/factory-reset-repair-* >/dev/null 2>&1 \
   || fail "no repair backup directory"
+# Overlay preserve: listed private-only module survives the framework wipe…
+grep -q 'OVERLAY_MODULE_KEEP' "$TMP/hub/control-plane/lib/overlay-module.js" \
+  || fail "repair deleted a preserve-listed overlay module"
+# …and the preserve list is the only escape — unlisted framework-path files go.
+[[ ! -e "$TMP/hub/control-plane/lib/unlisted-module.js" ]] \
+  || fail "repair kept an unlisted control-plane file (preserve list not the only escape)"
 
 # Ops .gitignore: repair must restore the OPS_HUB_GITIGNORE section (the fake
 # hub and the framework source both start without a .gitignore).

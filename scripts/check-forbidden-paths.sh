@@ -13,7 +13,9 @@ git cat-file -e "$REV^{tree}" 2>/dev/null || { echo "check-forbidden-paths: not 
 
 # Paths that must never appear in any commit pushed to the public repo.
 # Keep this list in sync with docs/NEVER-PUBLIC.md.
-FORBIDDEN='^(registry\.json|registry\.json\.bak|backburner\.json|HEALTH-ALERT\.md|journal/|\.agent/journal/|company/|knowledge-stack/|\.bizagent/(conversations/|prompts/|hub-session\.md|profile\.json))'
+# gmail-watch: private-only overlay module — lives in the live hub / private
+# ops repo only, never in the public framework (see docs/NEVER-PUBLIC.md).
+FORBIDDEN='^(registry\.json|registry\.json\.bak|backburner\.json|HEALTH-ALERT\.md|journal/|\.agent/journal/|company/|knowledge-stack/|\.bizagent/(conversations/|prompts/|hub-session\.md|profile\.json)|control-plane/lib/gmail-watch\.js|tests/test-gmail-watch\.sh)'
 
 files=$(git ls-tree -r --name-only "$REV" 2>/dev/null) || exit 2
 [ -z "$files" ] && exit 0

@@ -23,6 +23,32 @@ following out — always, in every commit, including commit messages.
   works — not what a specific hub did today. If a doc reads like a journal
   entry, it belongs in the hub's `docs/` (live side), not here.
 
+## Private-only overlay modules
+
+A live hub may run extra control-plane modules that are **deliberately not
+part of the public framework** (site-specific integrations, e.g. mailbox
+watchers). The arrangement:
+
+- The module code and its tests live only in the live hub tree and its
+  **private** ops remote — never in this public repo, in any commit.
+- The hub lists boot-time overlay modules in the gitignored
+  `.bizagent/overlay-modules.json` (`"<module-path>#<exportName>"` entries);
+  `control-plane/server.js` starts them generically at boot. The public
+  framework contains no reference to any specific overlay module.
+- Files a hub must keep across `upgrade.sh`/`factory-reset.sh` repairs (which
+  restore framework paths with `rsync --delete` from the public source) are
+  listed one per line in the gitignored `.bizagent/overlay-preserve.txt`;
+  repair stashes and restores them. The public framework never names the
+  overlay paths — each hub maintains its own list.
+- **Sync must not re-bleed**: when syncing framework files from the live tree
+  into this public repo (or committing here), never include overlay module
+  files, their tests, their wiring, or their settings keys. The pre-push
+  guardrail (`scripts/check-forbidden-paths.sh`) rejects the known overlay
+  paths; the drift report (`scripts/check-drift.sh`) treats preserve-listed
+  paths as expected live-only divergence, not a sync error.
+- Conversely, syncing public → live must never delete a hub's overlay files —
+  that is what the preserve list guarantees.
+
 ## Enforcement (three layers)
 
 1. **`.gitignore`** — operational paths are ignored; they can't be added by

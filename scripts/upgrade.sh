@@ -9,6 +9,9 @@
 #   registry.json, cli.json, agents/, company/, knowledge-stack/, library/,
 #   journal/, inbox/, outbox/, user/, logs/, .bizagent/ (auth, env, runtime),
 #   .env / secrets, local git remotes / ops history
+#   Plus local overlay files listed in .bizagent/overlay-preserve.txt
+#   (private-only modules — stashed by factory-reset repair and restored
+#   after the framework restore; see docs/NEVER-PUBLIC.md).
 #
 # Updated (framework machinery):
 #   control-plane/, scripts/, templates/, tests/, install/,

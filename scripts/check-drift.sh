@@ -69,10 +69,22 @@ fi
 
 report=""
 diff_count=0; only_live=0; only_pub=0
+# Local overlay paths (private-only modules preserved across upgrades via
+# .bizagent/overlay-preserve.txt) are EXPECTED live-only divergence — exclude
+# them from the report like the local publish-check.patterns file.
+overlay_grep=()
+if [ -f "$HUB/.bizagent/overlay-preserve.txt" ]; then
+  while IFS= read -r entry; do
+    [ -z "$entry" ] && continue
+    case "$entry" in \#*) continue ;; esac
+    overlay_grep+=(-e "$entry" -e ": $(basename "$entry")\$")
+  done < "$HUB/.bizagent/overlay-preserve.txt"
+fi
 for p in $paths; do
   [ -e "$HUB/$p" ] || [ -e "$PUBLIC/$p" ] || continue
   out=$(diff -rq "$HUB/$p" "$PUBLIC/$p" 2>/dev/null \
-    | grep -v -e 'node_modules' -e '\.log$' -e '\.bak$' -e ': publish-check\.patterns$' || true)
+    | grep -v -e 'node_modules' -e '\.log$' -e '\.bak$' -e ': publish-check\.patterns$' \
+      ${overlay_grep[@]+"${overlay_grep[@]}"} || true)
   [ -z "$out" ] && continue
   report="$report
 ## $p
@@ -94,6 +106,7 @@ mkdir -p "$HUB/logs"
   echo "# live: $HUB   public: $PUBLIC@$PUB_REV"
   echo "# differing files: $diff_count   live-only entries: $only_live   public-only entries: $only_pub"
   echo "# live-only entries under docs/ are usually operator-created docs (upgrade.sh preserves them — expected)."
+  echo "# live-only entries listed in .bizagent/overlay-preserve.txt are private-only overlay modules (expected — never sync them into the public repo)."
   [ -n "$report" ] && echo "$report"
   [ -z "$report" ] && echo "No drift: all framework paths match public origin/main."
 } > "$HUB/logs/drift-report.txt"

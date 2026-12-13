@@ -5,6 +5,9 @@
 #   repair       Restore framework machinery (control-plane, scripts, templates, …)
 #                Keep registry, agents, journals, company, KS, auth, mail, conversations.
 #                Operator-added files in docs/ are preserved (merge restore).
+#                Local overlay files listed in .bizagent/overlay-preserve.txt
+#                (private-only modules) are stashed before the restore and
+#                restored after — the framework wipe cannot delete them.
 #   restore-ops  Restore ops paths from the hub's private git remote (origin) or a ref.
 #   nuke         Dangerous full wipe of ops data + re-seed empty registry (requires confirm).
 #
@@ -366,6 +369,44 @@ copy_file() {
   cp -a "$src" "$dest"
 }
 
+# Local overlay preserve (private installs only): .bizagent/overlay-preserve.txt
+# lists hub-relative framework paths (one per line, '#' comments allowed) that
+# exist in THIS hub but are not shipped by the public framework source
+# (private-only modules and their tests). The framework restore wipes framework
+# dirs with rsync --delete, which would destroy them on every repair/upgrade —
+# so repair stashes the listed files before the restore and copies them back
+# after. The list itself is operator/agent-maintained and never shipped; the
+# public framework never names specific overlay paths. See docs/NEVER-PUBLIC.md.
+OVERLAY_PRESERVE_FILE=".bizagent/overlay-preserve.txt"
+
+overlay_stash() {
+  local list="$HUB/$OVERLAY_PRESERVE_FILE" stash="$1" entry
+  [[ -f "$list" ]] || return 0
+  while IFS= read -r entry; do
+    [[ -z "$entry" || "$entry" == \#* ]] && continue
+    [[ -e "$HUB/$entry" ]] || continue
+    mkdir -p "$stash/$(dirname "$entry")"
+    cp -a "$HUB/$entry" "$stash/$entry"
+    log "  overlay stash: $entry"
+  done < "$list"
+}
+
+overlay_restore() {
+  local list="$HUB/$OVERLAY_PRESERVE_FILE" stash="$1" entry
+  [[ -f "$list" ]] || return 0
+  while IFS= read -r entry; do
+    [[ -z "$entry" || "$entry" == \#* ]] && continue
+    [[ -e "$stash/$entry" ]] || continue
+    if [[ -d "$stash/$entry" ]]; then
+      mkdir -p "$HUB/$entry"
+      cp -a "$stash/$entry/." "$HUB/$entry/"
+    else
+      copy_file "$stash/$entry" "$HUB/$entry"
+    fi
+    log "  overlay restored: $entry"
+  done < "$list"
+}
+
 # Ensure the hub .gitignore carries the OPS_HUB_GITIGNORE section — the same
 # block detach-framework-remote.sh appends at install time. Repair/upgrade must
 # never leave the hub with the public .gitignore only: that would make git
@@ -437,6 +478,10 @@ do_repair() {
 
   local path
   local skipped_paths=0
+  # Stash local overlay files (private-only modules) so the framework restore
+  # (rsync --delete on framework dirs) cannot destroy them; restored below.
+  OVERLAY_STASH="$(mktemp -d)" || die "could not create overlay stash dir"
+  overlay_stash "$OVERLAY_STASH"
   for path in "${FRAMEWORK_PATHS[@]}"; do
     if [[ -d "$FRAMEWORK_SRC/$path" ]]; then
       if is_merge_path "$path"; then
@@ -458,6 +503,14 @@ do_repair() {
     log "WARN: $skipped_paths framework path(s) missing from the source — if this was"
     log "      not expected, the source may be stale or incomplete (check --source /"
     log "      BIZAGENT_FRAMEWORK / the hub's 'framework' git remote)."
+  fi
+
+  # Restore the stashed local overlay files (private-only modules) on top of
+  # the freshly restored framework tree.
+  if [[ -n "${OVERLAY_STASH:-}" && -d "$OVERLAY_STASH" ]]; then
+    overlay_restore "$OVERLAY_STASH"
+    rm -rf "$OVERLAY_STASH"
+    OVERLAY_STASH=""
   fi
 
   # Ops .gitignore: repair/upgrade must never leave the hub without its

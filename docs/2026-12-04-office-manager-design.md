@@ -131,7 +131,7 @@ the first daily wake already scheduled. Existing hub:
 
 ## 4. Open questions for the operator
 
-1. **Email provider & access** — which provider (Gmail/Outlook/other), and
+1. **Email provider & access** — which email provider, and
    via what access path (IMAP app password, OAuth, or an existing MCP email
    server)? This decides whether email monitoring ships enabled or stays a
    stub until credentials exist. (Credentials should come via DGen form, not
