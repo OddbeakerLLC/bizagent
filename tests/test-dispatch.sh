@@ -92,13 +92,13 @@ grep -q "did not just write" "$TMP/agents/alpha/.dispatch.md" \
 # arg (loads registry.json itself).
 TMP2="$(mktemp -d)"
 trap 'rm -rf "$TMP" "$TMP2"' EXIT
-mkdir -p "$TMP2/agents/beta/inbox" "$TMP2/agents/gamma" "$TMP2/templates" "$TMP2/logs" "$TMP2/proj"
+mkdir -p "$TMP2/agents/beta/inbox" "$TMP2/agents/gamma" "$TMP2/templates" "$TMP2/logs"
 cp "$ROOT/templates/dispatch.md.template" "$TMP2/templates/"
 cp "$ROOT/templates/dispatch.small-model.md.template" "$TMP2/templates/"
 cat > "$TMP2/registry.json" <<'JSON'
 { "products": [
   { "slug": "beta", "name": "Beta", "provider": "grok", "small_model": true,
-    "projects": [{ "name": "beta-proj", "path": "proj" }, { "name": "ghost-proj", "path": "missing-proj" }] },
+    "projects": [{ "name": "beta-proj", "path": "../dev/beta-proj" }, { "name": "ghost-proj", "path": "missing-proj" }] },
   { "slug": "gamma", "name": "Gamma", "provider": "grok", "projects": [] }
 ] }
 JSON
@@ -109,15 +109,22 @@ d.ensureDispatchPrompt('$TMP2', 'gamma');
 " || fail "ensureDispatchPrompt threw"
 [ -f "$TMP2/agents/beta/.dispatch.md" ] || fail "small-model dispatch prompt not generated"
 grep -q "## Your projects" "$TMP2/agents/beta/.dispatch.md" || fail "small-model prompt missing projects section"
-# Path anchoring (2026-12-14): project paths render as RESOLVED ABSOLUTE paths
-# with on-disk existence status; missing ones are flagged in-prompt and logged.
-grep -q -- "- beta-proj — $TMP2/proj" "$TMP2/agents/beta/.dispatch.md" || fail "small-model prompt missing absolute project path"
-if grep -q -- "- beta-proj — $TMP2/proj (MISSING" "$TMP2/agents/beta/.dispatch.md"; then
-  fail "existing project wrongly flagged MISSING"
+# Path anchoring (2026-12-14, corrected per hub mail 2026-12-14T040812Z): project
+# paths render as RESOLVED ABSOLUTE paths (registry paths are hub-root-relative,
+# so path.resolve normalizes the ..). Deliberately NO existence check / MISSING
+# flag: a path that "looks wrong" is not evidence the directory is missing, and
+# flagging registry projects as absent false-positives exactly when the path is
+# misread (the original TT failure mode).
+expected_proj="$(dirname "$TMP2")/dev/beta-proj"  # path.resolve(hub, '../dev/beta-proj') normalizes the ..
+grep -q -- "- beta-proj — $expected_proj" "$TMP2/agents/beta/.dispatch.md" || fail "small-model prompt missing resolved absolute project line"
+if grep -q -- "— ../dev/beta-proj" "$TMP2/agents/beta/.dispatch.md"; then
+  fail "small-model prompt leaked a hub-relative project path (must be resolved absolute)"
 fi
-grep -q -- "ghost-proj — $TMP2/missing-proj (MISSING on disk" "$TMP2/agents/beta/.dispatch.md" || fail "missing project not flagged MISSING in prompt"
+grep -q -- "- ghost-proj — $TMP2/missing-proj" "$TMP2/agents/beta/.dispatch.md" || fail "small-model prompt missing absolute path for absent project"
+if grep -q -- "(MISSING" "$TMP2/agents/beta/.dispatch.md"; then
+  fail "small-model prompt flags a project MISSING (existence checks were deliberately dropped — hub correction 2026-12-14T040812Z)"
+fi
 grep -q "directory_path" "$TMP2/agents/beta/.dispatch.md" || fail "small-model prompt missing directory_path resolve rule"
-grep -q "dispatch_project_path_missing" "$TMP2/logs/structured.log" || fail "missing project path not logged at dispatch"
 if grep -q "{{projects}}\|{{slug}}" "$TMP2/agents/beta/.dispatch.md"; then
   fail "small-model prompt contains unsubstituted placeholders"
 fi
