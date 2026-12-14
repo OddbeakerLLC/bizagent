@@ -1207,8 +1207,24 @@ function renderDispatchTemplate(hub, slug, templateName, product) {
     return renderDispatchTemplate(hub, slug, 'dispatch.md.template', product);
   }
   const projects = Array.isArray(product && product.projects) ? product.projects : [];
+  // Path anchoring (2026-12-14): small models wander when the dispatch prompt
+  // lists registry paths that may not exist on disk (a small-model agent burned
+  // a whole turn ENOENT-looping on registered-but-absent dirs and invented
+  // journal filenames). Render each project as a RESOLVED ABSOLUTE path with
+  // its on-disk existence status, and log a dispatch_project_path_missing
+  // event so stale registry entries surface at dispatch time.
   const projectLines = projects
-    .map((p) => (p && p.name ? `- ${String(p.name)} — ${String(p.path || '')}` : ''))
+    .map((p) => {
+      if (!p || !p.name) return '';
+      const abs = path.resolve(hub, String(p.path || ''));
+      const exists = fs.existsSync(abs);
+      if (!exists) {
+        try {
+          logEvent(hub, { event: 'dispatch_project_path_missing', slug, project: String(p.name), path: abs });
+        } catch (_err) { /* logging must never break dispatch */ }
+      }
+      return `- ${String(p.name)} — ${abs}${exists ? '' : ' (MISSING on disk — do not explore or edit; report to hub)'}`;
+    })
     .filter(Boolean)
     .join('\n') || '(none)';
   // Send destination (scripts audit 2026-12-08): under the v2 filename-is-the-envelope

@@ -92,13 +92,13 @@ grep -q "did not just write" "$TMP/agents/alpha/.dispatch.md" \
 # arg (loads registry.json itself).
 TMP2="$(mktemp -d)"
 trap 'rm -rf "$TMP" "$TMP2"' EXIT
-mkdir -p "$TMP2/agents/beta/inbox" "$TMP2/agents/gamma" "$TMP2/templates" "$TMP2/logs"
+mkdir -p "$TMP2/agents/beta/inbox" "$TMP2/agents/gamma" "$TMP2/templates" "$TMP2/logs" "$TMP2/proj"
 cp "$ROOT/templates/dispatch.md.template" "$TMP2/templates/"
 cp "$ROOT/templates/dispatch.small-model.md.template" "$TMP2/templates/"
 cat > "$TMP2/registry.json" <<'JSON'
 { "products": [
   { "slug": "beta", "name": "Beta", "provider": "grok", "small_model": true,
-    "projects": [{ "name": "beta-proj", "path": "../dev/beta-proj" }] },
+    "projects": [{ "name": "beta-proj", "path": "proj" }, { "name": "ghost-proj", "path": "missing-proj" }] },
   { "slug": "gamma", "name": "Gamma", "provider": "grok", "projects": [] }
 ] }
 JSON
@@ -109,7 +109,15 @@ d.ensureDispatchPrompt('$TMP2', 'gamma');
 " || fail "ensureDispatchPrompt threw"
 [ -f "$TMP2/agents/beta/.dispatch.md" ] || fail "small-model dispatch prompt not generated"
 grep -q "## Your projects" "$TMP2/agents/beta/.dispatch.md" || fail "small-model prompt missing projects section"
-grep -q -- "- beta-proj — ../dev/beta-proj" "$TMP2/agents/beta/.dispatch.md" || fail "small-model prompt missing rendered project line"
+# Path anchoring (2026-12-14): project paths render as RESOLVED ABSOLUTE paths
+# with on-disk existence status; missing ones are flagged in-prompt and logged.
+grep -q -- "- beta-proj — $TMP2/proj" "$TMP2/agents/beta/.dispatch.md" || fail "small-model prompt missing absolute project path"
+if grep -q -- "- beta-proj — $TMP2/proj (MISSING" "$TMP2/agents/beta/.dispatch.md"; then
+  fail "existing project wrongly flagged MISSING"
+fi
+grep -q -- "ghost-proj — $TMP2/missing-proj (MISSING on disk" "$TMP2/agents/beta/.dispatch.md" || fail "missing project not flagged MISSING in prompt"
+grep -q "directory_path" "$TMP2/agents/beta/.dispatch.md" || fail "small-model prompt missing directory_path resolve rule"
+grep -q "dispatch_project_path_missing" "$TMP2/logs/structured.log" || fail "missing project path not logged at dispatch"
 if grep -q "{{projects}}\|{{slug}}" "$TMP2/agents/beta/.dispatch.md"; then
   fail "small-model prompt contains unsubstituted placeholders"
 fi
@@ -117,7 +125,7 @@ if grep -q "kind: defer-wake" "$TMP2/agents/beta/.dispatch.md"; then
   fail "small-model prompt leaked full-template ops content"
 fi
 size=$(wc -c < "$TMP2/agents/beta/.dispatch.md")
-[ "$size" -le 2500 ] || fail "small-model standing block too large: $size bytes (cap 2500, iteration-8 render / ternary-test 2471)"
+[ "$size" -le 2800 ] || fail "small-model standing block too large: $size bytes (cap 2800; raised from the ternary-era 2500 by the 2026-12-14 path-anchoring lines — ternary effort closed 2026-12-08)"
 grep -q "kind: defer-wake" "$TMP2/agents/gamma/.dispatch.md" || fail "standard agent lost the full dispatch template"
 if grep -q "## Your projects" "$TMP2/agents/gamma/.dispatch.md"; then
   fail "standard agent wrongly rendered the small-model template"
