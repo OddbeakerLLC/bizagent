@@ -15,6 +15,10 @@ const MAX_SUMMARY_BULLETS = 16;
 const MAX_EXCERPT_CHARS = 220;
 /** Cap inline session body in turn prompts (full session still on disk). */
 const MAX_TURN_SESSION_CHARS = 6000;
+/** Excerpt budget split: rolling-summary head vs guaranteed-latest turns. */
+const MAX_TURN_EXCERPT_SUMMARY_CHARS = 2000;
+/** Latest conversation turns always present in the inlined session excerpt. */
+const TURN_PROMPT_RECENT_TURNS = 6;
 /** Cap each pending mail body embedded in the turn prompt. */
 const MAX_TURN_MAIL_CHARS = 8000;
 /** Image types the runtime can attach as vision content (match uploads ALLOWED_EXT). */
@@ -315,6 +319,51 @@ function clip(text, max) {
   const s = String(text || '');
   if (s.length <= max) return s;
   return `${s.slice(0, max - 20)}\n\n…[truncated ${s.length - max + 20} chars]`;
+}
+
+/** Tail-clip: keep the END of the text so the LATEST content survives truncation. */
+function clipTail(text, max) {
+  const s = String(text || '');
+  if (s.length <= max) return s;
+  return `…[truncated ${s.length - max + 20} earlier chars]\n\n${s.slice(-(max - 20))}`;
+}
+
+/**
+ * Session excerpt for the hub turn prompt. The session file runs ~10-30 KB and
+ * its Recent Turns live at the END, so a head clip of the raw file inlines only
+ * Rolling Summary bullets and cuts off exactly the turns a same-conversation
+ * reply needs (the 2026-12-15 "hub loses same-conversation context one turn
+ * later" bug). Compose instead: rolling-summary head + the latest turns
+ * rendered straight from the conversation object (guaranteed current, not
+ * dependent on file layout), tail-clipped so truncation eats the OLDEST turns
+ * first and the most recent turns always survive.
+ */
+function sessionExcerptForTurnPrompt(sessionBody, conversation, hub) {
+  const text = String(sessionBody || '');
+  const start = text.indexOf('## Rolling Summary');
+  let summary = '';
+  if (start === -1) {
+    summary = text.trim();
+  } else {
+    const rest = text.slice(start + '## Rolling Summary'.length);
+    const next = rest.search(/^## /m);
+    summary = (next === -1 ? rest : rest.slice(0, next)).trim();
+  }
+  const messages = conversation && Array.isArray(conversation.messages) ? conversation.messages : [];
+  const recent = renderRecentTurns(messages.slice(-TURN_PROMPT_RECENT_TURNS), hub);
+  const summaryBudget = Math.max(200, MAX_TURN_EXCERPT_SUMMARY_CHARS);
+  const recentBudget = Math.max(400, MAX_TURN_SESSION_CHARS - summaryBudget);
+  return [
+    '# Hub Session Memory (excerpt)',
+    '',
+    '## Rolling Summary',
+    '',
+    clip(summary, summaryBudget),
+    '',
+    '## Recent Turns (latest — always current)',
+    '',
+    clipTail(recent, recentBudget),
+  ].join('\n');
 }
 
 function listPendingInboxFiles(hub) {
@@ -698,7 +747,7 @@ function buildHubTurnPrompt(hub, opts) {
     '## Session excerpt (CP-compacted; do not rewrite)',
     '',
     '```markdown',
-    clip(sessionBody, MAX_TURN_SESSION_CHARS),
+    sessionExcerptForTurnPrompt(sessionBody, chatConv, hub),
     '```',
     '',
   ].join('\n');
@@ -1022,5 +1071,6 @@ module.exports = {
   pickPendingConversationId,
   recoverPendingConversationIds,
   resetHubSession,
+  sessionExcerptForTurnPrompt,
   visionTurnBlock,
 };

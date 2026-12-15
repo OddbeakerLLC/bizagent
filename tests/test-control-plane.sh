@@ -2548,6 +2548,34 @@ if (!fs.existsSync(expectedPath)) {
   process.exit(41);
 }
 
+// --- turn prompt always inlines the latest conversation turns (2026-12-15 amnesia bug) ---
+// The session file runs ~10-30 KB with Recent Turns at the END; the old head
+// clip of the raw file inlined only Rolling Summary bullets and cut off the
+// latest turns, so the hub lost same-conversation context one turn later.
+// The composed excerpt must always contain the most recent turns.
+const amnesiaConv = createConversation(hub, 'Amnesia Regression');
+for (let i = 0; i < 16; i++) {
+  appendMessage(hub, amnesiaConv.id, i % 2 ? 'hub' : 'user', `amnesia turn ${i} filler `.padEnd(400, 'x') + ` [amnesia-marker-${i}]`);
+}
+const amnesiaTurn = buildHubTurnPrompt(hub, { conversationId: amnesiaConv.id });
+const amnesiaBody = fs.readFileSync(amnesiaTurn, 'utf8');
+const amnesiaSessFile = path.join(hub, '.bizagent', 'sessions', `${amnesiaConv.id}.md`);
+const amnesiaSessLen = fs.existsSync(amnesiaSessFile) ? fs.readFileSync(amnesiaSessFile, 'utf8').length : 0;
+if (amnesiaSessLen <= 6000) {
+  console.error(`fixture too small to reproduce the head-clip bug (session file ${amnesiaSessLen} chars)`);
+  process.exit(48);
+}
+for (const i of [14, 15]) {
+  if (!amnesiaBody.includes(`amnesia-marker-${i}`)) {
+    console.error(`turn prompt missing latest turn ${i} (same-conversation amnesia regression)`);
+    process.exit(49);
+  }
+}
+if (!amnesiaBody.includes('Rolling Summary')) {
+  console.error('turn prompt session excerpt lost the rolling summary');
+  process.exit(50);
+}
+
 // --- recover conversation_id from archive by sender (from: / filename) ---
 for (const name of fs.readdirSync(path.join(hub, 'inbox'))) {
   if (name.endsWith('.md')) fs.unlinkSync(path.join(hub, 'inbox', name));

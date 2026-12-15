@@ -4,8 +4,9 @@
 #
 # Covers: settings (default-on, clamps, disable), the cursor-driven indexer
 # over all three sources (agent→hub mail from inbox+archive with seen-name
-# dedupe, journal appends via byte-offset cursor, session-memory appends with
-# rewrite/compaction skip), card shape (frontmatter + gist + Source pointer),
+# dedupe, journal appends via byte-offset cursor, session turns via
+# turn-identity dedupe robust to wholesale re-renders), card shape (frontmatter
+# + gist + Source pointer),
 # the recency-ordered INDEX.md rebuild + max_cards cap, the nightly
 # promote-and-wipe (retention window, promotions file, wipe, idempotence) and
 # the static wiring (server.js boot, hub-memory.js read-path order,
@@ -225,6 +226,45 @@ function writeV2Mail(hub, from, to, subject, body, timestampMs) {
   fs.writeFileSync(sess, '# Hub Session Memory\n\n## Rolling Summary\n- You: compacted summary of everything\n\n## Recent Turns\n_No recent turns yet._\n');
   r = stm.indexShortTerm(hub, { nowMs: t0 + 3000 });
   assert.strictEqual(r.session, 0, 'compacted (rewritten) session must be skipped');
+}
+
+// --- session sliding-window rewrite regression (2026-12-15 empty-tier bug) ---------
+// compactHubSession re-renders the WHOLE session file on every turn and the
+// sliding 12-turn window changes the Rolling Summary length each time, so the
+// old byte-offset/boundary-hash cursor misread every normal turn rewrite as a
+// compaction and skipped it — session cards were never produced after the
+// baseline and the short-term tier stayed empty. Turn-identity dedupe must
+// index each new operator turn exactly once across re-renders.
+{
+  const hub = makeHub('session-rewrite-hub');
+  const hm = require(path.join(ROOT, 'control-plane', 'lib', 'hub-memory.js'));
+  const t0 = Date.parse('2026-12-13T16:00:00Z');
+  const mkTurn = (role, i) => ({ role, content: `turn ${i} filler `.padEnd(160, 'x') + ` [rewrite-marker-${i}]`, created_at: new Date(t0 + i * 60000).toISOString() });
+  const conv = { id: 'rewrite-conv', name: 'Rewrite', created_at: new Date(t0).toISOString(), updated_at: new Date(t0).toISOString(), products: [], messages: [] };
+  for (let i = 0; i < 14; i++) conv.messages.push(mkTurn(i % 2 ? 'hub' : 'user', i));
+  hm.compactHubSession(hub, conv);
+  let r = stm.indexShortTerm(hub, { nowMs: t0 + 1000 });
+  assert.ok(r.session >= 5, `baseline session cards expected from the rendered window, got ${r.session}`);
+  // One new operator turn → wholesale re-render → exactly one new card.
+  conv.messages.push(mkTurn('user', 14));
+  conv.updated_at = new Date(t0 + 15 * 60000).toISOString();
+  hm.compactHubSession(hub, conv);
+  r = stm.indexShortTerm(hub, { nowMs: t0 + 16000 });
+  assert.strictEqual(r.session, 1, `rewritten session must index exactly the new operator turn, got ${r.session}`);
+  // Hub turn + operator turn → only the operator turn cards.
+  conv.messages.push(mkTurn('hub', 15));
+  conv.messages.push(mkTurn('user', 16));
+  conv.updated_at = new Date(t0 + 17 * 60000).toISOString();
+  hm.compactHubSession(hub, conv);
+  r = stm.indexShortTerm(hub, { nowMs: t0 + 18000 });
+  assert.strictEqual(r.session, 1, 'hub turns must not card; the new operator turn must card');
+  // No change → no duplicates.
+  r = stm.indexShortTerm(hub, { nowMs: t0 + 19000 });
+  assert.strictEqual(r.session, 0, 're-index must not duplicate session cards');
+  // Event time: the card carries the turn's own timestamp, not discovery time.
+  const card = listCards(hub).map((f) => fs.readFileSync(path.join(cardsDir(hub), f), 'utf8')).find((b) => /rewrite-marker-16/.test(b));
+  assert.ok(card, 'latest operator turn card missing');
+  assert.match(card, /^timestamp: 2026-12-13T16:16:00/m, 'session card timestamp must be the turn time, not discovery time');
 }
 
 // --- INDEX ordering + max_cards cap --------------------------------------------------

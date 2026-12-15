@@ -36,10 +36,11 @@
  *
  *     Source: <hub-relative pointer to the source file>
  *
- * Session files are rewritten wholesale by CP compaction, so session
- * cursoring uses a head-hash guard: an append continues from the stored
- * offset; a detected rewrite (head hash changed or file shrank) is skipped
- * rather than re-indexed (compaction already summarized that content).
+ * Session files are re-rendered wholesale by the CP on every turn (the
+ * sliding recent-turns window shifts earlier bytes each time), so session
+ * indexing does NOT use byte offsets: operator turns are deduped by turn
+ * identity (timestamp key, content-hash fallback) and indexed at most once
+ * per file, which is robust to appends, re-renders, and compaction alike.
  *
  * Everything here is dependency-free and safe to run against a temp hub in
  * tests. The background loop never throws into the boot path.
@@ -414,9 +415,19 @@ function cardsFromJournalContent(content) {
 
 /** Operator turns (`### <role> - <ts>` sections) in appended session content. */
 function cardsFromSessionContent(content) {
-  const text = String(content || '');
+  return sessionTurnsFromBody(content).map((t) => t.gist).slice(-MAX_CARDS_PER_FILE);
+}
+
+/**
+ * Parse operator turns out of a (re-)rendered session file. Returns one entry
+ * per non-Hub `### <role> - <timestamp>` section with a stable dedupe key:
+ * the turn timestamp when parseable, else a content hash. Hub turns are not
+ * operator decisions and never produce cards.
+ */
+function sessionTurnsFromBody(body) {
+  const text = String(body || '');
   const sections = text.split(/^### /m).slice(1);
-  const gists = [];
+  const turns = [];
   for (const section of sections) {
     // Section = "<role> - <timestamp>\n<body>" (renderRecentTurns shape). The
     // operator role label is the profile display name (varies per hub) — any
@@ -426,18 +437,24 @@ function cardsFromSessionContent(content) {
     const role = heading.replace(/\s*-.*$/, '').trim();
     if (!role || /^hub$/i.test(role)) continue;
     // Turn content sits inside a ```text fence — keep its lines, drop markers.
-    const body = nl === -1 ? '' : section.slice(nl + 1);
+    const secBody = nl === -1 ? '' : section.slice(nl + 1);
     const lines = [];
-    for (const line of body.split(/\r?\n/)) {
+    for (const line of secBody.split(/\r?\n/)) {
       const t = line.trim();
       if (!t || /^```/.test(t)) continue;
       lines.push(t);
     }
     const gist = lines.join(' ');
-    if (gist) gists.push(gist);
+    if (!gist) continue;
+    const tsMatch = heading.match(/-\s*(\d{4}-\d{2}-\d{2}T[0-9:.]+Z?)\s*$/);
+    const ts = tsMatch ? Date.parse(tsMatch[1]) : NaN;
+    turns.push({
+      key: Number.isFinite(ts) ? `ts:${tsMatch[1]}` : `hash:${crypto.createHash('sha256').update(section).digest('hex').slice(0, 16)}`,
+      ts: Number.isFinite(ts) ? ts : 0,
+      gist,
+    });
   }
-  if (gists.length === 0) return [];
-  return gists.slice(-MAX_CARDS_PER_FILE);
+  return turns;
 }
 
 function journalAgentForDir(hub, dir) {
@@ -487,6 +504,57 @@ function indexAppendSources(hub, cursor, dirs, extraFiles, sourceKind, nextTs) {
     } catch (_err) {
       delete cursor.files[key];
     }
+  }
+  return cards;
+}
+
+/** Bounded per-file dedupe set for session turns. */
+const SEEN_TURNS_CAP = 400;
+
+/**
+ * Session source. Session files are re-rendered WHOLESALE by the CP on every
+ * turn (compactHubSession runs on every saveConversation), and the sliding
+ * recent-turns window changes the Rolling Summary length each turn — so bytes
+ * before any stored offset shift constantly and a byte-offset/boundary-hash
+ * cursor misclassifies every normal turn rewrite as a compaction, skipping it
+ * (the 2026-12-15 "short-term tier stays empty" bug: session cards were never
+ * produced after the baseline). Sessions are therefore deduped by turn
+ * identity instead of offsets: each operator turn is indexed at most once per
+ * file (timestamp key, content-hash fallback), so appends, re-renders, and
+ * compactions all converge to "new turns only". Card event time is the turn's
+ * own timestamp, not discovery time.
+ */
+function indexSessionSource(hub, cursor, dirs, extraFiles, nextTs) {
+  let cards = 0;
+  const files = [];
+  for (const dir of dirs) files.push(...listJournalFiles(dir));
+  for (const f of extraFiles || []) files.push(f);
+  for (const absFile of files) {
+    let body = '';
+    try {
+      body = fs.readFileSync(absFile, 'utf8');
+    } catch (_err) {
+      continue; // vanished or unreadable — nothing to index this pass
+    }
+    const entry = cursor.files[absFile] || (cursor.files[absFile] = {});
+    // Take over legacy offset-based session entries (pre-2026-12-15 cursor).
+    delete entry.offset;
+    delete entry.tail;
+    if (!Array.isArray(entry.seenTurns)) entry.seenTurns = [];
+    const seen = new Set(entry.seenTurns);
+    for (const turn of sessionTurnsFromBody(body)) {
+      if (seen.has(turn.key)) continue;
+      seen.add(turn.key);
+      writeCard(hub, {
+        timestampMs: turn.ts || nextTs(),
+        source: 'session',
+        agent: 'operator',
+        gist: turn.gist,
+        sourcePath: path.relative(hub, absFile),
+      });
+      cards += 1;
+    }
+    entry.seenTurns = [...seen].slice(-SEEN_TURNS_CAP);
   }
   return cards;
 }
@@ -589,7 +657,7 @@ function indexShortTerm(hub, opts = {}) {
   try {
     const sessionDirs = [path.join(appDir(hub), 'sessions')];
     const sessionFiles = [path.join(appDir(hub), 'hub-session.md')]; // fallback file
-    session = indexAppendSources(hub, cursor, sessionDirs, sessionFiles, 'session', nextTs);
+    session = indexSessionSource(hub, cursor, sessionDirs, sessionFiles, nextTs);
   } catch (err) {
     log(hub, { event: 'short_term_error', source: 'session', error: (err && err.message) || String(err) });
   }
@@ -731,6 +799,7 @@ module.exports = {
   promoteAndWipeShortTerm,
   rebuildIndex,
   saveCursor,
+  sessionTurnsFromBody,
   shortTermSettings,
   startShortTermMemory,
   storeDir,
