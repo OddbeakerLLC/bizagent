@@ -40,6 +40,7 @@ function Base-Env {
         FAKE_WSL_STATE_DIR = $WorkDir
         FAKE_WSL_DISTROS   = 'Ubuntu'
         FAKE_WSL_USER      = 'alex'
+        USERPROFILE        = $WorkDir   # .wslconfig lands here (mirrored-networking step)
     }
 }
 
@@ -52,7 +53,7 @@ function Invoke-Child {
     foreach ($k in @('BIZAGENT_PS1_TEST_FORCE_ADMIN', 'BIZAGENT_PS1_TEST_PAUSE',
                      'FAKE_WSL_INSTALL_STDOUT',
                      'FAKE_WSL_INSTALL_STDERR', 'FAKE_WSL_INSTALL_EXIT',
-                     'FAKE_WSL_LINUX_EXIT', 'FAKE_WSL_USER')) {
+                     'FAKE_WSL_LINUX_EXIT', 'FAKE_WSL_USER', 'FAKE_WINDOWS_BUILD')) {
         if (-not $envVars.ContainsKey($k)) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
     }
     Set-Item -Path 'env:TEMP' -Value $WorkDir
@@ -95,6 +96,25 @@ function Test-Run {
             $logText = ''
             if (Test-Path $logPath) { $logText = (Get-Content $logPath -Raw) }
             if ($logText -notmatch $rx) { $ok = $false; $notes += "log missing /$rx/" }
+        }
+    }
+    foreach ($fileSpec in @($Expect['Files'])) {
+        if (-not $fileSpec) { continue }
+        $fp = Join-Path $Run.WorkDir $fileSpec.Path
+        if ($fileSpec.MustExist -and -not (Test-Path $fp)) {
+            $ok = $false; $notes += "expected file missing: $($fileSpec.Path)"; continue
+        }
+        if ($fileSpec.MustNotExist -and (Test-Path $fp)) {
+            $ok = $false; $notes += "unexpected file exists: $($fileSpec.Path)"; continue
+        }
+        if ((Test-Path $fp) -and ($fileSpec.Match -or $fileSpec.NotMatch)) {
+            $ftext = Get-Content $fp -Raw
+            foreach ($rx in @($fileSpec.Match)) {
+                if ($rx -and $ftext -notmatch $rx) { $ok = $false; $notes += "$($fileSpec.Path) missing /$rx/" }
+            }
+            foreach ($rx in @($fileSpec.NotMatch)) {
+                if ($rx -and $ftext -match $rx) { $ok = $false; $notes += "$($fileSpec.Path) must not contain /$rx/ but does" }
+            }
         }
     }
     $invLog = Join-Path $Run.WorkDir 'wsl-invocations.log'
@@ -241,6 +261,76 @@ Test-Run 'linux installer fails -> clear error + retry message, exit 1' $r @{
     Match     = @('error code 2', 'paste the install line again')
     LogExists = $true
     LogMatch  = @('Linux installer exit code: 2')
+}
+
+# --- Scenario 9: Windows 11 22H2+ -> .wslconfig created with mirrored ----------
+$d = New-WorkDir
+$r = Invoke-Child $Script $d -Scenario @{
+    FAKE_WSL_STATE     = 'present'
+    FAKE_WINDOWS_BUILD = '22631'
+} -Base (Base-Env $d)
+Test-Run 'win11 22H2+ -> writes .wslconfig networking=mirrored + wsl --shutdown instructions' $r @{
+    ExitCode = 0
+    Match    = @('Phone access enabled', 'wsl --shutdown', 'All done!')
+    Files    = @(@{ Path = '.wslconfig'; MustExist = $true;
+                    Match = @('(?m)^\[wsl2\]', '(?m)^networking=mirrored') })
+}
+
+# --- Scenario 10: existing .wslconfig -> merged, nothing clobbered -------------
+$d = New-WorkDir
+Set-Content -Path (Join-Path $d '.wslconfig') -Value "[wsl2]`r`nmemory=8GB`r`nprocessors=4`r`n`r`n[experimental]`r`nautoMemoryReclaim=gradual`r`n"
+$r = Invoke-Child $Script $d -Scenario @{
+    FAKE_WSL_STATE     = 'present'
+    FAKE_WINDOWS_BUILD = '22631'
+} -Base (Base-Env $d)
+Test-Run 'existing .wslconfig -> networking=mirrored merged in, existing settings kept' $r @{
+    ExitCode = 0
+    Match    = @('Phone access enabled')
+    Files    = @(@{ Path = '.wslconfig'; MustExist = $true;
+                    Match = @('(?m)^memory=8GB', '(?m)^processors=4', '(?m)^autoMemoryReclaim=gradual',
+                              '(?m)^\[experimental\]', '(?m)^networking=mirrored');
+                    # exactly one [wsl2] section: the setting must be INSERTED
+                    # under the existing header, not appended as a duplicate.
+                    NotMatch = @('(?s)\[wsl2\][\s\S]*\[wsl2\]') })
+}
+
+# --- Scenario 11: already configured -> idempotent, no duplicate ---------------
+$d = New-WorkDir
+Set-Content -Path (Join-Path $d '.wslconfig') -Value "[wsl2]`r`nnetworking=mirrored`r`nmemory=4GB`r`n"
+$r = Invoke-Child $Script $d -Scenario @{
+    FAKE_WSL_STATE     = 'present'
+    FAKE_WINDOWS_BUILD = '22631'
+} -Base (Base-Env $d)
+Test-Run 'already configured -> idempotent ok, file untouched' $r @{
+    ExitCode = 0
+    Match    = @('already enabled')
+    Files    = @(@{ Path = '.wslconfig'; MustExist = $true;
+                    Match = @('(?m)^networking=mirrored', '(?m)^memory=4GB') })
+}
+
+# --- Scenario 12: user pinned a different networking mode -> not clobbered -----
+$d = New-WorkDir
+Set-Content -Path (Join-Path $d '.wslconfig') -Value "[wsl2]`r`nnetworking=nat`r`n"
+$r = Invoke-Child $Script $d -Scenario @{
+    FAKE_WSL_STATE     = 'present'
+    FAKE_WINDOWS_BUILD = '22631'
+} -Base (Base-Env $d)
+Test-Run 'user pinned networking=nat -> left alone with a plain-English note' $r @{
+    ExitCode = 0
+    Match    = @('left it alone')
+    Files    = @(@{ Path = '.wslconfig'; MustExist = $true;
+                    Match = @('(?m)^networking=nat'); NotMatch = @('mirrored') })
+}
+
+# --- Scenario 13: Windows 10 (build < 22621) -> graceful skip, no file ---------
+$d = New-WorkDir
+$r = Invoke-Child $Script $d -Scenario @{
+    FAKE_WSL_STATE = 'present'
+} -Base (Base-Env $d)
+Test-Run 'windows 10 -> mirrored networking skipped with a note, no .wslconfig written' $r @{
+    ExitCode = 0
+    Match    = @('Windows 11 22H2', 'All done!')
+    Files    = @(@{ Path = '.wslconfig'; MustNotExist = $true })
 }
 
 # --- Demonstration: the pre-fix script must fail scenario 1's conditions -------

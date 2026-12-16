@@ -21,8 +21,15 @@ if ($ForceAdmin) { $env:BIZAGENT_PS1_TEST_FORCE_ADMIN = '1' }
 $script:PauseCalls = 0
 $script:ElevationCalls = 0
 
-# Windows build gate: pretend Windows 11 (build 22631-era is fine; 19045 = Win10 22H2).
-function Get-CimInstance { param($ClassName) [pscustomobject]@{ BuildNumber = 19045 } }
+# Windows build gate: FAKE_WINDOWS_BUILD overrides the reported build (default
+# 19045 = Windows 10 22H2, so the mirrored-networking step takes its skip path;
+# scenarios that need Windows 11 set e.g. 22631).
+function Get-CimInstance {
+    param($ClassName)
+    $build = 19045
+    if ($env:FAKE_WINDOWS_BUILD) { $build = [int]$env:FAKE_WINDOWS_BUILD }
+    [pscustomobject]@{ BuildNumber = $build }
+}
 
 # Pause-on-exit prompts: record that they fired, don't block.
 function Read-Host {

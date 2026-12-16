@@ -353,6 +353,26 @@ warning, run `sudo service cron start` inside Ubuntu, or enable systemd once
 so cron starts with WSL: `printf '[boot]\nsystemd=true\n' | sudo tee /etc/wsl.conf`
 and then `wsl --shutdown` from PowerShell (reopen Ubuntu afterwards).
 
+**Phone / tablet access on your Wi-Fi (mirrored networking).** With WSL's
+default NAT networking, the BizAgent console is only reachable from the PC
+itself (`http://localhost:8787`). To open it from a phone or tablet on the same
+network, WSL must share the PC's network identity — "mirrored" networking. On
+Windows 11 22H2 or newer the Windows installer sets this up automatically: it
+adds `networking=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig`,
+merging with settings already in the file (a file that explicitly pins a
+different `networking=` mode is left untouched, and you get a note instead).
+The change takes effect the next time WSL starts: run `wsl --shutdown` in
+PowerShell, reopen Ubuntu (BizAgent starts with it), then on the phone browse
+to the PC's IPv4 address — `ipconfig` in PowerShell shows it, e.g.
+`http://192.168.1.20:8787`. On Windows 10 (or before 22H2) mirrored networking
+is not available; the installer says so and skips the step — the console stays
+reachable at `http://localhost:8787` on the PC itself. If the phone cannot
+connect after the restart, Windows firewall is the usual culprit: allow port
+8787 in Windows Defender Firewall ("Allow an app through firewall"), or in an
+elevated PowerShell run
+`Set-NetFirewallHyperVVMSetting -Name '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -DefaultInboundAction Allow`
+(mirrored mode routes inbound traffic through the Hyper-V firewall).
+
 ### Manual install
 
 ```sh

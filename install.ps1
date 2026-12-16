@@ -33,6 +33,11 @@
 # (e.g. BIZAGENT_API_KEY, BIZAGENT_PROVIDER, BIZAGENT_MODEL,
 # BIZAGENT_NONINTERACTIVE, BIZAGENT_SKIP_TTS, BIZAGENT_SKIP_STT) is forwarded
 # into WSL via WSLENV so the Linux installer sees it.
+#
+# Phone/tablet access: after a successful install the installer also enables
+# WSL "mirrored" networking (Windows-side .wslconfig) so a phone or tablet on
+# the same Wi-Fi/LAN can reach the BizAgent console — see
+# Set-WslMirroredNetworking below.
 
 $ErrorActionPreference = 'Stop'
 
@@ -199,6 +204,82 @@ function Set-WslEnvPassthrough {
     Ok "Forwarding into WSL: $($pass -join ', ')"
 }
 
+# Enable WSL mirrored networking so a phone or tablet on the same Wi-Fi/LAN
+# can reach the BizAgent console (with the default NAT mode, WSL is only
+# reachable from the PC itself). Writes networking=mirrored into the
+# Windows-side %USERPROFILE%\.wslconfig, merging with whatever is already
+# there — existing settings are never removed, and a file that explicitly
+# pins a different networking= mode is left untouched (the user chose it).
+# Mirrored mode needs Windows 11 22H2 (build 22621) or newer; on older
+# Windows the step is skipped with a plain-English note. The change takes
+# effect the next time WSL starts (wsl --shutdown, or a reboot) — the
+# installer never shuts WSL down itself, because the install it just ran
+# depends on WSL staying up.
+function Set-WslMirroredNetworking {
+    param([int]$WindowsBuild)
+    if ($WindowsBuild -lt 22621) {
+        Log "Mirrored networking skipped: Windows build $WindowsBuild is older than 22621 (Windows 11 22H2)."
+        Warn "Skipping phone access setup: mirrored WSL networking needs Windows 11 22H2 or newer. BizAgent still works on this PC — open http://localhost:8787 in the browser."
+        return 'skipped-old-windows'
+    }
+    if (-not $env:USERPROFILE) {
+        Log "Mirrored networking skipped: USERPROFILE is not set, cannot locate .wslconfig."
+        Warn "Could not find your Windows user profile folder, so phone access was not configured. You can enable it later: add networking=mirrored under [wsl2] in the .wslconfig file in your user folder, then run wsl --shutdown."
+        return 'skipped-no-profile'
+    }
+    $path = Join-Path $env:USERPROFILE '.wslconfig'
+    # Read line-by-line (ReadAllLines handles CRLF and LF and drops the line
+    # endings), so the checks and the merge below work on files written by
+    # Notepad (CRLF) and by hand (LF) alike.
+    $lines = @()
+    if (Test-Path $path) { $lines = [System.IO.File]::ReadAllLines($path) }
+    $hasMirrored = $false
+    $hasOtherNetworking = $false
+    foreach ($line in $lines) {
+        if ($line -match '^[ \t]*networking[ \t]*=[ \t]*mirrored[ \t]*$') { $hasMirrored = $true }
+        elseif ($line -match '^[ \t]*networking[ \t]*=') { $hasOtherNetworking = $true }
+    }
+    if ($hasMirrored) {
+        Ok "Phone access is already enabled (networking=mirrored in .wslconfig)."
+        Log "Mirrored networking already present in $path."
+        return 'already'
+    }
+    if ($hasOtherNetworking) {
+        Log "Mirrored networking not set: $path already pins networking= to another mode."
+        Warn "Your .wslconfig already chooses a different networking mode, so BizAgent left it alone. To let a phone on the same Wi-Fi reach BizAgent, edit $path and set networking=mirrored under [wsl2], then run wsl --shutdown."
+        return 'skipped-user-setting'
+    }
+    # Merge: insert networking=mirrored directly under the existing [wsl2]
+    # header; if there is none, append a [wsl2] section. Every other line is
+    # kept exactly as it was.
+    $out = New-Object System.Collections.Generic.List[string]
+    $inserted = $false
+    foreach ($line in $lines) {
+        $out.Add($line)
+        if (-not $inserted -and $line -match '^[ \t]*\[wsl2\][ \t]*$') {
+            $out.Add('networking=mirrored')
+            $inserted = $true
+        }
+    }
+    if (-not $inserted) {
+        $out.Add('[wsl2]')
+        $out.Add('networking=mirrored')
+    }
+    $updated = ($out -join "`r`n") + "`r`n"
+    try {
+        # BOM-less UTF-8: a byte-order mark at the start of .wslconfig can make
+        # WSL fail to parse the file.
+        [System.IO.File]::WriteAllText($path, $updated, (New-Object System.Text.UTF8Encoding($false)))
+    } catch {
+        Log "Mirrored networking write failed: $($_.Exception.Message)"
+        Warn "BizAgent could not update $path, so phone access was not configured. You can enable it later: add networking=mirrored under [wsl2] in that file, then run wsl --shutdown."
+        return 'skipped-write-failed'
+    }
+    Ok "Phone access enabled: set networking=mirrored in $path"
+    Log "Wrote networking=mirrored to $path"
+    return 'written'
+}
+
 try {
     # --- 0. Windows version gate ---------------------------------------------
     $build = [int](Get-CimInstance Win32_OperatingSystem).BuildNumber
@@ -326,12 +407,26 @@ try {
 
     Write-Host ""
     if ($code -eq 0) {
+        $mirrored = Set-WslMirroredNetworking -WindowsBuild $build
         Ok "All done! BizAgent is installed and running."
         Write-Host ""
         Write-Host "  Next step: open your web browser (Edge or Chrome) and go to the" -ForegroundColor White
         Write-Host "  address the installer printed above — usually http://localhost:8787" -ForegroundColor Yellow
         Write-Host ""
         Write-Host "  BizAgent also starts automatically whenever you open Ubuntu." -ForegroundColor White
+        if ($mirrored -eq 'written' -or $mirrored -eq 'already') {
+            Write-Host ""
+            Write-Host "  To open BizAgent from a phone or tablet on the same Wi-Fi network:" -ForegroundColor White
+            Write-Host "  1. In this PowerShell window, type:  wsl --shutdown  and press Enter." -ForegroundColor White
+            Write-Host "  2. Reopen Ubuntu from the Start menu — BizAgent starts with it." -ForegroundColor White
+            Write-Host "  3. On the phone, go to this PC's address, e.g. http://192.168.1.20:8787" -ForegroundColor White
+            Write-Host "     (type  ipconfig  here and use the IPv4 address it prints)." -ForegroundColor White
+            if ($mirrored -eq 'written') {
+                Write-Host "  (BizAgent set this up in your Windows .wslconfig file; the change" -ForegroundColor White
+                Write-Host "  takes effect at the restart in step 1 — until then everything" -ForegroundColor White
+                Write-Host "  keeps working exactly as it is now.)" -ForegroundColor White
+            }
+        }
     } else {
         Die "Something went wrong during the install (error code $code). Paste the install line again to retry — it will pick up where it left off."
     }

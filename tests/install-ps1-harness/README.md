@@ -44,6 +44,14 @@ the strict-5.1 image (pwsh 6.2, the last engine with 5.1 semantics).
 6. WSL present, Ubuntu missing → distro install path, completes.
 7. no-WSL + non-admin → mocked UAC elevation relaunch completes.
 8. Linux installer step fails → clear error + retry message, exit 1.
+9. Windows 11 22H2+ (FAKE_WINDOWS_BUILD=22631) → `.wslconfig` written with
+   `networking=mirrored`, output tells the user to run `wsl --shutdown`.
+10. existing `.wslconfig` → `networking=mirrored` merged under `[wsl2]`,
+    every pre-existing line/section preserved.
+11. `.wslconfig` already has `networking=mirrored` → idempotent ok, file untouched.
+12. `.wslconfig` pins `networking=nat` → left untouched with a plain-English note.
+13. Windows 10 build (default 19045) → mirrored networking skipped with a note,
+    no `.wslconfig` created.
 
 ## Usage
 
@@ -67,6 +75,10 @@ passes all scenarios there too, and the pre-fix script demonstrably dies on
 
 - `BIZAGENT_PS1_TEST_FORCE_ADMIN=1|0` — forces `Test-Admin` true/false.
 - `BIZAGENT_PS1_TEST_PAUSE=1` (driver-side) — runs the script with `-PauseOnExit`.
+- `FAKE_WINDOWS_BUILD` — Windows build number reported by the mocked
+  `Get-CimInstance` (default 19045 = Windows 10 22H2; set 22631+ for the
+  mirrored-networking scenarios). `USERPROFILE` is pointed at the scenario
+  work dir so `.wslconfig` writes land there and can be asserted on.
 
 Both are documented in the installer header and never set in real use.
 
