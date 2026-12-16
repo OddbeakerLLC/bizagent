@@ -107,7 +107,7 @@ once exposed an operator's private data publicly — don't repeat it.)
 7. **Initialize the control-plane login:** run `node scripts/bizagent-control-plane.js auth-init --username <username> --password <password>`. The control plane also generates `.bizagent/prompts/hub.md` from `AGENT.md` §§ 3-4 and keeps `.bizagent/hub-session.md` as the compact current-session memory file for the hub runtime. Then offer `scripts/install-control-plane.sh` as the service installer for the local web UI, routing loop, and dispatch loop. This is a deliberate manual step; do not install the service without operator confirmation.
 8. **Run the tests:** `bash tests/run-tests.sh`. Expect all green. If anything fails, stop and report before continuing.
 9. **Version control.** Ensure this is a local **operational** repo (`git init` if needed). The installer already ran `scripts/detach-framework-remote.sh` (public framework `origin` removed; ops `.gitignore` overrides so `registry.json` / journals / KS can be tracked). Commit. Nightly (`scripts/nightly.sh push`) commits and pushes this hub **and** product project repos when they have remotes. If a private hub remote was given in the interview, set `hub.remote`, `git remote add origin <url>`, and push. If none was given, **advise** the operator to add one soon so journals and Knowledge Stack are backed up off-box. Never re-add the public framework remote.
-10. **Install the cron lines.** Build the nightly line and (if `knowledge_stack.enabled`) the weekly line, and add them to the operator's crontab:
+10. **Verify the cron lines.** The installer now installs the nightly and weekly cron lines itself (always — they are not optional; `scripts/install-crons.sh`, idempotent, schedule from `settings.nightly_time` and `knowledge_stack.refresh_day`/`refresh_time`). During setup, confirm they are present and adjust the schedule if the operator asked for a different time:
 
 ```
 <min> <hr> * * *      <HUB_ABS_PATH>/scripts/run-agent.sh "Follow NIGHTLY.md exactly." >> <HUB_ABS_PATH>/logs/nightly.log 2>&1
@@ -121,9 +121,9 @@ minimal LLM usage — only the two judgment steps (company synthesis and
 per-agent update decisions) invoke LLM, avoiding the MAX_ITERATIONS limit
 that the previous `run-agent.sh "Follow WEEKLY.md exactly."` approach could hit.
 `<dow>` is the day-of-week from `knowledge_stack.refresh_day` (0–6,
-Sunday = 0). This modifies the user's crontab — a side effect outside
-this directory. Show the operator the exact lines and confirm before
-installing.
+Sunday = 0). If a line is missing or stale (hub directory moved), repair
+with `bash scripts/install-crons.sh` — never hand-edit the crontab for
+these two jobs.
 9.5. **Set up the Claude Code inbox-check hook (optional, if Claude Code is
 available).** This hook checks for unread hub inbox messages and injects
 them into your context before each response. It is a quality-of-life

@@ -1667,6 +1667,71 @@ ensure_health_timer() {
   fi
 }
 
+# --- WSL shell-open autostart (Windows installs) -----------------------------
+# Same marker/hook as install/install.sh and scripts/upgrade.sh — all three
+# paths install the identical guarded block, so re-runs never duplicate.
+# The one-liner installer (curl … | bash, what install.ps1 runs inside Ubuntu)
+# previously skipped this entirely: only the repo-internal installer and
+# upgrade.sh installed the hook, so a fresh Windows install did not start the
+# hub when WSL launched.
+ensure_wsl_autostart() {
+  if [[ "$(uname -s)" != "Linux" ]] || ! grep -qiE "(microsoft|wsl)" /proc/version 2>/dev/null; then
+    return 0
+  fi
+  if [[ -n "${BIZAGENT_SKIP_WSL_AUTOSTART:-}" ]]; then
+    ok "skipping WSL autostart hook (BIZAGENT_SKIP_WSL_AUTOSTART)"
+    return 0
+  fi
+  step "WSL auto-start"
+  local starter="$INSTALL_DIR/scripts/wsl-cp-autostart.sh"
+  if [[ ! -f "$starter" ]]; then
+    warn "scripts/wsl-cp-autostart.sh missing — WSL shell-open autostart hook not installed"
+    return 0
+  fi
+  chmod +x "$starter" 2>/dev/null || true
+  local marker="# bizagent-cp-autostart"
+  local hook="bash \"$INSTALL_DIR/scripts/wsl-cp-autostart.sh\" >/dev/null 2>&1"
+  local rc hooked=0
+  for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
+    [[ -f "$rc" ]] || continue
+    if ! grep -qF "$marker" "$rc" 2>/dev/null; then
+      { echo ""; echo "$marker (idempotent - do not duplicate)"; echo "$hook"; } >> "$rc"
+    fi
+    hooked=1
+  done
+  if [[ "$hooked" -ne 1 ]]; then
+    warn "no shell profile found (~/.bashrc, ~/.zshrc, ~/.profile) — WSL autostart hook not installed"
+    return 0
+  fi
+  ok "WSL autostart hook added to your shell profile — the control plane starts when a WSL shell opens"
+}
+
+# --- scheduled jobs: nightly + weekly cron lines (always installed) ----------
+# Decision 2026-12-16: NOT optional — the nightly pass (mail routing, pruning,
+# short-term memory promotion, optional auto-upgrade) and the weekly Knowledge
+# Stack refresh depend on them. scripts/install-crons.sh is idempotent, reads
+# the schedule from registry.json, verifies the lines after writing, and doubles
+# as the repair script for existing installs (re-run it any time).
+ensure_scheduled_crons() {
+  if [[ -n "${BIZAGENT_SKIP_CRONS:-}" ]]; then
+    ok "skipping nightly/weekly cron lines (BIZAGENT_SKIP_CRONS)"
+    return 0
+  fi
+  local helper="$INSTALL_DIR/scripts/install-crons.sh"
+  if [[ ! -f "$helper" ]]; then
+    warn "scripts/install-crons.sh missing — nightly/weekly cron lines not installed"
+    note "Later: bash scripts/install-crons.sh (from the hub directory)"
+    return 0
+  fi
+  step "Scheduled jobs"
+  note "Nightly maintenance + weekly Knowledge Stack refresh (always installed)."
+  if bash "$helper" "$INSTALL_DIR"; then
+    ok "nightly + weekly cron lines installed and verified"
+  else
+    warn "cron line verification failed — re-run to repair: bash $helper $INSTALL_DIR"
+  fi
+}
+
 # --- optional industry template (vertical configuration) ---
 # Runs AFTER registry.json is seeded so the template merges into a real registry.
 # On success the registry has products, so the first-run seed treats the hub as
@@ -1894,6 +1959,18 @@ PY
   fi
   ok "control plane answering on port $port"
 
+  # Verify the WSL shell-open autostart path end-to-end: run the exact command
+  # the shell hook will run. With the control plane already up it is a silent
+  # no-op — but a clean exit proves the hook's command works on this install.
+  if [[ "$(uname -s)" == "Linux" ]] && grep -qiE "(microsoft|wsl)" /proc/version 2>/dev/null \
+     && [[ -z "${BIZAGENT_SKIP_WSL_AUTOSTART:-}" ]]; then
+    if bash "$INSTALL_DIR/scripts/wsl-cp-autostart.sh" >/dev/null 2>&1; then
+      ok "WSL autostart verified: the shell-open hook command runs clean with the control plane up"
+    else
+      warn "WSL autostart hook command failed — check $INSTALL_DIR/logs/control-plane-server.log"
+    fi
+  fi
+
   # llmapi probe: with BIZAGENT_LLMAPI_URL configured (fresh installs write it
   # into .bizagent/env) every agent LLM call routes through llmapi — a dead
   # llmapi must not pass as a healthy install.
@@ -2006,6 +2083,8 @@ main() {
   ensure_oddbeaker_stt
   ensure_tts_summarizer
   ensure_health_timer
+  ensure_wsl_autostart
+  ensure_scheduled_crons
 
   handoff
 }

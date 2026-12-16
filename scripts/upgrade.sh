@@ -621,6 +621,27 @@ ensure_wsl_autostart_on_upgrade() {
 
 ensure_wsl_autostart_on_upgrade
 
+# Nightly + weekly cron lines are load-bearing (mail routing, pruning, memory
+# promotion, Knowledge Stack refresh) and are always installed on fresh
+# installs (scripts/install-crons.sh, 2026-12-16). Older installs that went
+# through the PTL-interview-only path may be missing them — ensure/repair here.
+ensure_scheduled_crons_on_upgrade() {
+  if [[ -n "${BIZAGENT_SKIP_CRONS:-}" ]]; then
+    log "upgrade: skipping nightly/weekly cron ensure (BIZAGENT_SKIP_CRONS)"
+    return 0
+  fi
+  if [[ ! -f "$HUB/scripts/install-crons.sh" ]]; then
+    log "upgrade: scripts/install-crons.sh not present after restore — skipping cron ensure"
+    return 0
+  fi
+  if bash "$HUB/scripts/install-crons.sh" "$HUB"; then
+    log "upgrade: nightly + weekly cron lines ensured"
+  else
+    log "upgrade: WARNING — cron ensure failed; repair with: bash $HUB/scripts/install-crons.sh $HUB"
+  fi
+}
+ensure_scheduled_crons_on_upgrade
+
 log "upgrade: done"
 log "upgrade: operator data (registry, cli.json, agents, company, KS, library, mail, .bizagent) was not overwritten"
 log "upgrade: if the UI looks stale, hard-reload the browser"

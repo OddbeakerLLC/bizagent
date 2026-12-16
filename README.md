@@ -346,6 +346,13 @@ on existing installs — adds a small guarded hook to `~/.bashrc` / `~/.zshrc` /
 shell if it isn't already running; the `*/6` cron line stays as a safety net.
 Opt out with `BIZAGENT_SKIP_WSL_AUTOSTART=1`.
 
+**Cron on WSL.** The nightly and weekly maintenance jobs run through cron, and
+WSL does not always start the cron daemon by itself. The installer checks and
+starts it when it can, and tells you plainly if it could not — if you see that
+warning, run `sudo service cron start` inside Ubuntu, or enable systemd once
+so cron starts with WSL: `printf '[boot]\nsystemd=true\n' | sudo tee /etc/wsl.conf`
+and then `wsl --shutdown` from PowerShell (reopen Ubuntu afterwards).
+
 ### Manual install
 
 ```sh
@@ -604,7 +611,7 @@ and begins setup in the web UI. It only asks for the things that are genuinely y
 - where your project repositories live (a folder to scan, or a list)
 - how repos group into products, and a short slug for each
 - which products' agents need to message each other
-- nightly run time _(default 23:00; PTL installs the nightly cron line during setup — the installer itself does not schedule anything)_
+- nightly run time _(default 23:00; the installer installs the nightly + weekly cron lines itself — always, they are not optional — and PTL confirms/adjusts the times during setup)_
 - how long an unactioned message waits before being archived _(default 30 days)_
 - agent autonomy: maintenance-only, +monitoring, or +light-dev _(default maintenance-only)_
 - framework auto-update vs manual-only _(installer default: manual-only; `settings.auto_update`)_
@@ -621,10 +628,14 @@ It does **not** ask you to design the system. The hub-and-spoke topology,
 file-based messaging, the journal and sitemap formats, and the real-time +
 nightly model are decided — that is what this template _is_.
 
-During that interview PTL also installs the scheduled cron lines (nightly
-maintenance, plus the weekly Knowledge Stack refresh when the stack is
-enabled) into your crontab — it shows you the exact lines and confirms before
-writing them. The installer itself does not add these lines.
+The installer also installs the scheduled cron lines itself (nightly
+maintenance at `settings.nightly_time`, default 23:00, plus the weekly
+Knowledge Stack refresh at `knowledge_stack.refresh_day`/`refresh_time`,
+default Sunday 01:00) and verifies them before it finishes — these jobs are
+not optional, since nightly mail routing and the weekly Knowledge Stack
+refresh depend on them. PTL confirms the times during the interview and can
+change them; `bash scripts/install-crons.sh` re-checks/repairs the lines at
+any time (it is idempotent and never touches foreign cron entries).
 
 ---
 

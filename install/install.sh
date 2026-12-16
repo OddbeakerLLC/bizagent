@@ -367,6 +367,19 @@ else
   warn "scripts/install-health-timer.sh missing — out-of-process health probe not installed"
 fi
 
+# --- 3c. Scheduled jobs: nightly + weekly cron lines (always installed) ------
+# Load-bearing (mail routing, pruning, memory promotion, Knowledge Stack
+# refresh); scripts/install-crons.sh is idempotent and self-verifying.
+if [[ -f "$HUB/scripts/install-crons.sh" ]]; then
+  if bash "$HUB/scripts/install-crons.sh" "$HUB"; then
+    ok "nightly + weekly cron lines installed and verified"
+  else
+    warn "cron line verification failed — re-run: bash $HUB/scripts/install-crons.sh $HUB"
+  fi
+else
+  warn "scripts/install-crons.sh missing — nightly/weekly cron lines not installed"
+fi
+
 # --- 4. Detect headless and patch registry if needed ---
 _is_headless=0
 if [[ "$(uname -s)" == "Linux" ]]; then
