@@ -406,7 +406,47 @@ PY
   fi
 fi
 
+# Print "PID<TAB>CMD" when a process that is NOT the bizagent control plane
+# holds the port; return 0 in that case, 1 otherwise (nothing listening, or
+# our own control plane). Tries ss, then lsof, then fuser — whichever exists.
+find_port_squatter() {
+  local port="$1" pid="" line=""
+  if command -v ss >/dev/null 2>&1; then
+    line="$(ss -lptnH "sport = :$port" 2>/dev/null | head -n 1)"
+    if [[ -n "$line" ]]; then
+      pid="$(printf '%s' "$line" | grep -oE 'pid=[0-9]+' | head -n 1 | cut -d= -f2)"
+      if [[ -z "$pid" ]]; then
+        # A listener exists but we lack permission to see its pid.
+        printf 'unknown\ta process holding port %s (no permission to identify it — try: sudo ss -lptn "sport = :%s")\n' "$port" "$port"
+        return 0
+      fi
+    fi
+  fi
+  if [[ -z "$pid" ]] && command -v lsof >/dev/null 2>&1; then
+    pid="$(lsof -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | head -n 1)"
+  fi
+  if [[ -z "$pid" ]] && command -v fuser >/dev/null 2>&1; then
+    pid="$(fuser "$port"/tcp 2>/dev/null | tr -s ' \t' '\n' | head -n 1)"
+  fi
+  [[ -n "$pid" ]] || return 1
+  local cmd=""
+  cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+  [[ -n "$cmd" ]] || cmd="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+  [[ -n "$cmd" ]] || cmd="(pid $pid, command unknown)"
+  if [[ "$cmd" == *bizagent-control-plane* ]]; then return 1; fi
+  printf '%s\t%s\n' "$pid" "$cmd"
+}
+
 # --- 5. Start the control plane ---
+# A foreign process squatting on the port must never get a BizAgent URL
+# printed for it: name it here, before the control plane even starts.
+step "Port check"
+SQUATTER="$(find_port_squatter "$PORT")" || SQUATTER=""
+if [[ -n "$SQUATTER" ]]; then
+  die "Port $PORT is already held by another process (pid ${SQUATTER%%$'\t'*}: ${SQUATTER#*$'\t'}) — it is not the BizAgent control plane. Stop that process or pick another port (BIZAGENT_PORT=<port>) and re-run this installer."
+fi
+ok "port $PORT is not held by a foreign process"
+
 step "Starting"
 cp_start_rc=0
 bash "$HUB/scripts/control-plane.sh" start "$HUB" || cp_start_rc=$?
@@ -434,13 +474,24 @@ fi
 ok "control plane answering on port $PORT"
 
 # A raw TCP connect is not proof the console is actually serving — verify a
-# real HTTP response before pointing the user's browser at the URL. Without
-# curl the TCP verdict stands; a definite HTTP failure stops the install
-# instead of printing a dead URL.
+# real HTTP 200 on / before pointing the user's browser at the URL. Without
+# curl the TCP verdict stands; anything else stops the install instead of
+# printing a dead URL.
 if command -v curl >/dev/null 2>&1; then
   HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://localhost:$PORT/" 2>/dev/null || echo 000)"
-  if [[ "$HTTP_CODE" == "000" ]]; then
-    warn "Port $PORT accepted the connection but the control plane did not answer HTTP — not printing the URL."
+  if [[ "$HTTP_CODE" != "200" ]]; then
+    if [[ "$HTTP_CODE" == "000" ]]; then
+      HTTP_REASON="Port $PORT accepted the connection but the control plane did not answer HTTP"
+    else
+      HTTP_REASON="Port $PORT answered HTTP $HTTP_CODE on / — the console must answer HTTP 200"
+    fi
+    SQUATTER="$(find_port_squatter "$PORT")" || SQUATTER=""
+    if [[ -n "$SQUATTER" ]]; then
+      HTTP_REASON+="; the port is held by another process (pid ${SQUATTER%%$'\t'*}: ${SQUATTER#*$'\t'}) — it is not the BizAgent control plane"
+    elif [[ "$HTTP_CODE" != "000" ]]; then
+      HTTP_REASON+="; the control plane's public/ assets may be missing or corrupted"
+    fi
+    warn "$HTTP_REASON — not printing the URL."
     if [[ -f "$HUB/logs/control-plane-server.log" ]]; then
       note "Last log lines ($HUB/logs/control-plane-server.log):"
       tail -n 15 "$HUB/logs/control-plane-server.log" 2>/dev/null | sed 's/^/    | /' || true
@@ -448,7 +499,7 @@ if command -v curl >/dev/null 2>&1; then
     note "Fix the issue above and re-run, or start manually: bash $HUB/scripts/control-plane.sh start $HUB"
     exit 1
   fi
-  ok "control plane serving HTTP on port $PORT (HTTP $HTTP_CODE)"
+  ok "control plane serving HTTP on port $PORT (HTTP 200)"
 fi
 
 # llmapi probe: with BIZAGENT_LLMAPI_URL configured every agent LLM call

@@ -230,7 +230,7 @@ grep -q 'control plane serving HTTP on port' "$INSTALL" \
   || fail "root install.sh does not verify HTTP before printing the URL"
 grep -q 'not printing the URL' "$INSTALL" \
   || fail "root install.sh does not stop when the control plane does not serve HTTP"
-awk '/control plane answering on port/{tcp=1} tcp && /control plane serving HTTP/{http=1} http && /Now it.s your turn/{url=1; exit} END{exit !url}' "$INSTALL" \
+awk '/verify_console_http "\$port" || exit 1/{found=1} found && /Now it.s your turn/{url=1; exit} END{exit !url}' "$INSTALL" \
   || fail "the URL print does not come after the HTTP verification"
 grep -q 'control plane serving HTTP on port' "$ROOT/install/install.sh" \
   || fail "install/install.sh does not verify HTTP before printing the URL"
@@ -239,5 +239,118 @@ grep -q 'BizAgent is installed and running' "$ROOT/install/install.sh" \
 awk '/The final call-to-action gets its own blank screen/{blk=1} blk && /BizAgent is installed and running/{found=1; exit} END{exit !found}' "$ROOT/install/install.sh" \
   || fail "install/install.sh does not clear the screen before the finish message"
 ok "HTTP verification before the URL + clean finish screen"
+
+
+# --- 12. static wiring: HTTP 200 required on / + foreign-port squatter named ---
+grep -q 'find_port_squatter()' "$INSTALL" \
+  || fail "install.sh has no find_port_squatter (foreign port-8787 squatter detection)"
+grep -q 'verify_console_http()' "$INSTALL" \
+  || fail "install.sh has no verify_console_http function"
+grep -q 'the console must answer HTTP 200' "$INSTALL" \
+  || fail "install.sh does not require HTTP 200 on / (404 still passes)"
+grep -q 'verify_console_http "$port" || exit 1' "$INSTALL" \
+  || fail "handoff does not stop the install when verify_console_http fails"
+grep -q 'it is not the BizAgent control plane. Stop that process' "$INSTALL" \
+  || fail "install.sh pre-start port check does not name the squatter and die"
+grep -q 'find_port_squatter()' "$ROOT/install/install.sh" \
+  || fail "install/install.sh has no find_port_squatter"
+grep -q 'the console must answer HTTP 200' "$ROOT/install/install.sh" \
+  || fail "install/install.sh does not require HTTP 200 on /"
+grep -q 'it is not the BizAgent control plane. Stop that process' "$ROOT/install/install.sh" \
+  || fail "install/install.sh pre-start port check does not name the squatter"
+grep -q 'find_port_squatter()' "$ROOT/install/install-enterprise.sh" \
+  || fail "install-enterprise.sh has no find_port_squatter"
+grep -q 'CODE_ROOT' "$ROOT/install/install-enterprise.sh" \
+  || fail "install-enterprise.sh does not verify / itself (only /api/health)"
+grep -q 'console did not answer HTTP 200 on /' "$ROOT/install/install-enterprise.sh" \
+  || fail "install-enterprise.sh does not die on a non-200 /"
+ok "HTTP-200-on-/ + squatter wiring in all three installers"
+
+# --- 13. behavioral: verify_console_http rejects non-200, accepts 200 ----------
+http404_out="$(load_installer
+  exec 2>&1
+  have() { [[ "$1" == "curl" ]]; }
+  curl() { echo 404; }                       # squatter/console answers 404 on /
+  find_port_squatter() { return 1; }         # no foreign squatter visible
+  INSTALL_DIR="$(mktemp -d)"; mkdir -p "$INSTALL_DIR/logs"
+  echo "boom: public assets missing" > "$INSTALL_DIR/logs/control-plane-server.log"
+  verify_console_http 8787
+  echo "rc=$?"
+)" 2>&1 || true
+grep -q 'rc=1' <<<"$http404_out" || fail "verify_console_http did not fail on HTTP 404 ($http404_out)"
+grep -q 'HTTP 404' <<<"$http404_out" || fail "404 failure does not print the actual code"
+grep -q 'the console must answer HTTP 200' <<<"$http404_out" || fail "404 failure does not state the 200 requirement"
+grep -q 'boom: public assets missing' <<<"$http404_out" || fail "404 failure does not tail the control-plane log"
+grep -q 'public/ assets may be missing' <<<"$http404_out" || fail "404 without a squatter does not point at missing public/ assets"
+grep -q 'not the BizAgent control plane' <<<"$http404_out" \
+  && fail "404 path named a squatter although find_port_squatter found none"
+
+http000_out="$(load_installer
+  exec 2>&1
+  have() { [[ "$1" == "curl" ]]; }
+  curl() { echo 000; }                       # no HTTP answer at all
+  find_port_squatter() { return 1; }
+  INSTALL_DIR="$(mktemp -d)"
+  verify_console_http 8787
+  echo "rc=$?"
+)" 2>&1 || true
+grep -q 'rc=1' <<<"$http000_out" || fail "verify_console_http did not fail on HTTP 000 ($http000_out)"
+grep -q 'did not answer HTTP' <<<"$http000_out" || fail "000 failure message missing"
+grep -q 'public/ assets may be missing' <<<"$http000_out" \
+  && fail "000 path wrongly claims missing public/ assets (no HTTP answer at all)"
+
+http200_out="$(load_installer
+  exec 2>&1
+  have() { [[ "$1" == "curl" ]]; }
+  curl() { echo 200; }
+  find_port_squatter() { return 1; }
+  INSTALL_DIR="$(mktemp -d)"
+  verify_console_http 8787
+  echo "rc=$?"
+)" 2>&1 || true
+grep -q 'rc=0' <<<"$http200_out" || fail "verify_console_http failed on HTTP 200 ($http200_out)"
+grep -q 'control plane serving HTTP on port 8787 (HTTP 200)' <<<"$http200_out" \
+  || fail "200 pass message missing"
+ok "verify_console_http: 404/000 rejected with log tail, 200 passes"
+
+# --- 14. behavioral: find_port_squatter names a foreign listener, ignores ours --
+SQUAT_DIR="$(mktemp -d)"
+sleep 300 & FOREIGN_PID=$!
+squatter_out="$(load_installer
+  ss() { printf 'LISTEN 0 128 0.0.0.0:8787 0.0.0.0* pid=%s\n' "$FOREIGN_PID"; }
+  find_port_squatter 8787
+  echo "rc=$?"
+)" 2>&1 || true
+kill "$FOREIGN_PID" 2>/dev/null || true
+grep -q 'rc=0' <<<"$squatter_out" || fail "find_port_squatter did not flag a foreign listener ($squatter_out)"
+grep -q "$FOREIGN_PID" <<<"$squatter_out" || fail "squatter output does not name the pid"
+grep -q 'sleep 300' <<<"$squatter_out" || fail "squatter output does not name the command"
+
+bash -c 'exec -a "node /hub/scripts/bizagent-control-plane.js serve --hub /hub" sleep 300' & OWNCPPID=$!
+owncp_out="$(load_installer
+  ss() { printf 'LISTEN 0 128 0.0.0.0:8787 0.0.0.0* pid=%s\n' "$OWNCPPID"; }
+  find_port_squatter 8787
+  echo "rc=$?"
+)" 2>&1 || true
+kill "$OWNCPPID" 2>/dev/null || true
+grep -q 'rc=1' <<<"$owncp_out" || fail "find_port_squatter flagged our own control plane ($owncp_out)"
+
+unknown_out="$(load_installer
+  ss() { printf 'LISTEN 0 128 0.0.0.0:8787 0.0.0.0*\n'; }   # listener, pid hidden
+  find_port_squatter 8787
+  echo "rc=$?"
+)" 2>&1 || true
+grep -q 'rc=0' <<<"$unknown_out" || fail "unidentifiable listener was not flagged ($unknown_out)"
+grep -q 'unknown' <<<"$unknown_out" || fail "unidentifiable listener is not reported as unknown"
+
+nothing_out="$(load_installer
+  ss() { return 1; }                          # nothing listening
+  lsof() { return 1; }
+  fuser() { return 1; }
+  find_port_squatter 8787
+  echo "rc=$?"
+)" 2>&1 || true
+grep -q 'rc=1' <<<"$nothing_out" || fail "empty port wrongly flagged as squatted ($nothing_out)"
+ok "find_port_squatter: foreign listener named, own CP ignored, hidden-pid + empty handled"
 
 echo "ok: installer no-sudo behavior"

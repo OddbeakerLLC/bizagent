@@ -2088,6 +2088,70 @@ detach_framework_remote() {
   ok "framework remote detached (or none found); private hub remote recommended — see message above"
 }
 
+# Print "PID<TAB>CMD" when a process that is NOT the bizagent control plane
+# holds the port; return 0 in that case, 1 otherwise (nothing listening, or
+# our own control plane). Tries ss, then lsof, then fuser — whichever exists.
+find_port_squatter() {
+  local port="$1" pid="" line=""
+  if command -v ss >/dev/null 2>&1; then
+    line="$(ss -lptnH "sport = :$port" 2>/dev/null | head -n 1)"
+    if [[ -n "$line" ]]; then
+      pid="$(printf '%s' "$line" | grep -oE 'pid=[0-9]+' | head -n 1 | cut -d= -f2)"
+      if [[ -z "$pid" ]]; then
+        # A listener exists but we lack permission to see its pid.
+        printf 'unknown\ta process holding port %s (no permission to identify it — try: sudo ss -lptn "sport = :%s")\n' "$port" "$port"
+        return 0
+      fi
+    fi
+  fi
+  if [[ -z "$pid" ]] && command -v lsof >/dev/null 2>&1; then
+    pid="$(lsof -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | head -n 1)"
+  fi
+  if [[ -z "$pid" ]] && command -v fuser >/dev/null 2>&1; then
+    pid="$(fuser "$port"/tcp 2>/dev/null | tr -s ' \t' '\n' | head -n 1)"
+  fi
+  [[ -n "$pid" ]] || return 1
+  local cmd=""
+  cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+  [[ -n "$cmd" ]] || cmd="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+  [[ -n "$cmd" ]] || cmd="(pid $pid, command unknown)"
+  if [[ "$cmd" == *bizagent-control-plane* ]]; then return 1; fi
+  printf '%s\t%s\n' "$pid" "$cmd"
+}
+
+# Verify the console actually answers HTTP 200 on / before any URL is printed.
+# A raw TCP connect is not proof the console is serving: a 404 means either the
+# control plane's public/ assets are missing or the responder is not our
+# control plane (a foreign process squatting on the port). Without curl the
+# TCP verdict stands; anything other than HTTP 200 stops the install instead
+# of printing a dead URL.
+verify_console_http() {
+  local port="$1" http_code squatter reason=""
+  http_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://localhost:$port/" 2>/dev/null || echo 000)"
+  if [[ "$http_code" == "200" ]]; then
+    ok "control plane serving HTTP on port $port (HTTP 200)"
+    return 0
+  fi
+  if [[ "$http_code" == "000" ]]; then
+    reason="Port $port accepted the connection but the control plane did not answer HTTP"
+  else
+    reason="Port $port answered HTTP $http_code on / — the console must answer HTTP 200"
+  fi
+  if squatter="$(find_port_squatter "$port")"; then
+    reason+="; the port is held by another process (pid ${squatter%%$'\t'*}: ${squatter#*$'\t'}) — it is not the BizAgent control plane"
+  elif [[ "$http_code" != "000" ]]; then
+    reason+="; the control plane's public/ assets may be missing or corrupted"
+  fi
+  warn "$reason — not printing the URL."
+  if [[ -f "$INSTALL_DIR/logs/control-plane-server.log" ]]; then
+    note "Last log lines ($INSTALL_DIR/logs/control-plane-server.log):"
+    tail -n 15 "$INSTALL_DIR/logs/control-plane-server.log" 2>/dev/null | sed 's/^/    | /' || true
+  fi
+  note "Fix the issue above and re-run the installer, or start manually:"
+  note "  bash $INSTALL_DIR/scripts/control-plane.sh start $INSTALL_DIR"
+  return 1
+}
+
 handoff() {
   local port
   port=$(python3 - "$INSTALL_DIR/registry.json" <<'PY' 2>/dev/null || echo "8787"
@@ -2112,6 +2176,15 @@ PY
   else
     warn "scripts/seed-first-run.sh missing — no first-run welcome seed"
   fi
+
+  # A foreign process squatting on the port must never get a BizAgent URL
+  # printed for it: name it here, before the control plane even starts.
+  step "Port check"
+  local squatter
+  if squatter="$(find_port_squatter "$port")"; then
+    die "Port $port is already held by another process (pid ${squatter%%$'\t'*}: ${squatter#*$'\t'}) — it is not the BizAgent control plane. Stop that process or pick another port (BIZAGENT_PORT=<port>) and re-run the installer."
+  fi
+  ok "port $port is not held by a foreign process"
 
   step "Starting BizAgent"
   local cp_start_rc=0
@@ -2140,23 +2213,11 @@ PY
   ok "control plane answering on port $port"
 
   # A raw TCP connect is not proof the console is actually serving — verify a
-  # real HTTP response before pointing the user's browser at the URL. Without
-  # curl the TCP verdict stands; a definite HTTP failure stops the install
-  # instead of printing a dead URL.
+  # real HTTP 200 on / before pointing the user's browser at the URL. Without
+  # curl the TCP verdict stands; anything else stops the install instead of
+  # printing a dead URL.
   if have curl; then
-    local http_code
-    http_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://localhost:$port/" 2>/dev/null || echo 000)"
-    if [[ "$http_code" == "000" ]]; then
-      warn "Port $port accepted the connection but the control plane did not answer HTTP — not printing the URL."
-      if [[ -f "$INSTALL_DIR/logs/control-plane-server.log" ]]; then
-        note "Last log lines ($INSTALL_DIR/logs/control-plane-server.log):"
-        tail -n 15 "$INSTALL_DIR/logs/control-plane-server.log" 2>/dev/null | sed 's/^/    | /' || true
-      fi
-      note "Fix the issue above and re-run the installer, or start manually:"
-      note "  bash $INSTALL_DIR/scripts/control-plane.sh start $INSTALL_DIR"
-      exit 1
-    fi
-    ok "control plane serving HTTP on port $port (HTTP $http_code)"
+    verify_console_http "$port" || exit 1
   fi
 
   # Verify the WSL shell-open autostart path end-to-end: run the exact command

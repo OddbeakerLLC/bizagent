@@ -274,6 +274,45 @@ else
   ok "console auth initialized for '$ADMIN_USER'"
 fi
 
+# Print "PID<TAB>CMD" when a process that is NOT the bizagent control plane
+# holds the port; return 0 in that case, 1 otherwise (nothing listening, or
+# our own control plane). Tries ss, then lsof, then fuser — whichever exists.
+find_port_squatter() {
+  port="$1"; pid=""; line=""
+  if command -v ss >/dev/null 2>&1; then
+    line="$(ss -lptnH "sport = :$port" 2>/dev/null | head -n 1)"
+    if [ -n "$line" ]; then
+      pid="$(printf '%s' "$line" | grep -oE 'pid=[0-9]+' | head -n 1 | cut -d= -f2)"
+      if [ -z "$pid" ]; then
+        # A listener exists but we lack permission to see its pid.
+        printf 'unknown\ta process holding port %s (no permission to identify it — try: sudo ss -lptn "sport = :%s")\n' "$port" "$port"
+        return 0
+      fi
+    fi
+  fi
+  if [ -z "$pid" ] && command -v lsof >/dev/null 2>&1; then
+    pid="$(lsof -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | head -n 1)"
+  fi
+  if [ -z "$pid" ] && command -v fuser >/dev/null 2>&1; then
+    pid="$(fuser "$port"/tcp 2>/dev/null | tr -s ' \t' '\n' | head -n 1)"
+  fi
+  [ -n "$pid" ] || return 1
+  cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+  [ -n "$cmd" ] || cmd="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+  [ -n "$cmd" ] || cmd="(pid $pid, command unknown)"
+  case "$cmd" in *bizagent-control-plane*) return 1 ;; esac
+  printf '%s\t%s\n' "$pid" "$cmd"
+}
+
+# A foreign process squatting on the port must never get a BizAgent URL
+# printed for it: name it here, before the control plane service starts.
+step "Port check"
+SQUATTER="$(find_port_squatter "$PORT")" || SQUATTER=""
+if [ -n "$SQUATTER" ]; then
+  die "Port $PORT is already held by another process (pid ${SQUATTER%%$'\t'*}: ${SQUATTER#*$'\t'}) — it is not the BizAgent control plane. Stop that process or pick another port (--port <port>) and re-run this installer."
+fi
+ok "port $PORT is not held by a foreign process"
+
 # --- 6. Service --------------------------------------------------------------
 step "Service ($SERVICE)"
 if [ "$SERVICE" = "system" ]; then
@@ -367,6 +406,22 @@ CURL_TLS=""
 CODE="$(curl -sS $CURL_TLS -o /dev/null -w '%{http_code}' --max-time 5 "$SCHEME://127.0.0.1:$PORT/api/health" 2>/dev/null || echo 0)"
 [ "$CODE" = "200" ] || die "control plane did not answer /api/health on port $PORT (HTTP $CODE) — log: $HUB/logs/control-plane-server.log"
 ok "control plane answering on port $PORT"
+
+# The operator-facing URL points at / — the health endpoint answering 200 is
+# not proof the console itself is served. A 404 on / means the public/ assets
+# are missing or the responder is not our control plane; never print a URL
+# for a console that cannot load.
+CODE_ROOT="$(curl -sS $CURL_TLS -o /dev/null -w '%{http_code}' --max-time 5 "$SCHEME://127.0.0.1:$PORT/" 2>/dev/null || echo 0)"
+if [ "$CODE_ROOT" != "200" ]; then
+  SQUATTER="$(find_port_squatter "$PORT")" || SQUATTER=""
+  if [ -n "$SQUATTER" ]; then
+    warn "Port $PORT is held by another process (pid ${SQUATTER%%$'\t'*}: ${SQUATTER#*$'\t'}) — it is not the BizAgent control plane."
+  else
+    warn "The responder on port $PORT answered HTTP $CODE_ROOT on / — the console must answer HTTP 200; the control plane's public/ assets may be missing or corrupted."
+  fi
+  die "console did not answer HTTP 200 on / (HTTP $CODE_ROOT) — log: $HUB/logs/control-plane-server.log"
+fi
+ok "console serving HTTP 200 on /"
 
 if [ -x "$HUB/scripts/check-hub-ready.sh" ]; then
   bash "$HUB/scripts/check-hub-ready.sh" "$HUB" || true
