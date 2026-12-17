@@ -23,6 +23,12 @@
 #   BIZAGENT_SKIP_STT=1            Skip oddbeaker-stt install (mic dictation stays disabled)
 #   BIZAGENT_SKIP_HEALTH_TIMER=1   Skip the out-of-process health probe timer install
 #   BIZAGENT_NONINTERACTIVE=1      No prompts (provider/key/voice use env/defaults)
+#   BIZAGENT_INSTALLER_URL=url     Root handoff re-download source (default: the
+#                                  canonical raw.githubusercontent one-liner URL)
+#   BIZAGENT_INSTALL_USER=name     Dedicated user created when run as root
+#                                  (default: bizagent)
+#   BIZAGENT_INSTALL_USER_GECOS=s  Full name (GECOS) for that user
+#                                  (default: "agent PTL")
 #
 # Industry templates (vertical configuration, e.g. fitness-training):
 #   install.sh --template fitness-training --answers answers.json
@@ -152,10 +158,13 @@ ensure() {
     local install_exit=0
     pkg_install "$pkg" || install_exit=$?
     if [[ $install_exit -ne 0 ]]; then
+      # Only true hard requirements route through ensure() (git, python3; curl
+      # has its own ensure_curl) — everything else has a user-local fallback
+      # and must degrade, never die, on a no-sudo machine.
       if ! can_install_pkgs; then
-        die "Cannot install $pkg: this user cannot run sudo (no passwordless sudo and no terminal to enter a password in). Pre-install the system dependencies from an admin/sudo account (see README 'Install details'), or re-run this installer from a sudo-capable user."
+        die "$pkg is required but this user cannot install system packages (no sudo). Ask an administrator to install it (Ubuntu/Debian: sudo apt-get install $pkg), then re-run this installer."
       fi
-      die "Failed to install $pkg (exit $install_exit). If this user is not in the sudoers file, pre-install the system dependencies from an admin/sudo account (see README 'Install details') or re-run the installer as a sudo-capable user."
+      die "Failed to install $pkg (exit $install_exit). Install it manually with your package manager (Ubuntu/Debian: sudo apt-get install $pkg) and re-run this installer."
     fi
     if ! have "$cmd"; then
       die "'$cmd' still not found after installing $pkg. Open a new terminal and re-run this installer."
@@ -163,6 +172,8 @@ ensure() {
     ok "$cmd installed"
   fi
 }
+
+CRON_AVAILABLE=1
 
 ensure_cron() {
   if have crontab; then
@@ -176,14 +187,31 @@ ensure_cron() {
       *)                 install_exit=1 ;;
     esac
     if [[ $install_exit -ne 0 ]] || ! have crontab; then
-      die "cron is required for scheduled jobs and could not be installed automatically — install it manually (Debian/Ubuntu: sudo apt-get install cron) and re-run this installer."
+      # Graceful degradation: cron is only needed for the scheduled jobs
+      # (nightly maintenance, weekly Knowledge Stack refresh) — the hub itself
+      # runs without it. The scheduled-jobs step later falls back to a systemd
+      # --user timer when one is available; otherwise add cron by hand later.
+      CRON_AVAILABLE=0
+      warn "cron could not be installed automatically — scheduled jobs (nightly maintenance, weekly Knowledge Stack refresh) need it, but the hub runs fine without it."
+      note "The install continues. If a systemd --user session is available, the scheduled jobs are installed as systemd user timers instead."
+      note "To use cron instead, install it later (Debian/Ubuntu: sudo apt-get install cron) and re-run: bash <hub dir>/scripts/install-crons.sh"
+      return 0
     fi
     ok "cron installed"
   fi
   if [[ "$PLATFORM" == "wsl" ]]; then
-    warn "WSL doesn't auto-start cron. After install, start it with:  sudo service cron start"
-    note "To make it persist across WSL restarts, see:"
-    note "  https://learn.microsoft.com/en-us/windows/wsl/tutorials/wsl-systemd"
+    # Try to start the cron daemon WITHOUT sudo first — some WSL setups allow
+    # it — and only fall back to sudo when needed.
+    if ! pgrep -x cron >/dev/null 2>&1 && ! pgrep -x crond >/dev/null 2>&1; then
+      service cron start >/dev/null 2>&1 || sudo -n service cron start >/dev/null 2>&1 || sudo service cron start >/dev/null 2>&1 </dev/null || true
+    fi
+    if pgrep -x cron >/dev/null 2>&1 || pgrep -x crond >/dev/null 2>&1; then
+      ok "WSL cron daemon running"
+    else
+      warn "WSL doesn't auto-start cron. After install, start it with:  service cron start  (add sudo in front only if your user is not allowed to)"
+      note "To make it persist across WSL restarts, see:"
+      note "  https://learn.microsoft.com/en-us/windows/wsl/tutorials/wsl-systemd"
+    fi
   fi
 }
 
@@ -329,6 +357,39 @@ _install_node_lts() {
   hash -r 2>/dev/null || true
 }
 
+# User-local Node via nvm (no sudo) — the fallback when the system package
+# install is impossible (no sudo, unsupported distro). nvm's install script
+# only writes ~/.nvm and appends its source line to the shell rc files. The
+# whole nvm flow runs in a CHILD bash with default shell flags: nvm.sh is not
+# safe to source into this installer's `set -euo pipefail` shell (nvm use can
+# abort the sourcing shell outright). Only the resulting node bin dir is
+# imported, and it is registered in TOOLS_ENV_LINES so the control plane, cron
+# lines, and systemd units inherit it via .bizagent/env.
+install_node_userlocal() {
+  have curl || return 1
+  note "falling back to a user-local Node install via nvm (no sudo)..."
+  local node_bin
+  node_bin="$(bash -c '
+    if [ ! -s "$HOME/.nvm/nvm.sh" ]; then
+      curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash >/dev/null 2>&1 || exit 9
+    fi
+    export NVM_DIR="$HOME/.nvm"
+    . "$NVM_DIR/nvm.sh" >/dev/null 2>&1 || exit 8
+    command -v nvm >/dev/null 2>&1 || exit 7
+    nvm install --lts >/dev/null 2>&1 || nvm install node >/dev/null 2>&1 || exit 6
+    nvm use --lts >/dev/null 2>&1
+    command -v node >/dev/null 2>&1 || exit 5
+    dirname "$(command -v node)"
+  ')" || { warn "user-local nvm Node install failed (no sudo) — see https://github.com/nvm-sh/nvm"; return 1; }
+  if [[ -z "$node_bin" || ! -x "$node_bin/node" ]]; then
+    warn "nvm did not produce a node binary"
+    return 1
+  fi
+  # Persist for future shells/cron/systemd: the nvm bin dir via .bizagent/env.
+  tools_path_prepend "$node_bin"
+  ok "node installed user-local via nvm ($("$node_bin/node" -v 2>/dev/null || echo unknown version))"
+}
+
 ensure_node() {
   if have node; then
     local detected major
@@ -339,16 +400,21 @@ ensure_node() {
     fi
     note "node ${detected} is below the required v${BIZAGENT_MIN_NODE_MAJOR} — upgrading to the latest Node LTS..."
     _install_node_lts
-    if ! have node; then
-      die "Node.js was installed but 'node' still is not on PATH. Open a new terminal and re-run this installer."
-    fi
-    _require_node_version
-    return
+  else
+    note "node not found — installing the latest Node.js LTS..."
+    _install_node_lts
   fi
-  note "node not found — installing the latest Node.js LTS..."
-  _install_node_lts
+  # Still missing or too old (no sudo / failed package install)? Fall back to
+  # the user-local nvm install before giving up — Node is a hard requirement,
+  # so this only dies when even the fallback cannot provide a new-enough Node.
+  if ! have node || ! major="$(_node_major)" || [[ "$major" -lt "$BIZAGENT_MIN_NODE_MAJOR" ]]; then
+    install_node_userlocal || true
+  fi
   if ! have node; then
-    die "Node.js was installed but 'node' still is not on PATH. Open a new terminal and re-run this installer."
+    die "Node.js v${BIZAGENT_MIN_NODE_MAJOR}+ is required but could not be installed (no sudo, and the user-local nvm fallback failed). Install Node manually (https://nodejs.org, or the nvm route in the README) and re-run this installer."
+  fi
+  if ! node -v >/dev/null 2>&1; then
+    die "Node.js is installed but its binary cannot run on this system — a required system library (commonly libatomic.so.1) is missing. Ask an administrator to install it (Ubuntu/Debian: sudo apt-get install libatomic1) and re-run this installer."
   fi
   # Distro packages (esp. WSL/Ubuntu) may install Node below our minimum — fail before clone/start.
   _require_node_version
@@ -376,6 +442,12 @@ ensure_npm_hard() {
     ok "npm installed"
     return
   fi
+  # No sudo / package install failed: nvm's Node ships npm — try the user-local
+  # route before dying.
+  if install_node_userlocal && have npm; then
+    ok "npm installed (user-local nvm Node)"
+    return
+  fi
   die "npm is required but was not found and could not be installed automatically.
 npm ships with Node.js — install it, then re-run this installer:
 
@@ -383,6 +455,7 @@ npm ships with Node.js — install it, then re-run this installer:
   Debian/Ubuntu:  sudo apt-get install -y nodejs npm
   Fedora/RHEL:    sudo dnf install -y nodejs npm
   macOS (brew):   brew install node
+  No sudo:        curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash   then a NEW shell:  nvm install --lts
 
 Then confirm:  node -v && npm -v"
 }
@@ -547,11 +620,16 @@ ensure_java() {
   fi
 
   # User-local Temurin JDK 17 (no sudo).
-  install_java_userlocal
+  if install_java_userlocal; then
+    return
+  fi
+  # Java is only needed for the PlantUML diagram preview — degrade, don't die.
+  warn "Java could not be installed (no sudo, and the user-local Temurin download failed) — PlantUML diagram preview will not work."
+  note "Install a JRE later (Debian/Ubuntu: sudo apt-get install openjdk-17-jre-headless) and re-run this installer to finish the diagram-preview setup."
 }
 
 install_java_userlocal() {
-  have curl || die "curl required to download a user-local JDK"
+  have curl || { warn "curl required to download a user-local JDK"; return 1; }
   local os arch
   read -r os arch <<<"$(detect_os_arch)"
   local dest="$TOOLS_DIR/jdk"
@@ -569,17 +647,22 @@ install_java_userlocal() {
   # shellcheck disable=SC2064
   trap "rm -rf '$tmp'" RETURN
   if ! curl -fsSL "$url" -o "$tmp/jdk.tgz"; then
-    die "Failed to download Temurin JDK 17. Install a JRE manually (openjdk 17+) and re-run."
+    warn "Failed to download Temurin JDK 17."
+    return 1
   fi
   tar -xzf "$tmp/jdk.tgz" -C "$tmp"
   top="$(find "$tmp" -maxdepth 1 -type d -name 'jdk-*' | head -1)"
-  [[ -n "$top" && -x "$top/bin/java" ]] || die "JDK archive did not contain bin/java"
+  if [[ -z "$top" || ! -x "$top/bin/java" ]]; then
+    warn "JDK archive did not contain bin/java"
+    return 1
+  fi
   rm -rf "$dest"
   mv "$top" "$dest"
   tools_path_prepend "$dest/bin"
   tools_env_add "export JAVA_HOME=\"$dest\""
   if ! have java; then
-    die "User-local JDK installed at $dest but java is not on PATH"
+    warn "User-local JDK installed at $dest but java is not on PATH"
+    return 1
   fi
   ok "java installed user-local ($dest)"
 }
@@ -603,7 +686,10 @@ ensure_graphviz() {
     ok "dot installed"
     return
   fi
-  install_graphviz_userlocal
+  install_graphviz_userlocal && return
+  # Graphviz only affects non-sequence PlantUML diagrams — degrade, don't die.
+  warn "Graphviz 'dot' could not be installed (no sudo, and the user-local extraction failed) — some PlantUML diagram types will not render."
+  note "Install it later (Debian/Ubuntu: sudo apt-get install graphviz) and re-run this installer."
 }
 
 install_graphviz_userlocal() {
@@ -681,12 +767,7 @@ install_graphviz_userlocal() {
       warn "apt-get download of graphviz deps failed (offline or no universe mirror?)"
     fi
   fi
-
-  die "Graphviz 'dot' is required for PlantUML (non-sequence diagrams) but could not be installed.
-Install it with your package manager and re-run, e.g.:
-  sudo apt-get install -y graphviz
-  sudo dnf install -y graphviz
-  brew install graphviz"
+  return 1
 }
 
 expose_userlocal_graphviz() {
@@ -794,12 +875,17 @@ ensure_plantuml() {
     return
   fi
 
-  install_plantuml_userlocal
+  if install_plantuml_userlocal; then
+    return
+  fi
+  # PlantUML is the diagram-preview renderer only — degrade, don't die.
+  warn "PlantUML could not be installed (no sudo, and the user-local jar download failed) — diagram preview will not work."
+  note "Install it later (Debian/Ubuntu: sudo apt-get install plantuml) and re-run this installer."
 }
 
 install_plantuml_userlocal() {
-  have curl || die "curl required to download PlantUML"
-  have java || die "java required before PlantUML jar install"
+  have curl || { warn "curl required to download PlantUML"; return 1; }
+  have java || { warn "java required before PlantUML jar install"; return 1; }
   mkdir -p "$TOOLS_DIR" "$TOOLS_BIN" "$HOME/.local/bin"
   local jar="$TOOLS_DIR/plantuml.jar"
   local wrap="$TOOLS_DIR/plantuml.sh"
@@ -811,7 +897,8 @@ install_plantuml_userlocal() {
     if ! curl -fsSL "$url" -o "$jar"; then
       # Fallback: latest redirect from plantuml.com
       if ! curl -fsSL "https://github.com/plantuml/plantuml/releases/latest/download/plantuml.jar" -o "$jar"; then
-        die "Failed to download plantuml.jar. Install the plantuml package or place plantuml.jar at $jar."
+        warn "Failed to download plantuml.jar."
+        return 1
       fi
     fi
   fi
@@ -896,7 +983,8 @@ EOF
   tools_env_add "export PLANTUML_JAR=\"$jar\""
 
   if ! find_plantuml_bin >/dev/null; then
-    die "PlantUML wrapper written to $wrap but not discoverable"
+    warn "PlantUML wrapper written to $wrap but not discoverable"
+    return 1
   fi
   ok "plantuml installed user-local ($wrap)"
 }
@@ -1729,6 +1817,78 @@ ensure_wsl_autostart() {
 # Stack refresh depend on them. scripts/install-crons.sh is idempotent, reads
 # the schedule from registry.json, verifies the lines after writing, and doubles
 # as the repair script for existing installs (re-run it any time).
+# Fallback when cron is unavailable: systemd --user timers running the same
+# nightly/weekly commands as the cron lines, with the schedule read from
+# registry.json. Requires a working systemd user session; returns 1 otherwise.
+install_scheduled_timers_systemd() {
+  command -v systemctl >/dev/null 2>&1 || return 1
+  systemctl --user status >/dev/null 2>&1 || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  local sched
+  sched="$(python3 - "$INSTALL_DIR/registry.json" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    print("23:00\tsunday\t01:00"); raise SystemExit
+s = d.get("settings", {}) or {}
+ks = d.get("knowledge_stack", {}) or s.get("knowledge_stack", {}) or {}
+print("%s\t%s\t%s" % (s.get("nightly_time", "23:00"), ks.get("refresh_day", "sunday"), ks.get("refresh_time", "01:00")))
+PY
+)" || return 1
+  local nightly_time weekly_day weekly_time
+  nightly_time="$(printf '%s' "$sched" | cut -f1)"
+  weekly_day="$(printf '%s' "$sched" | cut -f2)"
+  weekly_time="$(printf '%s' "$sched" | cut -f3)"
+  local dow
+  case "$(printf '%s' "$weekly_day" | tr '[:upper:]' '[:lower:]')" in
+    monday|mon|1)    dow=Mon ;;
+    tuesday|tue|2)   dow=Tue ;;
+    wednesday|wed|3) dow=Wed ;;
+    thursday|thu|4)  dow=Thu ;;
+    friday|fri|5)    dow=Fri ;;
+    saturday|sat|6)  dow=Sat ;;
+    *)               dow=Sun ;;
+  esac
+  [[ "$nightly_time" =~ ^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$ ]] || nightly_time="23:00"
+  [[ "$weekly_time" =~ ^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$ ]] || weekly_time="01:00"
+  local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  mkdir -p "$unit_dir" "$INSTALL_DIR/logs"
+  local name cal exec_line
+  for name in nightly weekly; do
+    if [[ "$name" == "nightly" ]]; then
+      cal="*-*-* ${nightly_time}:00"
+      exec_line="$INSTALL_DIR/scripts/run-agent.sh \"Follow NIGHTLY.md exactly.\" >> $INSTALL_DIR/logs/nightly.log 2>&1"
+    else
+      cal="$dow *-*-* ${weekly_time}:00"
+      exec_line="$INSTALL_DIR/scripts/weekly-refresh.sh >> $INSTALL_DIR/logs/weekly.log 2>&1"
+    fi
+    cat > "$unit_dir/bizagent-$name.service" <<EOF
+[Unit]
+Description=BizAgent $name job
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c '$exec_line'
+EOF
+    cat > "$unit_dir/bizagent-$name.timer" <<EOF
+[Unit]
+Description=BizAgent $name schedule
+
+[Timer]
+OnCalendar=$cal
+Persistent=true
+Unit=bizagent-$name.service
+
+[Install]
+WantedBy=timers.target
+EOF
+  done
+  systemctl --user daemon-reload || return 1
+  systemctl --user enable --now bizagent-nightly.timer bizagent-weekly.timer || return 1
+  return 0
+}
+
 ensure_scheduled_crons() {
   if [[ -n "${BIZAGENT_SKIP_CRONS:-}" ]]; then
     ok "skipping nightly/weekly cron lines (BIZAGENT_SKIP_CRONS)"
@@ -1744,8 +1904,11 @@ ensure_scheduled_crons() {
   note "Nightly maintenance + weekly Knowledge Stack refresh (always installed)."
   if bash "$helper" "$INSTALL_DIR"; then
     ok "nightly + weekly cron lines installed and verified"
+  elif install_scheduled_timers_systemd; then
+    ok "cron unavailable — nightly + weekly jobs installed as systemd --user timers instead"
   else
-    warn "cron line verification failed — re-run to repair: bash $helper $INSTALL_DIR"
+    warn "scheduled jobs could not be installed/verified (no cron and no systemd --user session, or cron verification failed) — the hub runs fine without them; nightly maintenance and the weekly Knowledge Stack refresh just will not fire automatically."
+    note "Later: install cron if missing (Debian/Ubuntu: sudo apt-get install cron) and re-run to repair: bash $helper $INSTALL_DIR"
   fi
 }
 
@@ -1976,6 +2139,26 @@ PY
   fi
   ok "control plane answering on port $port"
 
+  # A raw TCP connect is not proof the console is actually serving — verify a
+  # real HTTP response before pointing the user's browser at the URL. Without
+  # curl the TCP verdict stands; a definite HTTP failure stops the install
+  # instead of printing a dead URL.
+  if have curl; then
+    local http_code
+    http_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://localhost:$port/" 2>/dev/null || echo 000)"
+    if [[ "$http_code" == "000" ]]; then
+      warn "Port $port accepted the connection but the control plane did not answer HTTP — not printing the URL."
+      if [[ -f "$INSTALL_DIR/logs/control-plane-server.log" ]]; then
+        note "Last log lines ($INSTALL_DIR/logs/control-plane-server.log):"
+        tail -n 15 "$INSTALL_DIR/logs/control-plane-server.log" 2>/dev/null | sed 's/^/    | /' || true
+      fi
+      note "Fix the issue above and re-run the installer, or start manually:"
+      note "  bash $INSTALL_DIR/scripts/control-plane.sh start $INSTALL_DIR"
+      exit 1
+    fi
+    ok "control plane serving HTTP on port $port (HTTP $http_code)"
+  fi
+
   # Verify the WSL shell-open autostart path end-to-end: run the exact command
   # the shell hook will run. With the control plane already up it is a silent
   # no-op — but a clean exit proves the hook's command works on this install.
@@ -2010,7 +2193,22 @@ PY
     ok "llmapi answering at ${llmapi_url%/}/health"
   fi
 
-  printf "\n${BOLD}Open this URL in your browser to set up BizAgent:${NC}\n\n"
+  # The final call-to-action gets its own blank screen: clear the terminal
+  # right before printing it so it is not buried at the tail of the install
+  # output. Degrades gracefully — when output is piped, clear is missing, or
+  # there is no terminal, the instructions simply print after a separator.
+  if [[ -t 1 ]]; then
+    if command -v clear >/dev/null 2>&1; then
+      clear 2>/dev/null || true
+    else
+      printf '\033[2J\033[H' 2>/dev/null || true
+    fi
+  else
+    printf '\n%s\n' "───────────────────────────────────────────────"
+  fi
+
+  printf "\n${BOLD}BizAgent is installed and running.${NC}\n\n"
+  printf "${BOLD}Now it's your turn: open your web browser, paste this link, and finish the onboarding process:${NC}\n\n"
   printf "  ${BOLD}http://localhost:%s${NC}\n\n" "$port"
 
   if command -v xdg-open >/dev/null 2>&1; then
@@ -2054,6 +2252,111 @@ if [[ -n "$ANSWERS_FILE" && ! -f "$ANSWERS_FILE" ]]; then
   die "--answers file not found: $ANSWERS_FILE"
 fi
 
+# --- privilege self-adaptation ------------------------------------------------
+# One-liner contract: the same `curl … | bash` works no matter what you are.
+#   root                  → make sure the hard deps (git, curl, python3) exist
+#                           system-wide, create the dedicated 'bizagent' user
+#                           (once), and re-exec this installer as that user so
+#                           nothing root-owned lands in the hub directory.
+#   regular user + sudo   → proceed; missing packages install via sudo
+#                           (passwordless or tty prompt, see can_install_pkgs).
+#   regular user, no sudo → proceed fully user-local: Node via nvm, JDK 17 via
+#                           the Temurin tarball, Graphviz via deb extraction,
+#                           PlantUML via the jar — all under $HOME/.bizagent.
+# Escape hatch: BIZAGENT_ALLOW_ROOT=1 installs as root in place (containers).
+CANONICAL_INSTALL_URL="https://raw.githubusercontent.com/OddbeakerLLC/bizagent/main/install.sh"
+
+maybe_reexec_as_bizagent() {
+  [[ "$(id -u)" -eq 0 ]] || return 0
+  if [[ -n "${BIZAGENT_ALLOW_ROOT:-}" ]]; then
+    warn "BIZAGENT_ALLOW_ROOT=1 — installing as root in place (no dedicated user)."
+    return 0
+  fi
+  step "Running as root — switching to a dedicated '${BIZAGENT_INSTALL_USER:-bizagent}' user"
+  # Root phase: the hard requirements must exist system-wide (root needs no
+  # sudo for this); everything else the bizagent user installs user-local.
+  local -a missing=()
+  have git || missing+=(git)
+  have curl || missing+=(curl)
+  have python3 || missing+=(python3)
+  # curl needs a CA bundle for the HTTPS re-download (a Recommends on
+  # Debian/Ubuntu — skipped by --no-install-recommends).
+  [[ -r /etc/ssl/certs/ca-certificates.crt ]] || missing+=(ca-certificates)
+  # Node's official Linux binaries link libatomic — minimal containers often
+  # lack it and a user-local Node would then install but not run.
+  if [[ "$PKG" != "brew" ]] && ! (ldconfig -p 2>/dev/null | grep -q 'libatomic\.so'); then
+    case "$PKG" in
+      apt)          missing+=(libatomic1) ;;
+      dnf|zypper)   missing+=(libatomic) ;;
+      pacman)       missing+=(gcc-libs) ;;
+    esac
+  fi
+  if [[ "${#missing[@]}" -gt 0 ]]; then
+    note "installing hard requirements as root: ${missing[*]}"
+    case "$PKG" in
+      apt)    apt-get update -qq || true; apt-get install -y --no-install-recommends "${missing[@]}" || true ;;
+      dnf)    dnf install -y -q "${missing[@]}" || true ;;
+      pacman) pacman -S --noconfirm "${missing[@]}" || true ;;
+      zypper) zypper --non-interactive install "${missing[@]}" || true ;;
+      brew)   : ;;
+    esac
+  fi
+  local c
+  for c in git curl python3; do
+    have "$c" || die "As root I could not install '$c' (a hard requirement). Install it manually and re-run this installer."
+  done
+  # Dedicated user: create it if missing. Fully non-interactive — no password
+  # prompt, no GECOS questions (useradd -c sets the full name; the account
+  # stays passwordless/locked, which is all the installer needs).
+  local install_user="${BIZAGENT_INSTALL_USER:-bizagent}"
+  local install_user_gecos="${BIZAGENT_INSTALL_USER_GECOS:-agent PTL}"
+  if ! id "$install_user" >/dev/null 2>&1; then
+    note "creating the dedicated '$install_user' user (non-interactive — no password or GECOS prompts)..."
+    if command -v useradd >/dev/null 2>&1; then
+      useradd -m -s /bin/bash -c "$install_user_gecos" "$install_user" 2>/dev/null || true
+    fi
+    if ! id "$install_user" >/dev/null 2>&1 && command -v adduser >/dev/null 2>&1; then
+      adduser --disabled-password --gecos "$install_user_gecos" "$install_user" >/dev/null 2>&1 || true
+    fi
+  fi
+  id "$install_user" >/dev/null 2>&1 || die "Could not create the dedicated '$install_user' user. Create it manually (useradd -m -s /bin/bash $install_user) and re-run, or set BIZAGENT_ALLOW_ROOT=1 to install as root."
+  # Re-exec this installer as bizagent. The piped case has no script file —
+  # re-download the canonical one-liner (BIZAGENT_* env vars carry over).
+  local script=""
+  if [[ -f "$0" && -r "$0" && -s "$0" ]]; then
+    script="$0"
+  else
+    # Piped (curl … | bash): no script file exists — re-download it. The
+    # canonical URL is what a piped run almost always is; override with
+    # BIZAGENT_INSTALLER_URL for mirrors or pinned versions.
+    script="$(mktemp /tmp/bizagent-install-XXXXXX.sh)"
+    chmod 644 "$script"
+    curl -fsSL "${BIZAGENT_INSTALLER_URL:-$CANONICAL_INSTALL_URL}" -o "$script" || die "Could not re-download the installer to re-run as the '$install_user' user."
+  fi
+  local -a envargs=()
+  local var
+  for var in "${!BIZAGENT_@}"; do
+    [[ "$var" == "BIZAGENT_ALLOW_ROOT" ]] && continue
+    envargs+=("$var=${!var}")
+  done
+  local bu_home
+  bu_home="$(getent passwd "$install_user" 2>/dev/null | cut -d: -f6)"
+  bu_home="${bu_home:-/home/$install_user}"
+  note "handing off to the '$install_user' user — everything from here runs without root..."
+  if have sudo; then
+    exec sudo -u "$install_user" env HOME="$bu_home" ${envargs[@]+"${envargs[@]}"} bash "$script" "$@"
+  elif have runuser; then
+    exec runuser -u "$install_user" -- env HOME="$bu_home" ${envargs[@]+"${envargs[@]}"} bash "$script" "$@"
+  elif have su; then
+    local cmd="env HOME=$(printf '%q' "$bu_home")"
+    local a
+    for a in ${envargs[@]+"${envargs[@]}"}; do cmd+=" $(printf '%q' "$a")"; done
+    cmd+=" bash $(printf '%q' "$script")"
+    exec su "$install_user" -c "$cmd"
+  fi
+  die "No sudo/runuser/su available to switch to the '$install_user' user. Set BIZAGENT_ALLOW_ROOT=1 to install as root instead."
+}
+
 main() {
   banner
 
@@ -2061,13 +2364,19 @@ main() {
   detect_platform
   detect_pkg_manager
 
-  # Early no-sudo heads-up: sudo is only needed when a dependency is missing.
-  # With every dependency pre-installed, a no-sudo user can complete the
-  # install; otherwise they need the README's admin-account pre-install (or a
-  # temporary passwordless sudo grant) instead of an unanswerable prompt.
+  # Self-adapt to the privilege level BEFORE anything else: root hands off to
+  # a dedicated 'bizagent' user (created on the spot); regular users proceed
+  # as-is — with sudo the package manager is used, without it everything
+  # degrades to the user-local stack under ~/.bizagent.
+  maybe_reexec_as_bizagent "$@"
+
+  # Early no-sudo heads-up (regular users only — root never gets here): sudo
+  # is only needed for the hard requirements (git, curl, python3); Node, Java,
+  # Graphviz, and PlantUML fall back to user-local installs under
+  # ~/.bizagent/tools when sudo is unavailable.
   if [[ "$PKG" != "brew" ]] && ! sudo -n true >/dev/null 2>&1; then
     warn "sudo is not available without a password prompt for this user."
-    note "If any dependency is missing, the installer cannot add it — pre-install the deps from an admin/sudo account (README 'Install details') or grant this user temporary passwordless sudo, then re-run."
+    note "Missing Node/Java/Graphviz/PlantUML will be installed user-local under ~/.bizagent/tools instead. Only git, curl, and python3 truly require an admin install — if one of those is missing, pre-install it from an admin/sudo account (README 'Optional hardening') and re-run."
   fi
 
   step "Installing dependencies"

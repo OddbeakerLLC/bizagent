@@ -70,8 +70,14 @@ grep -q 'die "BIZAGENT_API_KEY was rejected' "$INSTALL" \
   || fail "install.sh rejected BIZAGENT_API_KEY does not die (bad key must not be written)"
 ! grep -q 'warn "BIZAGENT_API_KEY was rejected' "$INSTALL" \
   || fail "install.sh rejected BIZAGENT_API_KEY still only warns"
-grep -q 'install it manually (Debian/Ubuntu: sudo apt-get install cron) and re-run' "$INSTALL" \
-  || fail "install.sh ensure_cron does not die with manual-install guidance"
+grep -q 'cron could not be installed automatically — scheduled jobs' "$INSTALL" \
+  || fail "install.sh ensure_cron does not degrade gracefully when cron cannot be installed"
+! grep -q 'cron is required for scheduled jobs and could not be installed' "$INSTALL" \
+  || fail "install.sh ensure_cron still hard-dies when cron cannot be installed"
+grep -q 'install_scheduled_timers_systemd' "$INSTALL" \
+  || fail "install.sh has no systemd --user timer fallback for the scheduled jobs"
+grep -q 'service cron start >/dev/null 2>&1 || sudo -n service cron start' "$INSTALL" \
+  || fail "install.sh WSL cron hint does not try starting cron without sudo first"
 grep -q 'remote remove origin' "$INSTALL" \
   || fail "install.sh detach-framework-remote failure does not print the manual command"
 ! grep -q 'detach-framework-remote.sh" "$INSTALL_DIR" || true' "$INSTALL" \
@@ -140,7 +146,7 @@ grep -qE '^cli\.json$' "$ROOT/.gitignore" \
 # Every warn in the installers must be either followed by a die/non-zero exit
 # within a few lines, or sit on the soft-fail allowlist below (optional
 # components whose failure is explicitly reported and survivable).
-SOFT_FAIL='TTS|tts|STT|stt|mic dictation|health probe|Health watchdog|WSL|wsl|curl not found|Homebrew|cron\.|service cron|cron line|install-crons|detach|remove public origin|check it manually|may only be reachable|browser speechSynthesis|stays optional|voice in|Re-run|API key|BIZAGENT_AUTO_UPDATE|Enter 1|re-enter|Please enter|existing registry|welcome seed|seed-first-run|llmapi service unit|as a process|sudo is not available'
+SOFT_FAIL='TTS|tts|STT|stt|mic dictation|health probe|Health watchdog|WSL|wsl|curl not found|Homebrew|cron\.|service cron|cron line|cron could not be installed|scheduled jobs could not be installed|install-crons|Java could not be installed|Graphviz .dot. could not be installed|PlantUML could not be installed|user-local|nvm|required before PlantUML|required to download|detach|remove public origin|check it manually|may only be reachable|browser speechSynthesis|stays optional|voice in|Re-run|API key|BIZAGENT_AUTO_UPDATE|Enter 1|re-enter|Please enter|existing registry|welcome seed|seed-first-run|llmapi service unit|as a process|sudo is not available|BIZAGENT_ALLOW_ROOT|as root in place'
 scan_warns() {
   local f="$1"
   local n text window

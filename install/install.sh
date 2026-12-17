@@ -433,6 +433,24 @@ if ! (echo >/dev/tcp/localhost/"$PORT") 2>/dev/null; then
 fi
 ok "control plane answering on port $PORT"
 
+# A raw TCP connect is not proof the console is actually serving — verify a
+# real HTTP response before pointing the user's browser at the URL. Without
+# curl the TCP verdict stands; a definite HTTP failure stops the install
+# instead of printing a dead URL.
+if command -v curl >/dev/null 2>&1; then
+  HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://localhost:$PORT/" 2>/dev/null || echo 000)"
+  if [[ "$HTTP_CODE" == "000" ]]; then
+    warn "Port $PORT accepted the connection but the control plane did not answer HTTP — not printing the URL."
+    if [[ -f "$HUB/logs/control-plane-server.log" ]]; then
+      note "Last log lines ($HUB/logs/control-plane-server.log):"
+      tail -n 15 "$HUB/logs/control-plane-server.log" 2>/dev/null | sed 's/^/    | /' || true
+    fi
+    note "Fix the issue above and re-run, or start manually: bash $HUB/scripts/control-plane.sh start $HUB"
+    exit 1
+  fi
+  ok "control plane serving HTTP on port $PORT (HTTP $HTTP_CODE)"
+fi
+
 # llmapi probe: with BIZAGENT_LLMAPI_URL configured every agent LLM call
 # routes through llmapi — a dead llmapi must not pass as a healthy install.
 LLMAPI_URL_CFG=""
@@ -461,23 +479,39 @@ else
   warn "scripts/seed-first-run.sh missing — no first-run welcome seed"
 fi
 
-# --- 7. Open browser ---
+# --- 7. Finish screen: clear, then success + URL -----------------------------
+# The final call-to-action gets its own blank screen so it is not buried at the
+# tail of the install output. Degrades gracefully when output is piped, clear
+# is missing, or there is no terminal.
 sleep 1
 
+if [[ -t 1 ]]; then
+  if command -v clear >/dev/null 2>&1; then
+    clear 2>/dev/null || true
+  else
+    printf '\033[2J\033[H' 2>/dev/null || true
+  fi
+else
+  printf '\n%s\n' "───────────────────────────────────────────────"
+fi
+
 if [[ "$_is_headless" -eq 1 ]]; then
+  printf "\n${BOLD}BizAgent is installed and running.${NC}\n\n"
   _ips=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v '^127\.' | head -3)
   if [[ -n "$_ips" ]]; then
-    printf "\n${BOLD}Open one of these URLs in your browser to set up BizAgent:${NC}\n\n"
+    printf "${BOLD}Open one of these URLs in your browser to set up BizAgent:${NC}\n\n"
     while IFS= read -r ip; do
       printf "  ${BOLD}http://%s:%s${NC}\n" "$ip" "$PORT"
     done <<< "$_ips"
     printf "\n"
   else
-    printf "\n${BOLD}Open this URL in your browser to set up BizAgent:${NC}\n\n"
+    printf "${BOLD}Open this URL in your browser to set up BizAgent:${NC}\n\n"
     printf "  ${BOLD}http://localhost:%s${NC} (or replace 'localhost' with this machine's IP)\n\n" "$PORT"
   fi
 else
-  printf "\nBizAgent is running. Opening http://localhost:%s …\n" "$PORT"
+  printf "${BOLD}BizAgent is installed and running.${NC}\n\n"
+  printf "Opening http://localhost:%s in your browser — if it does not open, paste this link:\n\n" "$PORT"
+  printf "  ${BOLD}http://localhost:%s${NC}\n\n" "$PORT"
   if command -v xdg-open >/dev/null 2>&1; then
     xdg-open "http://localhost:$PORT" >/dev/null 2>&1 &
   elif command -v open >/dev/null 2>&1; then

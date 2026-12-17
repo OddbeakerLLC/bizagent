@@ -85,6 +85,8 @@ Prefer a different provider (Grok, ChatGPT, Claude, Gemini, Ollama)? See the [pr
 curl -fsSL https://raw.githubusercontent.com/OddbeakerLLC/bizagent/main/install.sh | bash
 ```
 
+The same one-liner works whether you are **root** (it installs the hard requirements, creates a dedicated `bizagent` user, and re-runs itself as that user), a **regular user with sudo** (missing packages install via sudo), or a **regular user without sudo** (everything installs user-local under `~/.bizagent` — see [a dedicated OS user](#recommended-a-dedicated-os-user-linux)).
+
 **Windows** — click the **Start** button, type `PowerShell`, click **Windows PowerShell**, then paste this line and press Enter:
 
 ```powershell
@@ -118,21 +120,32 @@ The installer's default provider is **Venice**; pick a different one when the in
 
 ### Recommended: a dedicated OS user (Linux)
 
-Optional but strongly recommended:
+The one-liner in [Quick start](#quick-start) adapts to however you run it — no sudo knowledge required:
+
+- **Run as root** (fresh VPS, container): the installer installs the three hard requirements (git, curl, python3) itself, creates a dedicated `bizagent` user, and re-runs itself as that user — nothing root-owned ends up in the hub directory. User creation is fully non-interactive (no password or GECOS prompts); name the user with `BIZAGENT_INSTALL_USER=<name>` (default `bizagent`) and set its full name with `BIZAGENT_INSTALL_USER_GECOS` (default "agent PTL").
+- **Regular user with sudo**: missing packages are installed via `sudo` (passwordless, or it prompts in your terminal).
+- **Regular user without sudo**: the install completes fully user-local — Node.js via nvm, JDK 17 via a Temurin tarball, Graphviz and PlantUML under `~/.bizagent/tools/` — and never touches `sudo`. Only git, curl, and python3 must already exist (or be installed by an admin); everything else is optional and degrades with a warning (e.g. diagram preview disabled) instead of failing the install.
+
+Running BizAgent as a dedicated user is the single most effective way to contain the risk of an agent making an unintended change to your system — and when you start the installer as root, it does this for you automatically.
+
+### Optional hardening (Linux)
+
+Prefer to set things up by hand instead of letting the installer do it? Run these from the **admin/sudo account**:
 
 ```sh
-# Pre-install system dependencies (requires sudo/root) — optional but fastest.
-# Run these from the ADMIN account, not from the bizagent user's shell.
+# Pre-install system dependencies (optional but fastest — skips the user-local fallbacks).
 sudo apt-get install -y git python3 curl nodejs npm cron openjdk-17-jre-headless graphviz plantuml   # Debian/Ubuntu
 # sudo dnf install -y git python3 curl nodejs npm cronie java-17-openjdk-headless graphviz plantuml # Fedora/RHEL
 # brew install git python3 curl node openjdk@17 graphviz plantuml                                   # macOS
 
-# Create the user and run the installer as that user
-sudo adduser bizagent
+# Create the user and run the installer as that user (non-interactive — no
+# password or GECOS prompts; the account stays passwordless, which is all the
+# installer needs)
+sudo useradd -m -s /bin/bash -c "agent PTL" bizagent
 sudo -u bizagent bash -c 'curl -fsSL https://raw.githubusercontent.com/OddbeakerLLC/bizagent/main/install.sh | bash'
 ```
 
-The installer installs any missing packages via your package manager (`sudo` on Linux, Homebrew on macOS). The dependency install lines above must be run from the **admin/sudo account** — not from the `bizagent` user's shell. The install user itself only needs working `sudo` **when a dependency is missing**: with all packages pre-installed, a user without sudo can complete the install (the installer falls back to a **user-local** stack under `~/.bizagent/tools/` for Java, Graphviz (`dot`), and PlantUML so the web UI diagram preview still works, and never touches `sudo` when nothing needs installing). If the install user does need to install packages but has no sudo rights, grant temporary passwordless sudo from the admin account and remove it after the install finishes:
+If the install user needs a missing system package but has no sudo rights, grant temporary passwordless sudo from the admin account and remove it after the install finishes:
 
 ```sh
 # From the admin account, BEFORE running the installer as bizagent:
@@ -332,8 +345,9 @@ asking for help.
 (especially Windows 10) often ship Node 12, 16, or 18 via `apt`. If Node is
 missing or below v22, the installer adds the NodeSource LTS repository and
 installs the latest Node LTS itself (needs sudo; on WSL your default user has
-it). You only need to do it by hand if that automatic step fails (no sudo,
-unsupported distro, no network):
+it). If that automatic step fails (no sudo, unsupported distro, no network),
+the installer falls back to a user-local nvm install — you only need to do it
+by hand if even that fails:
 
 ```sh
 # NodeSource LTS (recommended on WSL)
@@ -355,8 +369,9 @@ Opt out with `BIZAGENT_SKIP_WSL_AUTOSTART=1`.
 
 **Cron on WSL.** The nightly and weekly maintenance jobs run through cron, and
 WSL does not always start the cron daemon by itself. The installer checks and
-starts it when it can, and tells you plainly if it could not — if you see that
-warning, run `sudo service cron start` inside Ubuntu, or enable systemd once
+starts it when it can (trying without sudo first), and tells you plainly if it
+could not — if you see that warning, run `service cron start` inside Ubuntu
+(add `sudo` in front only if your user is not allowed to), or enable systemd once
 so cron starts with WSL: `printf '[boot]\nsystemd=true\n' | sudo tee /etc/wsl.conf`
 and then `wsl --shutdown` from PowerShell (reopen Ubuntu afterwards).
 
