@@ -239,25 +239,6 @@ start_server() {
         || echo "hub-daemon start skipped (cold launch still works)"
     fi
   }
-  unit="$(find_systemd_unit 2>/dev/null || true)"
-  if [ -n "$unit" ] && command -v systemctl >/dev/null 2>&1; then
-    if systemctl --user start "$unit" 2>/dev/null; then
-      local i
-      for i in 1 2 3 4 5 6 7 8 9 10; do
-        if pid="$(primary_pid 2>/dev/null)"; then
-          write_pid_file "$pid"
-          echo "bizagent-control-plane started via systemd ($unit): pid $pid, log $LOG_FILE"
-          start_hub_daemon_best_effort
-          return 0
-        fi
-        sleep 0.2
-      done
-      echo "bizagent-control-plane: systemctl start $unit returned but process not found yet" >&2
-      echo "  check: systemctl --user status $unit" >&2
-      return 1
-    fi
-  fi
-
   # Port the child will bind: BIZAGENT_PORT (env / .bizagent/env) wins, then
   # registry.json settings.control_plane.port, then the 8787 default — same
   # resolution order as control-plane/lib/config.js.
@@ -281,10 +262,6 @@ start_server() {
     case "$log_start" in ''|*[!0-9]*) log_start=0 ;; esac
   fi
 
-  nohup node "$ROOT/scripts/bizagent-control-plane.js" serve --hub "$HUB" >>"$LOG_FILE" 2>&1 &
-  pid=$!
-  write_pid_file "$pid"
-
   # Readiness wait — replaces the old 0.2s kill -0 probe, which reported
   # "started" for children that died a beat later and "failed to start; see
   # log" for children that died before the log got anything. Poll up to ~6s:
@@ -299,9 +276,12 @@ start_server() {
       echo "  | (nothing was appended — run this in the foreground to see the error:" >&2
       echo "  |   node $ROOT/scripts/bizagent-control-plane.js serve --hub $HUB )" >&2
     fi
+    if [ -n "${started_via_systemd:-}" ]; then
+      echo "  note: systemd unit $started_via_systemd may restart the service — check: systemctl --user status $started_via_systemd" >&2
+    fi
   }
 
-  local i port ready=0 port_was_up=0
+  local i port ready=0 port_was_up=0 new_pid started_via_systemd=""
   port="$(cp_port | tail -n 1)"
   port="${port:-8787}"
   # If the port already accepts connections we cannot use it as a readiness
@@ -310,8 +290,46 @@ start_server() {
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
     port_was_up=1
   fi
+
+  unit="$(find_systemd_unit 2>/dev/null || true)"
+  if [ -n "$unit" ] && command -v systemctl >/dev/null 2>&1; then
+    if systemctl --user start "$unit" 2>/dev/null; then
+      for i in 1 2 3 4 5 6 7 8 9 10; do
+        if pid="$(primary_pid 2>/dev/null)"; then
+          write_pid_file "$pid"
+          started_via_systemd="$unit"
+          break
+        fi
+        sleep 0.2
+      done
+      if [ -z "$started_via_systemd" ]; then
+        echo "bizagent-control-plane: systemctl start $unit returned but process not found yet" >&2
+        echo "  check: systemctl --user status $unit" >&2
+        return 1
+      fi
+      # systemd returning only proves the unit forked a process — the child
+      # can still die right after (EADDRINUSE against a foreign squatter, a
+      # config error). Fall through to the shared readiness verification so
+      # start never exits 0 for a control plane that is already dead.
+    fi
+  fi
+
+  if [ -z "$started_via_systemd" ]; then
+    nohup node "$ROOT/scripts/bizagent-control-plane.js" serve --hub "$HUB" >>"$LOG_FILE" 2>&1 &
+    pid=$!
+    write_pid_file "$pid"
+  fi
+
   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
     if ! kill -0 "$pid" 2>/dev/null; then
+      # Under systemd a dead child may already have been restarted — adopt
+      # the live replacement and keep verifying instead of failing on the
+      # corpse of the pid we happened to observe first.
+      if [ -n "$started_via_systemd" ] && new_pid="$(primary_pid 2>/dev/null)" && kill -0 "$new_pid" 2>/dev/null; then
+        pid="$new_pid"
+        write_pid_file "$pid"
+        continue
+      fi
       report_start_failure "$pid"
       return 1
     fi
@@ -331,11 +349,27 @@ start_server() {
   done
   local start_rc=0
   if [ "$ready" -eq 1 ]; then
-    echo "bizagent-control-plane started: pid $pid, port $port, log $LOG_FILE"
+    if [ -n "$started_via_systemd" ]; then
+      echo "bizagent-control-plane started via systemd ($started_via_systemd): pid $pid, port $port, log $LOG_FILE"
+    else
+      echo "bizagent-control-plane started: pid $pid, port $port, log $LOG_FILE"
+    fi
   elif [ "$port_was_up" -eq 1 ]; then
+    # The port answered before start, so it could never serve as a readiness
+    # signal — give the child one final beat before claiming success: a child
+    # that died anyway (foreign squatter, late config error) must produce the
+    # failure report + log tail, never a success line.
+    sleep 1
+    if ! kill -0 "$pid" 2>/dev/null; then
+      report_start_failure "$pid"
+      return 1
+    fi
     echo "bizagent-control-plane started: pid $pid (port $port was already in use before start — if this pid exits later, check $LOG_FILE)"
   else
     echo "bizagent-control-plane FAILED to start: pid $pid alive but port $port not accepting after ~6s — check $LOG_FILE" >&2
+    if [ -n "$started_via_systemd" ]; then
+      echo "  unit: systemctl --user status $started_via_systemd" >&2
+    fi
     start_rc=1
   fi
   start_hub_daemon_best_effort
