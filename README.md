@@ -121,7 +121,8 @@ The installer's default provider is **Venice**; pick a different one when the in
 Optional but strongly recommended:
 
 ```sh
-# Pre-install system dependencies (requires sudo/root) — optional but fastest
+# Pre-install system dependencies (requires sudo/root) — optional but fastest.
+# Run these from the ADMIN account, not from the bizagent user's shell.
 sudo apt-get install -y git python3 curl nodejs npm cron openjdk-17-jre-headless graphviz plantuml   # Debian/Ubuntu
 # sudo dnf install -y git python3 curl nodejs npm cronie java-17-openjdk-headless graphviz plantuml # Fedora/RHEL
 # brew install git python3 curl node openjdk@17 graphviz plantuml                                   # macOS
@@ -131,12 +132,18 @@ sudo adduser bizagent
 sudo -u bizagent bash -c 'curl -fsSL https://raw.githubusercontent.com/OddbeakerLLC/bizagent/main/install.sh | bash'
 ```
 
-The installer installs any missing packages via your package manager (`sudo`
-on Linux, Homebrew on macOS). When `sudo` is unavailable it falls back to a
-**user-local** stack under `~/.bizagent/tools/` for Java, Graphviz (`dot`), and
-PlantUML so the web UI diagram preview still works. Pre-installing the packages
-above (or granting passwordless `sudo` for the package manager) is still the
-smoothest path.
+The installer installs any missing packages via your package manager (`sudo` on Linux, Homebrew on macOS). The dependency install lines above must be run from the **admin/sudo account** — not from the `bizagent` user's shell. The install user itself only needs working `sudo` **when a dependency is missing**: with all packages pre-installed, a user without sudo can complete the install (the installer falls back to a **user-local** stack under `~/.bizagent/tools/` for Java, Graphviz (`dot`), and PlantUML so the web UI diagram preview still works, and never touches `sudo` when nothing needs installing). If the install user does need to install packages but has no sudo rights, grant temporary passwordless sudo from the admin account and remove it after the install finishes:
+
+```sh
+# From the admin account, BEFORE running the installer as bizagent:
+echo 'bizagent ALL=(ALL) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/bizagent-install
+sudo chmod 440 /etc/sudoers.d/bizagent-install
+
+# After the install completes, remove it again:
+sudo rm /etc/sudoers.d/bizagent-install
+```
+
+Pre-installing the packages above (or granting passwordless `sudo` for the package manager) is still the smoothest path.
 
 ### Headless and non-interactive installs
 

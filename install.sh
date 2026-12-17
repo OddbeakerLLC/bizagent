@@ -32,6 +32,10 @@
 
 set -euo pipefail
 
+# Set to 1 after the first (lazy) `sudo apt-get update` so a no-sudo user with
+# every dependency already present never touches sudo at all.
+APT_UPDATED=0
+
 # --- presentation ---
 BOLD=$'\033[1m'; DIM=$'\033[2m'
 RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; BLUE=$'\033[34m'
@@ -128,7 +132,10 @@ detect_pkg_manager() {
     elif command -v zypper  >/dev/null 2>&1; then PKG="zypper"; INSTALL="sudo zypper install -y"
     else die "No supported package manager found (need apt, dnf, pacman, or zypper)."
     fi
-    [[ "$PKG" == "apt" ]] && sudo apt-get update -qq
+    # NOTE: no unconditional `sudo apt-get update` here — the index refresh
+    # happens lazily in pkg_install(), only when a package actually needs
+    # installing, so a no-sudo user with all deps pre-installed can complete
+    # the install without ever being asked for a sudo password.
   fi
   ok "package manager: $PKG"
 }
@@ -143,9 +150,12 @@ ensure() {
   else
     note "installing $pkg..."
     local install_exit=0
-    eval "$INSTALL $pkg" || install_exit=$?
+    pkg_install "$pkg" || install_exit=$?
     if [[ $install_exit -ne 0 ]]; then
-      die "Failed to install $pkg (exit $install_exit). Check that you have permission to install packages and try again."
+      if ! can_install_pkgs; then
+        die "Cannot install $pkg: this user cannot run sudo (no passwordless sudo and no terminal to enter a password in). Pre-install the system dependencies from an admin/sudo account (see README 'Install details'), or re-run this installer from a sudo-capable user."
+      fi
+      die "Failed to install $pkg (exit $install_exit). If this user is not in the sudoers file, pre-install the system dependencies from an admin/sudo account (see README 'Install details') or re-run the installer as a sudo-capable user."
     fi
     if ! have "$cmd"; then
       die "'$cmd' still not found after installing $pkg. Open a new terminal and re-run this installer."
@@ -161,8 +171,8 @@ ensure_cron() {
     local install_exit=0
     case "$PKG" in
       brew)              : ;;   # macOS ships cron — nothing to install
-      apt)               $INSTALL cron || install_exit=$? ;;
-      dnf|pacman|zypper) $INSTALL cronie || install_exit=$? ;;
+      apt)               pkg_install cron || install_exit=$? ;;
+      dnf|pacman|zypper) pkg_install cronie || install_exit=$? ;;
       *)                 install_exit=1 ;;
     esac
     if [[ $install_exit -ne 0 ]] || ! have crontab; then
@@ -203,10 +213,10 @@ ensure_npm() {
   note "npm not found — installing Node.js..."
   case "$PKG" in
     brew)   brew install node ;;
-    apt)    $INSTALL nodejs npm ;;
-    dnf)    $INSTALL nodejs npm ;;
-    pacman) $INSTALL nodejs npm ;;
-    zypper) $INSTALL nodejs npm ;;
+    apt)    pkg_install nodejs npm ;;
+    dnf)    pkg_install nodejs npm ;;
+    pacman) pkg_install nodejs npm ;;
+    zypper) pkg_install nodejs npm ;;
   esac
   if ! have npm; then
     die "Node.js was installed but 'npm' still isn't on PATH. Open a new terminal and re-run this installer."
@@ -385,10 +395,10 @@ ensure_curl() {
   note "installing curl..."
   case "$PKG" in
     brew)   brew install curl ;;
-    apt)    $INSTALL curl ;;
-    dnf)    $INSTALL curl ;;
-    pacman) $INSTALL curl ;;
-    zypper) $INSTALL curl ;;
+    apt)    pkg_install curl ;;
+    dnf)    pkg_install curl ;;
+    pacman) pkg_install curl ;;
+    zypper) pkg_install curl ;;
   esac
   if ! have curl; then
     die "curl is required (downloads + API key check) but is not on PATH after install."
@@ -444,6 +454,13 @@ pkg_install() {
   [[ -n "$pkgs" ]] || return 1
   if ! can_install_pkgs; then
     return 1
+  fi
+  # Lazy apt index refresh: only when a package actually needs installing.
+  # Best-effort — a stale index may still fail the install below, which the
+  # caller reports with actionable guidance.
+  if [[ "$PKG" == "apt" && "$APT_UPDATED" != "1" ]]; then
+    APT_UPDATED=1
+    sudo apt-get update -qq || true
   fi
   # shellcheck disable=SC2086
   eval "$INSTALL $pkgs"
@@ -2043,6 +2060,15 @@ main() {
   step "Checking your system"
   detect_platform
   detect_pkg_manager
+
+  # Early no-sudo heads-up: sudo is only needed when a dependency is missing.
+  # With every dependency pre-installed, a no-sudo user can complete the
+  # install; otherwise they need the README's admin-account pre-install (or a
+  # temporary passwordless sudo grant) instead of an unanswerable prompt.
+  if [[ "$PKG" != "brew" ]] && ! sudo -n true >/dev/null 2>&1; then
+    warn "sudo is not available without a password prompt for this user."
+    note "If any dependency is missing, the installer cannot add it — pre-install the deps from an admin/sudo account (README 'Install details') or grant this user temporary passwordless sudo, then re-run."
+  fi
 
   step "Installing dependencies"
   ensure git
