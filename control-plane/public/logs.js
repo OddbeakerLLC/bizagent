@@ -7,15 +7,29 @@ let logsSource = null;
 let logsFilter = FILTER_ALL;
 let logsFiles = [];
 let logsAgents = [];
-let logsFollow = true; // checkbox state — the single source of truth for auto-scroll
-let logsScrollTimer = null; // interval id while the pixel-step timer runs
-let logsLastAutoTop = null; // last scrollTop auto-scroll itself applied (programmatic-write detection)
-let logsPrevTop = 0; // last observed pane scrollTop (scroll-direction detection)
-let logsProgrammaticUntil = 0; // scroll events before this are programmatic (trim/clear)
-let logsCatchup = false; // initial backfill: appends snap straight to the bottom
-let logsCatchupTimer = null;
+let logsFollow = true; // checkbox state — the only control for auto-scroll
 let logsLineHeightPx = 0; // cached measured line height (0 = measure on next use)
+let logsUserScrollUntil = 0; // while set, the reader is mid-scroll — ticks hold off
 let lastSpeaker = '';
+
+// Auto-scroll, rebuilt simple (2026-12-18 operator spec):
+//  - ONE fixed 100 ms interval timer, started once when the page binds and
+//    never started or stopped again. Each tick it checks the checkbox:
+//    on → advance the pane a few pixels toward the bottom; off → do nothing.
+//  - The checkbox is toggled only by the user. Manual scrolling never
+//    unchecks or rechecks it. While the reader is actively scrolling (wheel,
+//    touch, scrollbar drag) the timer holds off for a short beat so the drag
+//    is not fought; when he stops, it resumes from wherever the pane now
+//    sits (scroll from there if the box is on, stay put if off).
+//  - Speed tiers by distance from the end, in pages of visible height:
+//    < 1 page → 1x, > 1 page → 2x, > 2 pages → 3x. 1x = 2 lines/sec, so
+//    pixels-per-tick = (2 × lineHeight) / 10 ticks-per-second; the 2x/3x
+//    multipliers change only the pixels per tick, never the timer. The step
+//    is clamped to the remaining distance so it never overshoots the bottom.
+const LOGS_TICK_MS = 100;
+const LOGS_LINES_PER_SEC = 2; // 1x speed: two lines of travel per second
+const LOGS_SCROLL_FALLBACK_LINE = 24; // px, if line-height can't be measured
+const LOGS_USER_SCROLL_QUIET_MS = 250; // hold-off after reader scroll input
 
 function showAuthGate(on) {
   const gate = document.getElementById('logsAuthGate');
@@ -46,80 +60,6 @@ function paneEl() {
   return document.getElementById('logsPane');
 }
 
-function isNearBottom(el) {
-  if (!el) return true;
-  return el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-}
-
-// Exact tail (±1px): the only scroll position that resumes a paused
-// follow — "scrolled all the way back to the bottom".
-function isAtBottom(el) {
-  if (!el) return true;
-  return el.scrollHeight - el.scrollTop - el.clientHeight <= 1;
-}
-
-// Follow-tail: the follow checkbox is the single source of truth. Auto-scroll
-// runs only while it is checked. The reader's own scrolls keep it in sync:
-// scrolling up unchecks it, scrolling all the way back to the bottom re-checks
-// it (auto-scroll's own writes are recognized and never toggle anything).
-// The stream starts blank — no historical backfill (`backfill=0`); on a fresh
-// stream the catch-up window snaps the first live burst straight to the
-// bottom. While checked, a pixel-step
-// timer advances the pane 1 px every n ms (n = 350 / line height, so one line
-// of travel per ~350 ms) until it reaches the bottom, then stops; new log
-// lines restart the timer. When the backlog exceeds one full page of content
-// the timer doubles its pixels per tick (2 px) so the view catches up faster,
-// and returns to 1 px as soon as the backlog drops below one page — the
-// interval itself never changes. Checkbox off is plain manual scrolling.
-const LOGS_LINE_TRAVEL_MS = 350; // ms of auto-scroll travel per line of height
-const LOGS_SCROLL_FALLBACK_LINE = 24; // px, if line-height can't be measured
-const LOGS_CATCHUP_QUIET_MS = 1200; // backfill considered done after this much quiet
-const LOGS_PROGRAMMATIC_MS = 300; // settle window after a programmatic scroll/trim
-// Stall observability (2026-12-04): the operator reported multi-second freezes
-// during long scroll sessions. Both sides can stall and both are detected
-// cheaply here and in the control plane:
-//  - client: a scroll-timer tick firing far later than its interval means this
-//    page's main thread was blocked for about that long (browser GC, a long
-//    task, rendering) — the freeze the reader actually sees; longtask entries
-//    (where supported) record the same block with attribution.
-//  - server: Node GC pauses / event-loop stalls pause the SSE stream instead —
-//    monitored control-plane-side (lib/gc-watch.js, logs_stream_tick_slow).
-// Episodes go to console.warn and a small in-memory ring (window.__logsStalls,
-// last 20) so a freeze can be reported after the fact without devtools open.
-const LOGS_STALL_WARN_MS = 2000;
-let logsLastTickAt = 0;
-
-function recordLogsStall(entry) {
-  try {
-    const ring = (window.__logsStalls = window.__logsStalls || []);
-    ring.push(entry);
-    if (ring.length > 20) ring.shift();
-    console.warn(`logs page stall ~${entry.stall_ms} ms (${entry.kind})`, entry);
-  } catch (_err) { /* monitoring must never break scrolling */ }
-}
-
-(function installLogsLongtaskObserver() {
-  if (typeof PerformanceObserver === 'undefined' || typeof window === 'undefined') return;
-  try {
-    const obs = new PerformanceObserver((list) => {
-      for (const entry of list.getEntries()) {
-        if (entry.duration < LOGS_STALL_WARN_MS) continue;
-        const attribution = (entry.attribution || [])
-          .map((a) => a && a.name)
-          .filter(Boolean)
-          .join(',');
-        recordLogsStall({
-          at: new Date(Date.now() - entry.duration).toISOString(),
-          stall_ms: Math.round(entry.duration),
-          kind: 'longtask',
-          attribution: attribution || undefined,
-        });
-      }
-    });
-    obs.observe({ entryTypes: ['longtask'] });
-  } catch (_err) { /* unsupported: timer-drift detection still covers it */ }
-})();
-
 function logsLineHeight(el) {
   if (logsLineHeightPx > 0) return logsLineHeightPx;
   try {
@@ -133,125 +73,60 @@ function logsLineHeight(el) {
   return logsLineHeightPx;
 }
 
-// Auto-scroll pacing: 1 px every n ms where n = 350 / lineHeightPx — measured
-// from the rendered log (computed line-height), not hardcoded.
-function logsScrollIntervalMs(el) {
-  return Math.max(1, LOGS_LINE_TRAVEL_MS / logsLineHeight(el));
-}
-
-function markProgrammaticScroll() {
-  logsProgrammaticUntil = Date.now() + LOGS_PROGRAMMATIC_MS;
-}
-
-function stopLogsScrollTimer() {
-  if (logsScrollTimer) {
-    clearInterval(logsScrollTimer);
-    logsScrollTimer = null;
-  }
-  logsLastAutoTop = null;
-  logsLastTickAt = 0; // stale last-tick would read as a huge drift on restart
-}
-
-function startLogsScrollTimer() {
-  const pane = paneEl();
-  if (!pane || logsScrollTimer || !logsFollow) return;
-  if (isNearBottom(pane)) return; // already at the tail
-  logsLastTickAt = 0;
-  logsScrollTimer = setInterval(logsScrollTick, logsScrollIntervalMs(pane));
+// Pixels to advance this tick: 1x = LOGS_LINES_PER_SEC lines per second →
+// lines/sec × px/line × tick-seconds; the backlog tier multiplies from there.
+function logsStepPx(el) {
+  const base = (LOGS_LINES_PER_SEC * logsLineHeight(el) * LOGS_TICK_MS) / 1000;
+  const page = el.clientHeight; // one page = the visible viewport height
+  const remaining = el.scrollHeight - el.scrollTop - page;
+  let mult = 1;
+  if (remaining > 2 * page) mult = 3;
+  else if (remaining > page) mult = 2;
+  return base * mult;
 }
 
 function logsScrollTick() {
   const pane = paneEl();
-  if (!pane) { stopLogsScrollTimer(); return; }
-  const now = Date.now();
-  if (logsLastTickAt > 0) {
-    // Main-thread stall detection: the interval fires late by roughly the
-    // time the thread was blocked (browser GC, long task, rendering).
-    const late = now - (logsLastTickAt + logsScrollIntervalMs(pane));
-    if (late >= LOGS_STALL_WARN_MS) {
-      recordLogsStall({
-        at: new Date(now).toISOString(),
-        stall_ms: Math.round(logsScrollIntervalMs(pane) + late),
-        kind: 'timer-drift',
-      });
-    }
-  }
-  logsLastTickAt = now;
-  if (logsLastAutoTop != null && Date.now() >= logsProgrammaticUntil
-    && Math.abs(pane.scrollTop - logsLastAutoTop) > 1) {
-    // The pane moved since our last write — the reader scrolled between
-    // ticks (its scroll event may not have dispatched yet). Stand down and
-    // let the scroll handler apply the checkbox rules instead of fighting.
-    stopLogsScrollTimer();
-    return;
-  }
+  if (!pane || !logsFollow) return;
+  if (Date.now() < logsUserScrollUntil) return; // reader mid-scroll — don't fight the drag
   const max = Math.max(0, pane.scrollHeight - pane.clientHeight);
   const remaining = max - pane.scrollTop;
-  if (remaining <= 1) {
-    if (remaining > 0) pane.scrollTop = max;
-    stopLogsScrollTimer();
-    return;
-  }
-  // Adaptive speed (2026-12-11): while the backlog is more than one page of
-  // content, double the pixels per tick (2 px) to catch up faster; below one
-  // page, back to the normal 1 px step. The timer interval is unchanged —
-  // only the distance travelled per tick varies, so the smooth-scroll feel
-  // (one line of travel per ~350 ms at 1 px) is preserved.
-  const step = remaining > pane.clientHeight ? 2 : 1;
-  pane.scrollTop = Math.min(max, pane.scrollTop + step);
-  logsLastAutoTop = pane.scrollTop;
+  if (remaining <= 0) return;
+  pane.scrollTop = Math.min(max, pane.scrollTop + logsStepPx(pane));
 }
 
-function snapLogsPaneToBottom() {
+const MAX_PANE_CHARS = 256 * 1024;
+
+function trimPane() {
   const pane = paneEl();
   if (!pane) return;
-  pane.scrollTop = pane.scrollHeight;
-  logsLastAutoTop = pane.scrollTop; // the snap's own scroll event is programmatic
-  logsPrevTop = pane.scrollTop;
-}
-
-function armLogsCatchupEnd() {
-  if (logsCatchupTimer) clearTimeout(logsCatchupTimer);
-  logsCatchupTimer = setTimeout(() => {
-    logsCatchupTimer = null;
-    logsCatchup = false;
-  }, LOGS_CATCHUP_QUIET_MS);
-}
-
-function endLogsCatchup() {
-  logsCatchup = false;
-  if (logsCatchupTimer) {
-    clearTimeout(logsCatchupTimer);
-    logsCatchupTimer = null;
+  let extra = pane.textContent.length - MAX_PANE_CHARS;
+  while (extra > 0 && pane.firstChild) {
+    const first = pane.firstChild;
+    const firstLen = (first.textContent || '').length;
+    if (firstLen <= extra) {
+      pane.removeChild(first);
+      extra -= firstLen;
+      continue;
+    }
+    if (first.nodeType === Node.TEXT_NODE) {
+      first.textContent = first.textContent.slice(extra);
+    } else {
+      pane.removeChild(first);
+    }
+    extra = 0;
   }
+  // Removing content above the viewport can clamp scrollTop downward; clamp
+  // explicitly so the next tick measures from a sane position.
+  const max = Math.max(0, pane.scrollHeight - pane.clientHeight);
+  if (pane.scrollTop > max) pane.scrollTop = max;
 }
 
-function setLogsFollow(on) {
-  on = !!on;
-  if (logsFollow === on) return;
-  logsFollow = on;
-  const follow = document.getElementById('logsFollow');
-  if (follow) follow.checked = on;
-  if (on) {
-    // Auto-scroll (re)armed — pin at the tail and live-tail from there.
-    snapLogsPaneToBottom();
-    startLogsScrollTimer();
-  } else {
-    stopLogsScrollTimer();
-    endLogsCatchup();
-  }
-}
-
-function maybeAutoscroll() {
-  if (logsCatchup) {
-    // Initial backfill: pin the pane at the bottom immediately instead of
-    // trickling line by line through the backlog.
-    armLogsCatchupEnd();
-    if (logsFollow) snapLogsPaneToBottom();
-    return;
-  }
-  // Appends never force-scroll; they just (re)arm the pixel-step timer.
-  startLogsScrollTimer();
+function appendText(text) {
+  const pane = paneEl();
+  if (!pane || !text) return;
+  pane.appendChild(document.createTextNode(text));
+  trimPane();
 }
 
 function agentRecord(slug) {
@@ -270,47 +145,6 @@ function speakerLabel(slug, name) {
   return slug || name || 'agent';
 }
 
-const MAX_PANE_CHARS = 256 * 1024;
-
-function trimPane() {
-  const pane = paneEl();
-  if (!pane) return;
-  let extra = pane.textContent.length - MAX_PANE_CHARS;
-  let removed = false;
-  while (extra > 0 && pane.firstChild) {
-    removed = true;
-    const first = pane.firstChild;
-    const firstLen = (first.textContent || '').length;
-    if (firstLen <= extra) {
-      pane.removeChild(first);
-      extra -= firstLen;
-      continue;
-    }
-    if (first.nodeType === Node.TEXT_NODE) {
-      first.textContent = first.textContent.slice(extra);
-    } else {
-      pane.removeChild(first);
-    }
-    extra = 0;
-  }
-  // Removing content above the viewport can clamp scrollTop downward; mark
-  // the resulting scroll event programmatic so it is never mistaken for a
-  // reader scroll-up (which would uncheck follow).
-  const max = Math.max(0, pane.scrollHeight - pane.clientHeight);
-  if (removed && pane.scrollTop > max) {
-    markProgrammaticScroll();
-    pane.scrollTop = max;
-  }
-}
-
-function appendText(text) {
-  const pane = paneEl();
-  if (!pane || !text) return;
-  pane.appendChild(document.createTextNode(text));
-  trimPane();
-  maybeAutoscroll();
-}
-
 function appendSpeakerHeader(slug, name) {
   const pane = paneEl();
   if (!pane) return;
@@ -319,7 +153,6 @@ function appendSpeakerHeader(slug, name) {
   const label = speakerLabel(slug, name);
   span.textContent = `\n—— ${label} ——\n`;
   pane.appendChild(span);
-  maybeAutoscroll();
 }
 
 function ingestChunk(msg) {
@@ -400,24 +233,13 @@ function openLogsStream() {
   lastSpeaker = '';
   const pane = paneEl();
   if (pane) {
-    // Reset the scroll trackers first: clearing the content clamps scrollTop,
-    // and that clamp event (top returns to 0 with prev already 0) must never
-    // be read as a reader scroll-up.
-    logsPrevTop = 0;
-    logsLastAutoTop = null;
     pane.textContent = '';
     pane.scrollTop = 0;
   }
-  stopLogsScrollTimer();
-  endLogsCatchup();
-  logsCatchup = true; // fresh stream: the pane starts empty (no backfill) and the first live burst snaps to the bottom
-  if (!pane) return;
   // Tail-on-select (2026-12-08): a specific file opens WITH the server's
   // historical backfill — the last ~32 KB (INITIAL_BYTES) arrive on the first
-  // stream tick, then the stream continues live — the primary use case is
-  // reading the recent end of one log without waiting for live accumulation.
-  // 'All' stays live-only: the pane was just cleared and lines appear in
-  // arrival order from empty.
+  // stream tick, then the stream continues live. 'All' stays live-only: the
+  // pane was just cleared and lines appear in arrival order from empty.
   const qs = logsFilter && logsFilter !== FILTER_ALL
     ? `?filter=${encodeURIComponent(logsFilter)}`
     : '?filter=all&backfill=0';
@@ -456,40 +278,25 @@ function bindLogsPage() {
   if (follow) {
     follow.checked = logsFollow;
     follow.addEventListener('change', () => {
-      // The checkbox is the single source of truth — user clicks and the
-      // scroll-linked sync below both land here via setLogsFollow.
-      setLogsFollow(follow.checked);
+      // The checkbox is the single source of truth — only the user toggles it.
+      logsFollow = follow.checked;
     });
   }
   const pane = paneEl();
   if (pane) {
-    pane.addEventListener('scroll', () => {
-      const top = pane.scrollTop;
-      const prev = logsPrevTop;
-      logsPrevTop = top;
-      if (Date.now() < logsProgrammaticUntil) return; // trim/clear aftermath
-      if (logsLastAutoTop != null && Math.abs(top - logsLastAutoTop) <= 1) {
-        return; // auto-scroll's own write (timer tick or tail snap) — never toggles
-      }
-      if (top < prev - 1) {
-        // Reader scrolled up: auto-scroll stops by unchecking the box.
-        setLogsFollow(false);
-        return;
-      }
-      if (!logsFollow && isAtBottom(pane)) {
-        // Reader scrolled all the way back to the bottom: re-check the box.
-        setLogsFollow(true);
-      }
-    });
+    // Reader scroll input (wheel, touch, scrollbar drag): hold the timer off
+    // for a short beat so the manual reposition is not fought mid-drag.
+    const markUserScroll = () => {
+      logsUserScrollUntil = Date.now() + LOGS_USER_SCROLL_QUIET_MS;
+    };
+    pane.addEventListener('wheel', markUserScroll, { passive: true });
+    pane.addEventListener('touchstart', markUserScroll, { passive: true });
+    pane.addEventListener('pointerdown', markUserScroll);
   }
   window.addEventListener('resize', () => {
-    // Font size / zoom may have changed the line height — re-measure, and
-    // restart a running timer so the pacing follows the new measurement.
+    // Font size / zoom may have changed the line height and the viewport —
+    // re-measure on the next tick so speed tiers follow the new metrics.
     logsLineHeightPx = 0;
-    if (logsScrollTimer) {
-      stopLogsScrollTimer();
-      startLogsScrollTimer();
-    }
   });
   const clearBtn = document.getElementById('logsClear');
   if (clearBtn) {
@@ -497,15 +304,15 @@ function bindLogsPage() {
       const el = paneEl();
       if (el) {
         el.textContent = '';
-        markProgrammaticScroll(); // the reset's scroll event is not a scroll-up
         el.scrollTop = 0;
       }
-      logsPrevTop = 0;
-      logsLastAutoTop = null;
       lastSpeaker = '';
     });
   }
   window.addEventListener('beforeunload', closeLogsStream);
+  // The one timer: fixed 100 ms, runs for the life of the page, never
+  // started or stopped. It checks the checkbox itself on every tick.
+  setInterval(logsScrollTick, LOGS_TICK_MS);
   openLogsStream();
 }
 

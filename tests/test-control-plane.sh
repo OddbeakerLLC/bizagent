@@ -222,29 +222,19 @@ grep -q "el.scrollTop = el.scrollHeight" "$ROOT/control-plane/public/app.js" \
 # from the rendered log), stepping 2 px per tick while the backlog exceeds one
 # page and back to 1 px below one page (interval unchanged). No rAF glide, no
 # native smooth scroll.
-grep -q "LOGS_LINE_TRAVEL_MS" "$ROOT/control-plane/public/logs.js" \
-  || fail "logs page missing the pixel-step pacing constant"
-grep -q "logsScrollIntervalMs" "$ROOT/control-plane/public/logs.js" \
-  || fail "logs page missing the measured scroll interval"
-grep -q "LOGS_LINE_TRAVEL_MS / logsLineHeight" "$ROOT/control-plane/public/logs.js" \
-  || fail "logs page pacing is not derived from the measured line height"
+grep -q "LOGS_TICK_MS" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page missing the fixed 100ms tick constant"
 grep -q "setInterval" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page scroll is not timer-driven"
+grep -q "clearInterval" "$ROOT/control-plane/public/logs.js" \
+  && fail "logs page stops its timer — the 2026-12-18 spec timer runs forever"
 grep -q "requestAnimationFrame" "$ROOT/control-plane/public/logs.js" \
   && fail "logs page still uses a rAF glide instead of the pixel-step timer"
 grep -q "behavior: 'smooth'" "$ROOT/control-plane/public/logs.js" \
   && fail "logs page still uses native smooth scroll"
-grep -q "__logsAutoScroll" "$ROOT/control-plane/public/logs.js" \
-  && fail "logs page still carries the glide guard machinery"
-grep -q "logsPaused" "$ROOT/control-plane/public/logs.js" \
-  && fail "logs page still carries the removed paused state (checkbox is the single source of truth)"
-grep -q "logsLastAutoTop" "$ROOT/control-plane/public/logs.js" \
-  || fail "logs page missing the programmatic-write marker (auto-scroll must not toggle the checkbox)"
-grep -q "LOGS_CATCHUP_QUIET_MS" "$ROOT/control-plane/public/logs.js" \
-  || fail "logs page missing the initial-backfill catch-up window"
-grep -q "pane.scrollTop = pane.scrollHeight" "$ROOT/control-plane/public/logs.js" \
-  || fail "logs page missing the backfill snap-to-bottom"
-grep -q "20261211-adaptive-scroll" "$ROOT/control-plane/public/logs.html" \
+grep -q "logsUserScrollUntil" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page missing the reader-scroll hold-off"
+grep -q "20261218-simple-scroll" "$ROOT/control-plane/public/logs.html" \
   || fail "logs.html missing logs.js cache-bust"
 # Tail-on-select (2026-12-08): selecting a specific file opens the stream WITH
 # the server's historical backfill (last ~32 KB, then live); 'All' stays
@@ -254,7 +244,7 @@ grep -q "backfill=0" "$ROOT/control-plane/public/logs.js" \
 grep -q 'encodeURIComponent(logsFilter)}`' "$ROOT/control-plane/public/logs.js" \
   || fail "specific-file stream must request the tail backfill (no backfill=0 on the filter branch)"
 if command -v node >/dev/null 2>&1; then
-  node --input-type=module - "$ROOT" <<'NODE' || fail "logs follow-tail behavioral harness failed"
+  node --input-type=module - "$ROOT" <<'NODE' || fail "logs simple-scroll behavioral harness failed"
 import path from 'node:path';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -263,11 +253,9 @@ const src = fs.readFileSync(path.join(root, 'control-plane/public/logs.js'), 'ut
 
 // Minimal stub DOM good enough for logs.js: text nodes, a scrollable pane with
 // scrollHeight/scrollTop/clientHeight and listeners. scrollTop writes clamp to
-// [0, maxScroll] like a browser and fire the scroll listeners synchronously.
-// The pixel-step timer is a manual pump the harness drives tick by tick (the
-// step is 1 px, or 2 px while the backlog exceeds one page — getComputedStyle
-// is absent in the sandbox, so the fallback line height 24 applies
-// deterministically: interval = 350/24 ms).
+// [0, maxScroll]. The single 100ms timer is a manual pump the harness drives
+// tick by tick (getComputedStyle is absent in the sandbox, so the fallback
+// line height 24 applies deterministically: 1x step = 2*24*100/1000 = 4.8px).
 class StubText { constructor(t) { this.textContent = t; this.nodeType = 3; } }
 class StubEl {
   constructor(id) {
@@ -275,11 +263,7 @@ class StubEl {
     this.dataset = {}; this.listeners = {};
   }
   get scrollTop() { return this._scrollTop; }
-  set scrollTop(v) {
-    this._scrollTop = Math.max(0, Math.min(v, this.maxScroll));
-    const fns = (this.listeners.scroll || []).slice();
-    for (const fn of fns) fn();
-  }
+  set scrollTop(v) { this._scrollTop = Math.max(0, Math.min(v, this.maxScroll)); }
   get textContent() { return this.children.map((c) => c.textContent).join(''); }
   set textContent(v) { this.children = v ? [new StubText(String(v))] : []; }
   get firstChild() { return this.children[0] || null; }
@@ -289,7 +273,6 @@ class StubEl {
   fire(type) { for (const fn of this.listeners[type] || []) fn(); }
   get scrollHeight() { return this.children.reduce((a, c) => a + c.textContent.length, 0); }
   get maxScroll() { return Math.max(0, this.scrollHeight - this.clientHeight); }
-  get nearBottom() { return this.scrollHeight - this.scrollTop - this.clientHeight < 48; }
   get atBottom() { return this.scrollHeight - this.scrollTop - this.clientHeight <= 1; }
 }
 const els = {
@@ -312,7 +295,7 @@ const sandbox = {
   console,
   setTimeout, clearTimeout,
   setInterval: (fn) => { intervals.push(fn); return nextIntervalId++; },
-  clearInterval: (id) => { intervals[id - 1] = null; },
+  clearInterval: () => { throw new Error('the spec timer must never be cleared'); },
   EventSource: class { constructor(url) { esUrls.push(String(url)); } close() {} },
   fetch: () => Promise.resolve({ status: 200, json: async () => ({ agents: [] }) }),
   document: { getElementById: (id) => els[id] || null, createTextNode: (t) => new StubText(t), createElement: () => new StubEl() },
@@ -320,34 +303,28 @@ const sandbox = {
   Node: { TEXT_NODE: 3 },
 };
 vm.createContext(sandbox);
-vm.runInContext(src + '\n;globalThis.__api = { get logsFollow() { return logsFollow; }, get logsCatchup() { return logsCatchup; }, maybeAutoscroll, paneEl, isNearBottom, ingestChunk, startLogsScrollTimer, stopLogsScrollTimer, setLogsFilter, logsScrollIntervalMs, LOGS_LINE_TRAVEL_MS, LOGS_CATCHUP_QUIET_MS };', sandbox);
+vm.runInContext(src + '\n;globalThis.__api = { get logsFollow() { return logsFollow; }, paneEl, ingestChunk, setLogsFilter, logsScrollTick, logsStepPx, LOGS_TICK_MS };', sandbox);
 const api = sandbox.__api;
 const pane = els.logsPane;
 const follow = els.logsFollow;
 let fails = 0;
 const ok = (cond, label) => { if (!cond) { fails++; console.error('FAIL: ' + label); } };
-// Run exactly n timer ticks (one 1px step each). Interval ids stay stable
-// (the array is never compacted) so clearInterval(id) nulls the right slot.
+// Run every registered interval once (the page registers exactly one, forever).
 const pump = (n) => {
-  for (let i = 0; i < n; i++) {
-    const ids = [];
-    for (let j = 0; j < intervals.length; j++) if (intervals[j]) ids.push(j);
-    for (const j of ids) { const fn = intervals[j]; if (fn) fn(); }
-  }
+  for (let i = 0; i < n; i++) for (const fn of intervals) fn();
 };
-const pendingTimers = () => intervals.filter(Boolean).length;
+const pendingTimers = () => intervals.length;
 
-// 1. Boot binds the page (fetch resolves, bindLogsPage runs, stream opens in
-//    catch-up mode) with the checkbox checked.
+// 1. Boot binds the page: exactly ONE timer is registered and never cleared,
+//    the checkbox starts checked, and 'All' opens the live-only stream.
 await Promise.resolve(); await Promise.resolve(); await new Promise((r) => setTimeout(r, 5));
-ok(api.logsCatchup === true, 'fresh stream arms the initial-backfill catch-up');
+ok(pendingTimers() === 1, 'boot registers exactly one scroll timer');
 ok(checked === true && api.logsFollow === true, 'boot starts with the follow box checked');
-
-// 1b. Tail-on-select (2026-12-08): 'All' opens live-only (backfill=0); a
-//     specific file reopens WITH the server backfill so the last ~32 KB tail
-//     arrives on the first tick; switching back to 'All' clears the pane and
-//     returns to the live-only stream.
 ok(/backfill=0/.test(esUrls[esUrls.length - 1]), 'boot (All) opens the live-only stream');
+
+// 1b. Tail-on-select (2026-12-08): a specific file reopens WITH the server
+//     backfill; switching back to 'All' clears the pane and returns to the
+//     live-only stream.
 api.setLogsFilter('someagent');
 ok(/filter=someagent$/.test(esUrls[esUrls.length - 1]) && !/backfill=0/.test(esUrls[esUrls.length - 1]),
   'selecting a specific file reopens the stream with the tail backfill (no backfill=0)');
@@ -355,148 +332,66 @@ api.setLogsFilter('all');
 ok(/filter=all&backfill=0/.test(esUrls[esUrls.length - 1]), "selecting 'All' returns to the live-only stream");
 ok(pane.textContent === '', "selecting 'All' clears the page before the live stream resumes");
 
-// 2. Pacing: interval = 350 / lineHeight; the sandbox falls back to 24px.
-const wantInterval = api.LOGS_LINE_TRAVEL_MS / 24;
-ok(Math.abs(api.logsScrollIntervalMs(pane) - wantInterval) < 1e-9,
-  `interval is 350/lineHeight ms (got ${api.logsScrollIntervalMs(pane)}, want ${wantInterval})`);
-
-// 3. The backfill chunk snaps the pane straight to the bottom — no timer, no
-//    trickle, and the snap's own scroll event never toggles the checkbox.
-api.ingestChunk({ slug: 'hub', text: 'warm-up ' + 'a'.repeat(300) });
-ok(pendingTimers() === 0, 'backfill append does not start the pixel-step timer');
-ok(pane.atBottom, 'backfill append lands at the bottom');
-ok(checked === true, 'backfill snap does not toggle the checkbox');
-api.ingestChunk({ slug: 'hub', text: 'backfill ' + 'b'.repeat(300) });
-ok(pendingTimers() === 0 && pane.atBottom, 'still pinned at the bottom during backfill');
-
-// 4. The catch-up window expires after the quiet period; live tailing begins.
-await new Promise((r) => setTimeout(r, api.LOGS_CATCHUP_QUIET_MS + 300));
-ok(api.logsCatchup === false, 'catch-up ends after the quiet window');
-
-// 5. A live chunk arms the timer; appends never snap; the backlog (300 px)
-//    exceeds one page (clientHeight 100), so each tick steps 2 px.
-const before = pane.scrollTop;
-api.ingestChunk({ slug: 'hub', text: 'x'.repeat(300) });
-ok(pendingTimers() === 1, 'live chunk starts the pixel-step timer');
-ok(pane.maxScroll - before > pane.clientHeight, 'live backlog starts above one page');
-ok(pane.scrollTop === before, 'live append does not force-scroll the viewport');
-pump(1);
-ok(pane.scrollTop === before + 2, `each tick steps 2px while >1 page behind (got +${pane.scrollTop - before}px)`);
-ok(checked === true, 'auto-scroll ticks never uncheck the box');
-pump(2000);
-ok(pendingTimers() === 0 && pane.atBottom, 'timer catches up to the tail and stops');
-ok(checked === true, 'reaching the tail does not toggle the checkbox');
-
-// 5b. Adaptive speed: 2 px per tick while the backlog exceeds one page,
-//     1 px per tick once it drops to/below one page — same timer, same
-//     interval, only the per-tick distance changes.
-api.ingestChunk({ slug: 'hub', text: 'q'.repeat(250) });
-ok(pendingTimers() === 1, 'adaptive: live chunk starts the timer');
-const adaptiveBefore = pane.scrollTop;
-ok(pane.maxScroll - adaptiveBefore === 250, 'adaptive: backlog starts at 250px (> one page)');
-pump(1);
-ok(pane.scrollTop === adaptiveBefore + 2, 'adaptive: >1 page behind steps 2px');
-pump(74); // 74 more 2px steps: 248 → 100 (2px while remaining > 100)
-ok(pane.maxScroll - pane.scrollTop === 100, 'adaptive: backlog reaches exactly one page after 2px steps');
-pump(1);
-ok(pane.maxScroll - pane.scrollTop === 99, 'adaptive: at one page of backlog steps 1px');
-pump(2000);
-ok(pendingTimers() === 0 && pane.atBottom, 'adaptive: timer still catches up and stops');
-
-// 6. A reader scroll-up while the timer runs UNCHECKS the follow box
-//    (checkbox is the single source of truth) and stops the timer.
-api.ingestChunk({ slug: 'hub', text: 'z'.repeat(300) });
-pump(5); // a few pixel steps, still far from the bottom
-const userTop = pane.scrollTop - 40;
-pane.scrollTop = userTop; // setter fires the scroll handler
-ok(checked === false && api.logsFollow === false, 'reader scroll-up unchecks the follow box');
-ok(pendingTimers() === 0, 'scroll-up stops the timer');
-pump(3);
-ok(pane.scrollTop === userTop, 'unchecked auto-scroll does not keep scrolling');
-
-// 7. New lines while unchecked must NOT scroll (appends never force-scroll).
-api.ingestChunk({ slug: 'hub', text: 'y'.repeat(300) });
-ok(pendingTimers() === 0, 'new lines do not start the timer while unchecked');
-pump(3);
-ok(pane.scrollTop === userTop, 'unchecked: appends never move the viewport');
-
-// 8. Scrolling all the way back to the bottom RE-CHECKS the box.
-pane.scrollTop = pane.maxScroll; // setter fires the scroll handler
-ok(checked === true && api.logsFollow === true, 'scrolling to the bottom re-checks the box');
-api.ingestChunk({ slug: 'hub', text: 'live ' + 'c'.repeat(300) });
-ok(pendingTimers() === 1, 'live tailing continues after a bottom re-check');
-pump(2000);
-ok(pendingTimers() === 0 && pane.atBottom, 'timer catches up after the re-check');
-
-// 9. Scroll-up while NO timer is running (idle at the tail) still unchecks —
-//    a later append must never restart scrolling under a reading reader.
-//    Only the exact bottom re-checks; near-bottom is not enough.
-api.ingestChunk({ slug: 'hub', text: 'd'.repeat(300) });
-pump(2000); // settle at the bottom, timer stops
-const idleTop = pane.maxScroll - 40;
-pane.scrollTop = idleTop;
-ok(checked === false && pendingTimers() === 0, 'scroll-up while idle unchecks the box');
-pane.scrollTop = idleTop + 20; // down-wiggle, still short of the bottom
-ok(checked === false, 'a down-wiggle short of the bottom does not re-check');
-api.ingestChunk({ slug: 'hub', text: 'e'.repeat(300) });
-ok(pendingTimers() === 0 && pane.scrollTop === idleTop + 20, 'unchecked: appends never restart the timer');
-pane.scrollTop = pane.maxScroll; // all the way back to the bottom
-ok(checked === true, 'scrolling to the very bottom re-checks the box');
-
-// 10. Manually toggling the box: off stops everything; on jumps back to the
-//     tail and live-tails from there.
-pane.scrollTop = pane.maxScroll - 30; // scroll up again → unchecks
-ok(checked === false, 'scroll-up unchecks before the manual toggle test');
-follow.checked = false;
-follow.fire('change');
-ok(api.logsFollow === false && pendingTimers() === 0, 'manual checkbox off stops everything');
-follow.checked = true;
-follow.fire('change');
-ok(api.logsFollow === true && checked === true, 'manual re-check re-arms auto-scroll');
-ok(pane.atBottom, 're-checking the box jumps back to the tail');
-api.ingestChunk({ slug: 'hub', text: 'f'.repeat(300) });
-ok(pendingTimers() === 1, 'live tailing continues after a manual re-check');
-pump(2000);
-ok(pendingTimers() === 0 && pane.atBottom, 'timer catches up after the manual re-check');
-
-// 11. Checkbox off: no timer, chunks never scroll the pane.
-follow.checked = false;
-follow.fire('change');
-ok(api.logsFollow === false && pendingTimers() === 0, 'checkbox off stops the timer');
-const offTop = pane.scrollTop;
-api.ingestChunk({ slug: 'hub', text: 'w'.repeat(300) });
+// 2. Speed tiers (2026-12-18 spec): 1x = 2 lines/sec → step = 2*lineHeight/10
+//    per tick (4.8px at the 24px fallback); >1 page behind → 2x; >2 pages →
+//    3x. Drive the timer through a large backlog and verify every tick's step
+//    matches the tier for the remaining distance, and that all three tiers
+//    actually occur on the way down.
+const base = (2 * 24 * api.LOGS_TICK_MS) / 1000;
+api.ingestChunk({ slug: 'hub', text: 'a'.repeat(1000) });
+const seen = new Set();
+let prev = pane.scrollTop;
+for (let i = 0; i < 500 && prev < pane.maxScroll; i++) {
+  const remaining = pane.maxScroll - prev;
+  const want = base * (remaining > 2 * pane.clientHeight ? 3 : remaining > pane.clientHeight ? 2 : 1);
+  seen.add(want);
+  pump(1);
+  const nowTop = pane.scrollTop;
+  ok(Math.abs(nowTop - Math.min(pane.maxScroll, prev + want)) < 1e-9,
+    `tick advances by the tier step (remaining ${remaining.toFixed(1)}, moved ${(nowTop - prev).toFixed(1)}, want ${want.toFixed(1)})`);
+  prev = nowTop;
+}
+ok(seen.has(base * 3) && seen.has(base * 2) && seen.has(base), 'all three speed tiers observed (1x/2x/3x)');
+ok(pane.atBottom, 'timer settles at the bottom');
+ok(pendingTimers() === 1, 'the timer is still running after settling (never stopped)');
 pump(10);
-ok(pane.scrollTop === offTop && pendingTimers() === 0, 'checkbox off: manual scrolling, no auto-scroll');
+ok(pane.atBottom, 'ticks at the bottom are no-ops');
 
-// 12. Tick drift guard: if the reader moves the pane between ticks (scroll
-//     event not yet dispatched), the next tick stands down instead of
-//     fighting — and the scroll event then unchecks the box.
-follow.checked = true;
-follow.fire('change'); // re-arm + snap to the tail
-api.ingestChunk({ slug: 'hub', text: 'g'.repeat(300) });
-pump(2);
-pane._scrollTop = pane.scrollTop - 40; // bypass the setter: no scroll event yet
-pump(1);
-ok(pendingTimers() === 0, 'tick detects reader drift and stands down');
-pane.fire('scroll');
-ok(checked === false, 'reader scroll-up still unchecks after the drift');
+// 3. Checkbox off: ticks do nothing; appends never move the viewport.
+pane.scrollTop = pane.maxScroll - 50;
+follow.checked = false;
+follow.fire('change');
+ok(api.logsFollow === false, 'manual checkbox off clears the follow state');
+const offTop = pane.scrollTop;
+pump(5);
+ok(pane.scrollTop === offTop, 'checkbox off: ticks do nothing');
+api.ingestChunk({ slug: 'hub', text: 'b'.repeat(300) });
+pump(5);
+ok(pane.scrollTop === offTop, 'checkbox off: appends never move the viewport');
 
-// 13. Backfill catch-up vs the reader: a scroll-up mid-backfill unchecks (and
-//     ends the catch-up); later backfill chunks never snap or scroll.
-follow.checked = true;
-follow.fire('change'); // re-arm + snap to the tail
-api.setLogsFilter('hub'); // fresh stream → catch-up mode again, pane cleared
-ok(api.logsCatchup === true, 'filter change re-arms the backfill catch-up');
-api.ingestChunk({ slug: 'hub', text: 'backfill ' + 'h'.repeat(300) });
-ok(pendingTimers() === 0 && pane.atBottom, 'fresh backfill snaps to the bottom');
-const midTop = pane.maxScroll - 40;
-pane.scrollTop = midTop;
-ok(checked === false && api.logsCatchup === false, 'scroll-up mid-backfill unchecks and ends the catch-up');
-api.ingestChunk({ slug: 'hub', text: 'late ' + 'i'.repeat(300) });
-ok(pendingTimers() === 0 && pane.scrollTop === midTop, 'unchecked: later backfill chunks never snap or scroll');
+// 4. Checkbox on: scrolling resumes from the CURRENT position (no snap to the
+//    tail), and keeps following new content.
 follow.checked = true;
 follow.fire('change');
-ok(checked === true && pane.atBottom, 're-checking the box pins at the tail');
+ok(api.logsFollow === true && checked === true, 'manual re-check restores the follow state');
+ok(pane.scrollTop === offTop, 're-checking does not snap to the bottom');
+pump(1);
+ok(pane.scrollTop > offTop && !pane.atBottom, 'auto-scroll resumes from the current position');
+
+// 5. Reader scroll input holds the timer off briefly so a manual drag is not
+//    fought; once the reader stops, auto-scroll continues from wherever the
+//    pane now sits.
+pane.fire('wheel');
+const holdTop = pane.scrollTop;
+pump(3);
+ok(pane.scrollTop === holdTop, 'reader scroll input holds the timer off briefly');
+await new Promise((r) => setTimeout(r, 300));
+pump(1);
+ok(pane.scrollTop > holdTop, 'after the reader stops, auto-scroll resumes from that position');
+
+// 6. Trim keeps the pane bounded (256 KB) even under a long session.
+api.ingestChunk({ slug: 'hub', text: 't'.repeat(300 * 1024) });
+ok(pane.textContent.length <= 256 * 1024, 'trim keeps the pane bounded');
 
 process.exit(fails ? 1 : 0);
 NODE
@@ -6216,9 +6111,9 @@ grep -q 'event_loop_stall' "$ROOT/control-plane/lib/gc-watch.js" \
 grep -q 'logs_stream_tick_slow' "$ROOT/control-plane/lib/thinking-logs.js" \
   || fail "thinking-logs.js must log slow stream ticks"
 grep -q 'LOGS_STALL_WARN_MS' "$ROOT/control-plane/public/logs.js" \
-  || fail "logs.js must detect client-side main-thread stalls"
-grep -q '20261211-adaptive-scroll' "$ROOT/control-plane/public/logs.html" \
-  || fail "logs.html cache-bust missing for the adaptive-scroll pass"
+  && fail "logs.js still carries the removed client-side stall machinery (2026-12-18 simple-scroll rework)"
+grep -q '20261218-simple-scroll' "$ROOT/control-plane/public/logs.html" \
+  || fail "logs.html cache-bust missing for the simple-scroll pass"
 # Functional: forced GC + a deliberate 2.2 s event-loop block must both be
 # captured end-to-end into a temp hub's structured.log (real logEvent path).
 node --expose-gc - "$ROOT" <<'NODE'
