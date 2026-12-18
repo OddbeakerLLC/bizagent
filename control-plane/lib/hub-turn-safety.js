@@ -24,6 +24,7 @@ const {
 } = require('./conversations');
 const { logEvent, logError, appendLog } = require('./log');
 const { lookupMailConversationId, parseMailFilename } = require('./mail-format');
+const { classifyProviderError, isNonTransientKind } = require('./provider-errors');
 const { routeOutboxes, writeOutboxMessage } = require('./mail');
 const { clearThinking } = require('./thinking');
 const { readJsonState, writeJsonAtomic } = require('./atomic-state');
@@ -32,6 +33,18 @@ const DEFAULT_MAX_BLOB_CHARS = 4000;
 const MIN_BLOB_CHARS = 12;
 const MIN_RESERVED_BODY_CHARS = 1;
 const PENDING_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6h — drop abandoned markers
+
+// Silent auto-retry (operator report 2026-12-18): a hub turn that ends without
+// a user-visible reply is retried quietly by re-arming the same pending mail
+// (clearDispatchState → the dispatcher re-dispatches it on its next tick)
+// instead of posting the raw failure dump into the chat. After
+// MAX_SILENT_RETRIES failed attempts the operator gets ONE short, human-readable
+// fallback message. Genuinely operator-actionable causes (auth, credits,
+// missing model, context overflow) skip the silent retries — retrying those
+// just burns dispatch slots.
+const MAX_SILENT_RETRIES = 2;
+const RETRY_STATE_MAX_AGE_MS = 24 * 60 * 60 * 1000; // prune stale counters
+const RETRY_STATE_MAX_ENTRIES = 50;
 
 function pendingHubTurnsFile(hub) {
   return path.join(appDir(hub), 'pending-hub-turns.json');
@@ -87,6 +100,74 @@ function clearReservedReplyBody(hub, conversationId) {
   } catch (_err) {
     /* ignore */
   }
+}
+
+function hubTurnRetriesFile(hub) {
+  return path.join(appDir(hub), 'hub-turn-retries.json');
+}
+
+function readHubTurnRetries(hub) {
+  const data = readJsonState(hubTurnRetriesFile(hub), null);
+  return data && Array.isArray(data.entries) ? data.entries : [];
+}
+
+function writeHubTurnRetries(hub, entries) {
+  writeJsonAtomic(hubTurnRetriesFile(hub), { entries: entries.slice(-RETRY_STATE_MAX_ENTRIES) });
+}
+
+/**
+ * Count a failed hub turn for the silent-retry ladder. Keyed by conversation;
+ * `startedAt` makes re-entrant calls (shell EXIT + node exit + tick drain) for
+ * the SAME turn idempotent — they return the already-recorded attempt instead
+ * of incrementing again.
+ * @returns {{ attempt: number, repeatedSameTurn: boolean, lastAction: string }}
+ */
+function recordHubTurnFailure(hub, conversationId, startedAt) {
+  const now = Date.now();
+  const entries = readHubTurnRetries(hub).filter((e) => {
+    const age = now - Date.parse(e.lastFailedAt || 0);
+    return Number.isFinite(age) && age <= RETRY_STATE_MAX_AGE_MS;
+  });
+  const existing = entries.find((e) => e.conversationId === conversationId);
+  if (existing && existing.lastStartedAt === startedAt) {
+    return {
+      attempt: Number(existing.attempts) || 1,
+      repeatedSameTurn: true,
+      lastAction: existing.lastAction || '',
+    };
+  }
+  if (existing) {
+    existing.attempts = (Number(existing.attempts) || 0) + 1;
+    existing.lastStartedAt = startedAt || '';
+    existing.lastFailedAt = new Date().toISOString();
+  } else {
+    entries.push({
+      conversationId,
+      attempts: 1,
+      lastStartedAt: startedAt || '',
+      firstFailedAt: new Date().toISOString(),
+      lastFailedAt: new Date().toISOString(),
+      lastAction: '',
+    });
+  }
+  writeHubTurnRetries(hub, entries);
+  const entry = entries.find((e) => e.conversationId === conversationId);
+  return { attempt: Number(entry.attempts) || 1, repeatedSameTurn: false, lastAction: '' };
+}
+
+function markHubTurnRetryAction(hub, conversationId, action) {
+  const entries = readHubTurnRetries(hub);
+  const entry = entries.find((e) => e.conversationId === conversationId);
+  if (!entry) return;
+  entry.lastAction = String(action || '');
+  writeHubTurnRetries(hub, entries);
+}
+
+/** A delivered reply (or an already-handled failure) resets the retry ladder. */
+function clearHubTurnRetry(hub, conversationId) {
+  if (!conversationId) return;
+  const entries = readHubTurnRetries(hub).filter((e) => e.conversationId !== conversationId);
+  writeHubTurnRetries(hub, entries);
 }
 
 function readPendingHubTurns(hub) {
@@ -400,14 +481,51 @@ function stderrSnippet(turn, maxChars = 400) {
   return cleaned.length > maxChars ? cleaned.slice(-maxChars) : cleaned;
 }
 
-function hardFailMessage(turn) {
+/**
+ * Root-cause fix (operator report 2026-12-18): CLI/model errors often go to
+ * STDOUT (the agent log), not stderr — the stderr file regularly holds only
+ * node deprecation warnings, so hard-fail classification found nothing and the
+ * operator got the opaque generic message. When stderr yields nothing, scan the
+ * turn's stdout delta for strongly error-shaped lines only (never free model
+ * narration — a bare number or word in transcript text must not classify).
+ */
+function stdoutErrorSnippet(turn, maxChars = 400) {
+  const delta = readLogDelta(turn && turn.agentLog, (turn && turn.logByteOffset) || 0);
+  if (!delta) return '';
+  const errLines = String(delta)
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !isNoiseLine(l))
+    .filter((l) =>
+      /^(Error\b|Error:|API error|FATAL\b|Traceback|Unhandled\b|Exception\b|\{"error"|\{"message"\s*:\s*"(API error|Error))/i.test(l)
+      || /exit code \d+|exited with code \d+/i.test(l));
+  if (errLines.length === 0) return '';
+  const joined = errLines.slice(-5).join('\n');
+  return joined.length > maxChars ? joined.slice(-maxChars) : joined;
+}
+
+/**
+ * Best-effort cause snippet for a failed hub turn: stderr first (curated),
+ * then error-shaped stdout lines. Empty when neither log captured a cause.
+ */
+function turnErrorSnippet(turn, maxChars = 400) {
+  const err = stderrSnippet(turn, maxChars);
+  if (err) return err;
+  return stdoutErrorSnippet(turn, maxChars);
+}
+
+function hardFailMessage(turn, opts = {}) {
   // Prefer the real underlying failure; avoid opaque meta-errors when we know the cause.
-  const err = turn ? stderrSnippet(turn) : '';
+  const err = turn ? turnErrorSnippet(turn) : '';
   const exitCode = turn && turn.exitCode != null && turn.exitCode !== ''
     ? Number(turn.exitCode)
     : null;
 
   const exitBit = (exitCode != null && exitCode !== 0) ? `CLI exit code: ${exitCode}.` : '';
+  const attempts = Math.max(0, Number(opts.attempt) || 0);
+  const retryBit = attempts > 1
+    ? `Automatic retries (${attempts - 1}) did not recover it.`
+    : '';
 
   if (err && /CLI auth failure|Not signed in|XAI_API_KEY|grok login/i.test(err)) {
     return [
@@ -452,15 +570,33 @@ function hardFailMessage(turn) {
       .join(' ');
   }
 
+  // Provider-caused failures (context overflow, credits, auth, model, network)
+  // must name the real cause — not the generic "no user-visible reply" text.
+  // Clean, not raw dumps: the cause summary goes to chat; raw log lines stay in
+  // logs/ + the failure card detail.
+  const classified = classifyProviderError(err);
+  if (classified) {
+    return [
+      `${classified.title}.`,
+      exitBit,
+      retryBit,
+      classified.summary,
+      `Fix: ${classified.fix}`,
+      'Details: `logs/dispatch-hub.stderr` / `logs/structured.log`.',
+    ].filter(Boolean).join(' ');
+  }
+
+  // Generic fallback (operator report 2026-12-18): short and human-readable —
+  // the raw "no reserved body file…" dump and stderr tail no longer go to chat.
   const parts = [
-    'Hub produced no user-visible reply (no reserved body file and no outbox mail to user).',
+    'The hub could not complete this turn — it ended without producing a reply.',
   ];
   if (exitCode != null && exitCode !== 0) {
     parts.push(`CLI exit code: ${exitCode}.`);
   }
-  if (err) parts.push(err);
-  else parts.push('No actionable stderr captured.');
-  parts.push('Check `logs/dispatch-hub.stderr` and `logs/structured.log` (event hub_turn_completed / hub_daemon_turn_end).');
+  if (retryBit) parts.push(retryBit);
+  parts.push('Fix: use "Retry this turn" to re-dispatch the pending mail.');
+  parts.push('Details: `logs/dispatch-hub.stderr` and `logs/structured.log` (event hub_safety_fail).');
   return parts.join(' ');
 }
 
@@ -496,6 +632,7 @@ function ensureHubUserReply(hub, turn) {
     // Always drop launch-acks on success — otherwise Thinking Preview stays open
     // forever with no hub message to replace the ack.
     supersedeLaunchAcks(hub, conversationId);
+    clearHubTurnRetry(hub, conversationId);
     // Relay (here or prior EXIT hook) may have just written the hub message — push.
     notifyConversationMutated(hub, conversationId);
     return { action: 'ok-existing', conversationId, mutated: true };
@@ -510,6 +647,7 @@ function ensureHubUserReply(hub, turn) {
       clearPendingHubTurn(hub, turn);
       clearReservedReplyBody(hub, conversationId);
       supersedeLaunchAcks(hub, conversationId);
+      clearHubTurnRetry(hub, conversationId);
       notifyConversationMutated(hub, conversationId);
       logEvent(hub, {
         event: 'hub_safety',
@@ -529,6 +667,7 @@ function ensureHubUserReply(hub, turn) {
     clearPendingHubTurn(hub, turn);
     clearReservedReplyBody(hub, conversationId);
     // finalizeViaOutbox → appendMessage(role hub) already strips launch-acks.
+    clearHubTurnRetry(hub, conversationId);
     return result;
   }
   // Idempotent: shell EXIT + Node exit + tick drain may all fire.
@@ -536,6 +675,7 @@ function ensureHubUserReply(hub, turn) {
     clearPendingHubTurn(hub, turn);
     clearReservedReplyBody(hub, conversationId);
     supersedeLaunchAcks(hub, conversationId);
+    clearHubTurnRetry(hub, conversationId);
     notifyConversationMutated(hub, conversationId);
     return { action: 'ok-failed-already', conversationId, mutated: true };
   }
@@ -546,6 +686,7 @@ function ensureHubUserReply(hub, turn) {
       clearPendingHubTurn(hub, turn);
       clearReservedReplyBody(hub, conversationId);
       supersedeLaunchAcks(hub, conversationId);
+      clearHubTurnRetry(hub, conversationId);
       notifyConversationMutated(hub, conversationId);
       return { action: 'ok-existing', conversationId, mutated: true };
     }
@@ -557,17 +698,67 @@ function ensureHubUserReply(hub, turn) {
     clearPendingHubTurn(hub, turn);
     clearReservedReplyBody(hub, conversationId);
     supersedeLaunchAcks(hub, conversationId);
+    clearHubTurnRetry(hub, conversationId);
     notifyConversationMutated(hub, conversationId);
     return { action: 'ok-existing', conversationId, mutated: true };
   }
 
-  // Hard fail: hub didn't write to reserved body file
+  // Hard fail: hub didn't write to reserved body file. Silent auto-retry first
+  // (operator report 2026-12-18): the first MAX_SILENT_RETRIES failures are
+  // log-only — clearDispatchState re-arms the same unarchived mail and the
+  // dispatcher re-dispatches it quietly. Only after the ladder is exhausted (or
+  // for non-transient causes like auth/credits/model/context) does the operator
+  // see ONE short, human-readable fallback message instead of the raw dump.
   supersedeLaunchAcks(hub, conversationId);
+  const errDetail = String(turnErrorSnippet(turn, 300) || '').trim();
+  const classified = classifyProviderError(errDetail);
+  const nonTransient = !!(classified && isNonTransientKind(classified.kind));
+  const failure = recordHubTurnFailure(hub, conversationId, turn.startedAt);
+  if (failure.repeatedSameTurn) {
+    // Idempotency: this turn already took its failure action (retry queued or
+    // fallback posted) — never double-act on EXIT/tick re-entry.
+    clearPendingHubTurn(hub, turn);
+    clearReservedReplyBody(hub, conversationId);
+    return {
+      action: failure.lastAction || 'failed',
+      conversationId,
+      attempt: failure.attempt,
+      idempotent: true,
+      mutated: false,
+    };
+  }
+  if (!nonTransient && failure.attempt <= MAX_SILENT_RETRIES) {
+    clearPendingHubTurn(hub, turn);
+    clearReservedReplyBody(hub, conversationId);
+    // Allow the same unarchived inbox mail to re-dispatch (silent retry).
+    try {
+      const { clearDispatchState } = require('./dispatcher');
+      clearDispatchState(hub, 'hub');
+    } catch (_err) { /* ignore */ }
+    markHubTurnRetryAction(hub, conversationId, 'failed-retry-queued');
+    logEvent(hub, {
+      event: 'hub_safety_fail',
+      conversation_id: conversationId,
+      reason: 'no_reserved_body',
+      retry_queued: true,
+      attempt: failure.attempt,
+      max_silent_retries: MAX_SILENT_RETRIES,
+      exit_code: turn && turn.exitCode != null ? turn.exitCode : null,
+      cause: classified ? classified.kind : 'unclassified',
+    });
+    notifyConversationMutated(hub, conversationId);
+    return {
+      action: 'failed-retry-queued',
+      conversationId,
+      attempt: failure.attempt,
+      mutated: true,
+    };
+  }
   appendMessage(
     hub,
     conversationId,
     'status',
-    hardFailMessage(turn),
+    hardFailMessage(turn, { attempt: failure.attempt }),
     { kind: STATUS_ERROR_KIND },
   );
   clearPendingHubTurn(hub, turn);
@@ -580,26 +771,39 @@ function ensureHubUserReply(hub, turn) {
   logEvent(hub, {
     event: 'hub_safety_fail',
     conversation_id: conversationId,
-    reason: 'no_reserved_body'
+    reason: 'no_reserved_body',
+    final: true,
+    attempt: failure.attempt,
+    cause: classified ? classified.kind : 'unclassified',
   });
   // Actionable failure card (2026-11-21 incident review): the hard-fail chat
   // message already carries the CLI's last stderr lines; also feed the banner
   // so the operator gets a one-click "Retry this turn" even in another chat.
+  // When the stderr names a provider cause (context overflow, credits, auth…),
+  // the card title/fix lead with that cause instead of the generic text.
+  // The card is recorded only on the FINAL attempt — silent retries stay quiet.
   try {
     const { recordRecentError } = require('./dispatcher');
     recordRecentError(hub, {
       ts: Date.now(),
       slug: 'hub',
       kind: 'hub_turn_failed',
-      title: 'Hub turn failed — no reply was produced',
-      summary: `The hub CLI exited without writing a reply${turn && turn.exitCode != null && turn.exitCode !== '' ? ` (exit ${turn.exitCode})` : ''}.`,
-      detail: String(stderrSnippet(turn, 300) || '').trim(),
-      fix: 'Use "Retry this turn" to re-dispatch the pending mail once you have checked logs/dispatch-hub.stderr.',
+      title: classified
+        ? `Hub turn failed — ${classified.title}`
+        : 'Hub turn failed — no reply was produced',
+      summary: classified
+        ? classified.summary
+        : `The hub CLI exited without writing a reply${turn && turn.exitCode != null && turn.exitCode !== '' ? ` (exit ${turn.exitCode})` : ''}${failure.attempt > 1 ? ` after ${failure.attempt - 1} automatic retries` : ''}.`,
+      detail: errDetail,
+      fix: classified
+        ? classified.fix
+        : 'Use "Retry this turn" to re-dispatch the pending mail once you have checked logs/dispatch-hub.stderr.',
       conversationId: conversationId || '',
     });
   } catch (_err) { /* best-effort */ }
+  markHubTurnRetryAction(hub, conversationId, 'failed');
   notifyConversationMutated(hub, conversationId);
-  return { action: 'failed', conversationId, mutated: true };
+  return { action: 'failed', conversationId, attempt: failure.attempt, mutated: true };
 }
 
 /**
@@ -667,6 +871,8 @@ function onHubCliExit(hub, turn) {
 
 module.exports = {
   DEFAULT_MAX_BLOB_CHARS,
+  MAX_SILENT_RETRIES,
+  clearHubTurnRetry,
   clearPendingHubTurn,
   clearReservedReplyBody,
   conversationIdsFromSafetyResults,
@@ -675,6 +881,7 @@ module.exports = {
   extractFinalAssistantBlob,
   hubFailureSince,
   hubReplySince,
+  hubTurnRetriesFile,
   isNoiseLine,
   isProcessNarrationBlock,
   isPushWorthySafetyAction,
@@ -687,11 +894,15 @@ module.exports = {
   pendingRepliesDir,
   prepareReservedReplyBody,
   promoteBlobToOutbox,
+  readHubTurnRetries,
   readLogDelta,
   readPendingHubTurns,
   readReservedReplyBody,
+  recordHubTurnFailure,
   recordPendingHubTurn,
   reservedReplyBodyPath,
   setOnConversationMutated,
+  stdoutErrorSnippet,
+  turnErrorSnippet,
   writePendingHubTurns,
 };

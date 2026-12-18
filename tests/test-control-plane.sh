@@ -1921,11 +1921,15 @@ const {
   drainPendingHubTurns,
   ensureHubUserReply,
   extractFinalAssistantBlob,
+  MAX_SILENT_RETRIES,
   prepareReservedReplyBody,
   recordPendingHubTurn,
+  readHubTurnRetries,
   readPendingHubTurns,
   reservedReplyBodyPath,
   setOnConversationMutated,
+  stdoutErrorSnippet,
+  turnErrorSnippet,
 } = require(`${root}/control-plane/lib/hub-turn-safety`);
 const { getHubConversationId, launchHub, launchHubCold, dispatchPendingAgents } = require(`${root}/control-plane/lib/dispatcher`);
 const { buildHubTurnPrompt, deriveHubRuntimePrompt, recoverPendingConversationIds, pickPendingConversationId } = require(`${root}/control-plane/lib/hub-memory`);
@@ -1973,6 +1977,30 @@ if (narrOnly && /I\'ll check|Reading session|Writing the reply/.test(narrOnly) &
 const authNoise = extractFinalAssistantBlob('Not signed in. To authenticate without a browser, run:\n  grok login --device-code\n');
 if (authNoise) {
   console.error('blob should drop auth noise', authNoise);
+  process.exit(2);
+}
+
+// --- stdout error fallback (2026-12-18 root cause): CLI/model errors often land
+// on stdout while stderr holds only node deprecation warnings — the hard-fail
+// cause snippet must fall back to error-shaped stdout lines. ---
+if (MAX_SILENT_RETRIES !== 2) {
+  console.error('unexpected MAX_SILENT_RETRIES', MAX_SILENT_RETRIES);
+  process.exit(2);
+}
+const stdoutErrLog = path.join(hub, 'logs', 'dispatch-hub-stdouterr.log');
+const stdoutErrStderr = path.join(hub, 'logs', 'dispatch-hub-stdouterr.stderr');
+fs.writeFileSync(stdoutErrLog, 'node internal warnings\nError: connect ECONNREFUSED 127.0.0.1:11434\n');
+fs.writeFileSync(stdoutErrStderr, '(node:1) [DEP0040] DeprecationWarning: punycode\n');
+const soErr = turnErrorSnippet({ agentLog: stdoutErrLog, logByteOffset: 0, agentStderr: stdoutErrStderr, stderrByteOffset: 0 });
+if (!/ECONNREFUSED/.test(soErr)) {
+  console.error('stdout error fallback failed', soErr);
+  process.exit(2);
+}
+// transcript narration must NOT classify as an error cause
+fs.writeFileSync(stdoutErrLog, 'The model replied 429 times in the transcript.\n');
+const soClean = turnErrorSnippet({ agentLog: stdoutErrLog, logByteOffset: 0, agentStderr: stdoutErrStderr, stderrByteOffset: 0 });
+if (soClean) {
+  console.error('stdout fallback must not classify narration', soClean);
   process.exit(2);
 }
 
@@ -2138,8 +2166,9 @@ const noPromote = ensureHubUserReply(hub, {
   agentLog,
   exitCode: 0,
 });
-if (noPromote.action !== 'failed') {
-  console.error('expected hard-fail (no stdout promote in always-warm)', noPromote);
+// Silent auto-retry (2026-12-18): the FIRST failure is log-only — no chat dump.
+if (noPromote.action !== 'failed-retry-queued' || noPromote.attempt !== 1) {
+  console.error('expected failed-retry-queued on first silent failure', noPromote);
   process.exit(12);
 }
 const afterNoPromote = getConversation(hub, conv3.id);
@@ -2151,25 +2180,70 @@ if (afterNoPromote.messages.some((m) => m.role === 'hub' && /finished the CP lau
   console.error('stdout must not be promoted into hub reply', afterNoPromote.messages);
   process.exit(14);
 }
-if (!afterNoPromote.messages.some((m) => m.role === 'status' && m.kind === STATUS_ERROR_KIND)) {
-  console.error('expected status error when reserved body empty', afterNoPromote.messages);
+if (afterNoPromote.messages.some((m) => m.role === 'status' && m.kind === STATUS_ERROR_KIND)) {
+  console.error('silent retry must not post a status error', afterNoPromote.messages);
   process.exit(15);
 }
-// idempotent second call
+// idempotent second call for the SAME turn — no double-count, no message
 const again = ensureHubUserReply(hub, {
   conversationId: conv3.id,
   logByteOffset: offset,
   startedAt,
   agentLog,
 });
-if (again.action !== 'ok-existing' && again.action !== 'ok-failed-already' && again.action !== 'skip') {
-  // pending cleared — must not double-post errors
+if (again.action !== 'failed-retry-queued' || again.idempotent !== true) {
+  console.error('expected idempotent retry-queued re-entry', again);
+  process.exit(15);
 }
-const statusErrCount = afterNoPromote.messages.filter((m) => m.role === 'status' && m.kind === STATUS_ERROR_KIND).length;
-const afterAgain = getConversation(hub, conv3.id);
-const statusErrCount2 = afterAgain.messages.filter((m) => m.role === 'status' && m.kind === STATUS_ERROR_KIND).length;
-if (statusErrCount2 !== statusErrCount) {
-  console.error('double hard-fail post', statusErrCount, statusErrCount2);
+// retry turn #1 fails again (new startedAt) → still silent (attempt 2 of 2)
+const retry1 = ensureHubUserReply(hub, {
+  conversationId: conv3.id,
+  logByteOffset: offset,
+  startedAt: new Date(Date.now() + 1000).toISOString(),
+  agentLog,
+});
+if (retry1.action !== 'failed-retry-queued' || retry1.attempt !== 2) {
+  console.error('expected second silent retry', retry1);
+  process.exit(15);
+}
+// retry turn #2 fails → ladder exhausted → ONE clean human-readable fallback
+const retry2 = ensureHubUserReply(hub, {
+  conversationId: conv3.id,
+  logByteOffset: offset,
+  startedAt: new Date(Date.now() + 2000).toISOString(),
+  agentLog,
+});
+if (retry2.action !== 'failed' || retry2.attempt !== 3) {
+  console.error('expected final fallback after retry ladder', retry2);
+  process.exit(15);
+}
+const afterRetry2 = getConversation(hub, conv3.id);
+const failMsgs = afterRetry2.messages.filter((m) => m.role === 'status' && m.kind === STATUS_ERROR_KIND);
+if (failMsgs.length !== 1) {
+  console.error('fallback must post exactly one status error', failMsgs.length);
+  process.exit(15);
+}
+if (!/could not complete this turn/i.test(failMsgs[0].content) || /no reserved body file/i.test(failMsgs[0].content)) {
+  console.error('fallback must be clean + human-readable, no raw dump', failMsgs[0].content);
+  process.exit(15);
+}
+// a delivered reply clears the retry ladder for the conversation
+const retryBodyPath = prepareReservedReplyBody(hub, conv3.id);
+fs.writeFileSync(retryBodyPath, '**Recovered on retry.**\n');
+const recovered = ensureHubUserReply(hub, {
+  conversationId: conv3.id,
+  logByteOffset: offset,
+  startedAt: new Date(Date.now() + 3000).toISOString(),
+  agentLog,
+  replyBodyFile: retryBodyPath,
+});
+if (recovered.action !== 'reserved-body') {
+  console.error('expected reserved-body recovery', recovered);
+  process.exit(15);
+}
+const retriesAfterRecovery = readHubTurnRetries(hub).filter((e) => e.conversationId === conv3.id);
+if (retriesAfterRecovery.length !== 0) {
+  console.error('success must clear the retry ladder', retriesAfterRecovery);
   process.exit(15);
 }
 

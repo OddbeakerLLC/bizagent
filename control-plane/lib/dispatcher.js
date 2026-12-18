@@ -2198,7 +2198,7 @@ function launchHub(config) {
           !result.ok
           && !result.operator_stop
           && result.action !== 'operator_stop'
-          && (result.action === 'failed' || result.action === 'cli_config_error')
+          && (result.action === 'failed' || result.action === 'failed-retry-queued' || result.action === 'cli_config_error')
         ) {
           try { clearDispatchStateUnlessOperatorStop(hub, 'hub'); } catch (_e) { /* ignore */ }
         }
@@ -2519,6 +2519,7 @@ function launchHubCold(config, ctx) {
     if (
       action !== 'operator_stop'
       && (action === 'failed'
+        || action === 'failed-retry-queued'
         || (code !== 0 && code !== null && action !== 'reserved-body' && action !== 'ok-existing'))
     ) {
       try { clearDispatchStateUnlessOperatorStop(hub, 'hub'); } catch (_e) { /* ignore */ }
