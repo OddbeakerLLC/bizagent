@@ -215,20 +215,23 @@ grep -q "el.scrollTop = el.scrollHeight" "$ROOT/control-plane/public/app.js" \
   && fail "UI still hard-snaps the thinking log on chunks"
 # Logs page follow-tail: the follow checkbox is the single source of truth.
 # Auto-scroll runs only while it is checked; only the user toggles the box
-# (manual scrolling never unchecks/rechecks). ONE fixed 100ms interval timer,
-# started once at bind and never stopped; each tick checks the box and either
-# advances a few pixels or does nothing. Reader input (wheel/touch/pointer)
-# holds the timer off 250ms so a drag is not fought, then scrolling resumes
-# from the current position. Speed tiers by distance-from-end in viewport
-# pages (<1 page 1x = 2 lines/sec, >1 page 2x, >2 pages 3x). Sub-pixel
-# accumulation: the fractional per-tick step is carried in a float
-# accumulator and the ROUNDED TOTAL is applied, so motion is continuous at
-# the exact rate (no 2/2/3 stutter, no rounding drift). Ticks read from a
-# cached-metrics fast path (line height / viewport / distance-to-end
-# refreshed only on pane mutations) — no per-tick reflow. No rAF glide, no
-# native smooth scroll.
+# (manual scrolling never unchecks/rechecks). ONE fixed interval timer at
+# 30 fps (~33.3ms — operator override of the old 100ms rule), started once at
+# bind and never stopped; each tick checks the box and either advances a few
+# pixels or does nothing. Reader input (wheel/touch/pointer) holds the timer
+# off 250ms so a drag is not fought, then scrolling resumes from the current
+# position. Speed tiers by distance-from-end in viewport pages (<1 page 1x =
+# 2 lines/sec, >1 page 2x, >2 pages 3x). Sub-pixel accumulation: the
+# fractional per-tick step is carried in a float accumulator and the ROUNDED
+# TOTAL is applied, so motion is continuous at the exact rate (no 2/2/3
+# stutter, no rounding drift). Ticks read from a cached-metrics fast path
+# (cached pane element, line height / viewport / distance-to-end / precomputed
+# tier steps refreshed only on pane mutations) — no per-tick reflow, no
+# per-tick DOM lookups. No rAF glide, no native smooth scroll.
 grep -q "LOGS_TICK_MS" "$ROOT/control-plane/public/logs.js" \
-  || fail "logs page missing the fixed 100ms tick constant"
+  || fail "logs page missing the fixed tick-rate constant"
+grep -q "1000 / 30" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page tick rate must be 30 fps (1000/30 ms)"
 grep -q "setInterval" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page scroll is not timer-driven"
 grep -q "clearInterval" "$ROOT/control-plane/public/logs.js" \
@@ -243,7 +246,9 @@ grep -q "logsScrollDebt" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page missing the sub-pixel accumulator (operator idea #1)"
 grep -q "logsMetricsDirty" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page missing the cached-metrics tick fast path (no per-tick reflow)"
-grep -q "20261218-subpixel-scroll" "$ROOT/control-plane/public/logs.html" \
+grep -q "logsPaneEl" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page tick must use a cached pane element (no per-tick getElementById)"
+grep -q "20261218-scroll-30fps" "$ROOT/control-plane/public/logs.html" \
   || fail "logs.html missing logs.js cache-bust"
 # Tail-on-select (2026-12-08): selecting a specific file opens the stream WITH
 # the server's historical backfill (last ~32 KB, then live); 'All' stays
@@ -262,9 +267,10 @@ const src = fs.readFileSync(path.join(root, 'control-plane/public/logs.js'), 'ut
 
 // Minimal stub DOM good enough for logs.js: text nodes, a scrollable pane with
 // scrollHeight/scrollTop/clientHeight and listeners. scrollTop writes clamp to
-// [0, maxScroll]. The single 100ms timer is a manual pump the harness drives
+// [0, maxScroll]. The single 30fps timer is a manual pump the harness drives
 // tick by tick (getComputedStyle is absent in the sandbox, so the fallback
-// line height 24 applies deterministically: 1x step = 2*24*100/1000 = 4.8px).
+// line height 24 applies deterministically: 1x step = 2*24*(1000/30)/1000
+// = 1.6px).
 class StubText { constructor(t) { this.textContent = t; this.nodeType = 3; } }
 class StubEl {
   constructor(id) {
@@ -312,7 +318,7 @@ const sandbox = {
   Node: { TEXT_NODE: 3 },
 };
 vm.createContext(sandbox);
-vm.runInContext(src + '\n;globalThis.__api = { get logsFollow() { return logsFollow; }, paneEl, ingestChunk, setLogsFilter, logsScrollTick, logsStepPx, LOGS_TICK_MS };', sandbox);
+vm.runInContext(src + '\n;globalThis.__api = { get logsFollow() { return logsFollow; }, paneEl, ingestChunk, setLogsFilter, logsScrollTick, LOGS_TICK_MS };', sandbox);
 const api = sandbox.__api;
 const pane = els.logsPane;
 const follow = els.logsFollow;
@@ -329,6 +335,7 @@ const pendingTimers = () => intervals.length;
 await Promise.resolve(); await Promise.resolve(); await new Promise((r) => setTimeout(r, 5));
 ok(pendingTimers() === 1, 'boot registers exactly one scroll timer');
 ok(checked === true && api.logsFollow === true, 'boot starts with the follow box checked');
+ok(Math.abs(api.LOGS_TICK_MS - 1000 / 30) < 0.01, 'tick rate is 30 fps (~33.3ms), not the old 100ms');
 ok(/backfill=0/.test(esUrls[esUrls.length - 1]), 'boot (All) opens the live-only stream');
 
 // 1b. Tail-on-select (2026-12-08): a specific file reopens WITH the server
@@ -342,8 +349,9 @@ ok(/filter=all&backfill=0/.test(esUrls[esUrls.length - 1]), "selecting 'All' ret
 ok(pane.textContent === '', "selecting 'All' clears the page before the live stream resumes");
 
 // 2. Speed tiers + sub-pixel accumulation (2026-12-18 spec + operator idea
-//    #1): 1x = 2 lines/sec → step = 2*lineHeight/10 per tick (4.8px at the
-//    24px fallback); >1 page behind → 2x; >2 pages → 3x. The fractional step
+//    #1): 1x = 2 lines/sec → step = 2*lineHeight/30 per tick (1.6px at the
+//    24px fallback at 30fps); >1 page behind → 2x; >2 pages → 3x. The
+//    fractional step
 //    is carried in an accumulator and the ROUNDED TOTAL is applied each tick:
 //    every tick moves whole pixels, the cumulative position tracks the exact
 //    float rate within 1px (no rounding drift), and the whole-pixel move
@@ -6132,8 +6140,8 @@ grep -q 'logs_stream_tick_slow' "$ROOT/control-plane/lib/thinking-logs.js" \
   || fail "thinking-logs.js must log slow stream ticks"
 grep -q 'LOGS_STALL_WARN_MS' "$ROOT/control-plane/public/logs.js" \
   && fail "logs.js still carries the removed client-side stall machinery (2026-12-18 simple-scroll rework)"
-grep -q '20261218-subpixel-scroll' "$ROOT/control-plane/public/logs.html" \
-  || fail "logs.html cache-bust missing for the subpixel-scroll pass"
+grep -q '20261218-scroll-30fps' "$ROOT/control-plane/public/logs.html" \
+  || fail "logs.html cache-bust missing for the 30fps scroll pass"
 # Functional: forced GC + a deliberate 2.2 s event-loop block must both be
 # captured end-to-end into a temp hub's structured.log (real logEvent path).
 node --expose-gc - "$ROOT" <<'NODE'

@@ -11,14 +11,18 @@ let logsFollow = true; // checkbox state — the only control for auto-scroll
 let logsLineHeightPx = 0; // cached measured line height (0 = measure on next use)
 let logsUserScrollUntil = 0; // while set, the reader is mid-scroll — ticks hold off
 let logsScrollDebt = 0; // fractional pixels earned but not yet applied (sub-pixel carry)
-let logsMetrics = null; // cached pane layout { lineHeight, page, remaining } for the tick fast path
+let logsMetrics = null; // cached pane layout { page, remaining, step1, step2, step3 } for the tick fast path
 let logsMetricsDirty = true; // set by anything that mutates pane content or scroll position
+let logsPaneEl = null; // cached pane element — the tick must not getElementById per frame
 let lastSpeaker = '';
 
 // Auto-scroll, rebuilt simple (2026-12-18 operator spec):
-//  - ONE fixed 100 ms interval timer, started once when the page binds and
-//    never started or stopped again. Each tick it checks the checkbox:
+//  - ONE fixed interval timer, started once when the page binds and never
+//    started or stopped again. Each tick it checks the checkbox:
 //    on → advance the pane a few pixels toward the bottom; off → do nothing.
+//    Tick rate is 30 fps (~33.3 ms) per the 2026-12-18 operator follow-up,
+//    which explicitly overrides the earlier one-100ms-timer rule — choppiness
+//    at 10 fps was the complaint; the timer stays single and never stopped.
 //  - The checkbox is toggled only by the user. Manual scrolling never
 //    unchecks or rechecks it. While the reader is actively scrolling (wheel,
 //    touch, scrollbar drag) the timer holds off for a short beat so the drag
@@ -26,7 +30,7 @@ let lastSpeaker = '';
 //    sits (scroll from there if the box is on, stay put if off).
 //  - Speed tiers by distance from the end, in pages of visible height:
 //    < 1 page → 1x, > 1 page → 2x, > 2 pages → 3x. 1x = 2 lines/sec, so
-//    pixels-per-tick = (2 × lineHeight) / 10 ticks-per-second; the 2x/3x
+//    pixels-per-tick = (2 × lineHeight) / 30 ticks-per-second; the 2x/3x
 //    multipliers change only the pixels per tick, never the timer. The step
 //    is clamped to the remaining distance so it never overshoots the bottom.
 //  - Sub-pixel accumulation (2026-12-18 operator idea #1): the per-tick step
@@ -35,12 +39,14 @@ let lastSpeaker = '';
 //    motion is continuous at the exact configured rate instead of stuttering
 //    on a floor/ceil pattern (2/2/3…) or drifting slow under constant
 //    rounding. scrollTop is always moved in whole pixels.
-//  - Ticks never force layout: line height, viewport height and the
-//    distance-to-end are cached and refreshed only when something mutates the
-//    pane (append, trim, clear, resize, reader scroll) — the steady-state
-//    tick works purely from the cache and decrements the cached distance by
-//    the pixels it just moved.
-const LOGS_TICK_MS = 100;
+//  - Ticks never force layout and do as little as possible: the pane element,
+//    line height, viewport height, distance-to-end and the three precomputed
+//    tier steps are all cached and refreshed only when something mutates the
+//    pane (append, trim, clear, resize, reader scroll) — a steady-state tick
+//    is two comparisons to pick a precomputed step, float add, round, one
+//    scrollTop write, one cached-distance decrement. No DOM lookups, no
+//    layout reads, no multiplication in the hot path.
+const LOGS_TICK_MS = 1000 / 30; // 30 fps — operator override of the old 100 ms rule
 const LOGS_LINES_PER_SEC = 2; // 1x speed: two lines of travel per second
 const LOGS_SCROLL_FALLBACK_LINE = 24; // px, if line-height can't be measured
 const LOGS_USER_SCROLL_QUIET_MS = 250; // hold-off after reader scroll input
@@ -88,12 +94,14 @@ function logsLineHeight(el) {
 }
 
 // One layout read per mutating event (append/trim/clear/resize/reader scroll),
-// never per tick: the tick fast path works purely from this cache.
+// never per tick: the tick fast path works purely from this cache. The three
+// tier steps are precomputed here too, so the tick only compares and picks.
 function logsMeasure(pane) {
   const lineHeight = logsLineHeight(pane);
   const page = pane.clientHeight; // one page = the visible viewport height
   const max = Math.max(0, pane.scrollHeight - page);
-  logsMetrics = { lineHeight, page, remaining: max - pane.scrollTop };
+  const base = (LOGS_LINES_PER_SEC * lineHeight * LOGS_TICK_MS) / 1000;
+  logsMetrics = { page, remaining: max - pane.scrollTop, step1: base, step2: base * 2, step3: base * 3 };
   logsMetricsDirty = false;
 }
 
@@ -101,30 +109,21 @@ function logsInvalidateMetrics() {
   logsMetricsDirty = true;
 }
 
-// Pixels to advance this tick: 1x = LOGS_LINES_PER_SEC lines per second →
-// lines/sec × px/line × tick-seconds; the backlog tier multiplies from there.
-// Takes the cached metrics — it must not touch layout.
-function logsStepPx(m) {
-  const base = (LOGS_LINES_PER_SEC * m.lineHeight * LOGS_TICK_MS) / 1000;
-  let mult = 1;
-  if (m.remaining > 2 * m.page) mult = 3;
-  else if (m.remaining > m.page) mult = 2;
-  return base * mult;
-}
-
 function logsScrollTick() {
-  const pane = paneEl();
-  if (!pane || !logsFollow) return;
+  if (!logsFollow) return; // checkbox off — nothing to do, zero work
   if (Date.now() < logsUserScrollUntil) return; // reader mid-scroll — don't fight the drag
+  const pane = logsPaneEl; // cached at bind — no per-tick DOM lookup
+  if (!pane) return;
   if (logsMetricsDirty || !logsMetrics) logsMeasure(pane);
   const m = logsMetrics;
   if (m.remaining <= 0) {
     logsScrollDebt = 0; // at the bottom — no debt may carry into a later backlog
     return;
   }
-  // Sub-pixel carry: earn the fractional step, apply the rounded total, keep
-  // the remainder. Whole-pixel writes only, exact average rate over time.
-  logsScrollDebt += logsStepPx(m);
+  // Sub-pixel carry: earn the fractional step (picked from the precomputed
+  // tiers by two comparisons), apply the ROUNDED TOTAL, keep the remainder.
+  // Whole-pixel writes only, exact average rate over time.
+  logsScrollDebt += m.remaining > 2 * m.page ? m.step3 : m.remaining > m.page ? m.step2 : m.step1;
   let move = Math.round(logsScrollDebt);
   if (move < 1) return; // sub-pixel debt not yet a whole pixel — carry it
   if (move > m.remaining) {
@@ -327,6 +326,7 @@ function bindLogsPage() {
     });
   }
   const pane = paneEl();
+  logsPaneEl = pane; // cache for the tick fast path — the pane never moves in the DOM
   if (pane) {
     // Reader scroll input (wheel, touch, scrollbar drag): hold the timer off
     // for a short beat so the manual reposition is not fought mid-drag.
@@ -357,8 +357,8 @@ function bindLogsPage() {
     });
   }
   window.addEventListener('beforeunload', closeLogsStream);
-  // The one timer: fixed 100 ms, runs for the life of the page, never
-  // started or stopped. It checks the checkbox itself on every tick.
+  // The one timer: fixed 30 fps (~33.3 ms), runs for the life of the page,
+  // never started or stopped. It checks the checkbox itself on every tick.
   setInterval(logsScrollTick, LOGS_TICK_MS);
   openLogsStream();
 }
