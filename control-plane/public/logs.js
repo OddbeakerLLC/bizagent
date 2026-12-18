@@ -10,6 +10,9 @@ let logsAgents = [];
 let logsFollow = true; // checkbox state — the only control for auto-scroll
 let logsLineHeightPx = 0; // cached measured line height (0 = measure on next use)
 let logsUserScrollUntil = 0; // while set, the reader is mid-scroll — ticks hold off
+let logsScrollDebt = 0; // fractional pixels earned but not yet applied (sub-pixel carry)
+let logsMetrics = null; // cached pane layout { lineHeight, page, remaining } for the tick fast path
+let logsMetricsDirty = true; // set by anything that mutates pane content or scroll position
 let lastSpeaker = '';
 
 // Auto-scroll, rebuilt simple (2026-12-18 operator spec):
@@ -26,6 +29,17 @@ let lastSpeaker = '';
 //    pixels-per-tick = (2 × lineHeight) / 10 ticks-per-second; the 2x/3x
 //    multipliers change only the pixels per tick, never the timer. The step
 //    is clamped to the remaining distance so it never overshoots the bottom.
+//  - Sub-pixel accumulation (2026-12-18 operator idea #1): the per-tick step
+//    is fractional (e.g. 2.4px at 1x). Each tick adds its step to a float
+//    accumulator and scrolls by the ROUNDED TOTAL, carrying the remainder —
+//    motion is continuous at the exact configured rate instead of stuttering
+//    on a floor/ceil pattern (2/2/3…) or drifting slow under constant
+//    rounding. scrollTop is always moved in whole pixels.
+//  - Ticks never force layout: line height, viewport height and the
+//    distance-to-end are cached and refreshed only when something mutates the
+//    pane (append, trim, clear, resize, reader scroll) — the steady-state
+//    tick works purely from the cache and decrements the cached distance by
+//    the pixels it just moved.
 const LOGS_TICK_MS = 100;
 const LOGS_LINES_PER_SEC = 2; // 1x speed: two lines of travel per second
 const LOGS_SCROLL_FALLBACK_LINE = 24; // px, if line-height can't be measured
@@ -73,15 +87,28 @@ function logsLineHeight(el) {
   return logsLineHeightPx;
 }
 
+// One layout read per mutating event (append/trim/clear/resize/reader scroll),
+// never per tick: the tick fast path works purely from this cache.
+function logsMeasure(pane) {
+  const lineHeight = logsLineHeight(pane);
+  const page = pane.clientHeight; // one page = the visible viewport height
+  const max = Math.max(0, pane.scrollHeight - page);
+  logsMetrics = { lineHeight, page, remaining: max - pane.scrollTop };
+  logsMetricsDirty = false;
+}
+
+function logsInvalidateMetrics() {
+  logsMetricsDirty = true;
+}
+
 // Pixels to advance this tick: 1x = LOGS_LINES_PER_SEC lines per second →
 // lines/sec × px/line × tick-seconds; the backlog tier multiplies from there.
-function logsStepPx(el) {
-  const base = (LOGS_LINES_PER_SEC * logsLineHeight(el) * LOGS_TICK_MS) / 1000;
-  const page = el.clientHeight; // one page = the visible viewport height
-  const remaining = el.scrollHeight - el.scrollTop - page;
+// Takes the cached metrics — it must not touch layout.
+function logsStepPx(m) {
+  const base = (LOGS_LINES_PER_SEC * m.lineHeight * LOGS_TICK_MS) / 1000;
   let mult = 1;
-  if (remaining > 2 * page) mult = 3;
-  else if (remaining > page) mult = 2;
+  if (m.remaining > 2 * m.page) mult = 3;
+  else if (m.remaining > m.page) mult = 2;
   return base * mult;
 }
 
@@ -89,10 +116,25 @@ function logsScrollTick() {
   const pane = paneEl();
   if (!pane || !logsFollow) return;
   if (Date.now() < logsUserScrollUntil) return; // reader mid-scroll — don't fight the drag
-  const max = Math.max(0, pane.scrollHeight - pane.clientHeight);
-  const remaining = max - pane.scrollTop;
-  if (remaining <= 0) return;
-  pane.scrollTop = Math.min(max, pane.scrollTop + logsStepPx(pane));
+  if (logsMetricsDirty || !logsMetrics) logsMeasure(pane);
+  const m = logsMetrics;
+  if (m.remaining <= 0) {
+    logsScrollDebt = 0; // at the bottom — no debt may carry into a later backlog
+    return;
+  }
+  // Sub-pixel carry: earn the fractional step, apply the rounded total, keep
+  // the remainder. Whole-pixel writes only, exact average rate over time.
+  logsScrollDebt += logsStepPx(m);
+  let move = Math.round(logsScrollDebt);
+  if (move < 1) return; // sub-pixel debt not yet a whole pixel — carry it
+  if (move > m.remaining) {
+    move = m.remaining;
+    logsScrollDebt = 0;
+  } else {
+    logsScrollDebt -= move;
+  }
+  pane.scrollTop = pane.scrollTop + move;
+  m.remaining -= move;
 }
 
 const MAX_PANE_CHARS = 256 * 1024;
@@ -120,6 +162,7 @@ function trimPane() {
   // explicitly so the next tick measures from a sane position.
   const max = Math.max(0, pane.scrollHeight - pane.clientHeight);
   if (pane.scrollTop > max) pane.scrollTop = max;
+  logsInvalidateMetrics();
 }
 
 function appendText(text) {
@@ -235,6 +278,7 @@ function openLogsStream() {
   if (pane) {
     pane.textContent = '';
     pane.scrollTop = 0;
+    logsInvalidateMetrics();
   }
   // Tail-on-select (2026-12-08): a specific file opens WITH the server's
   // historical backfill — the last ~32 KB (INITIAL_BYTES) arrive on the first
@@ -288,6 +332,7 @@ function bindLogsPage() {
     // for a short beat so the manual reposition is not fought mid-drag.
     const markUserScroll = () => {
       logsUserScrollUntil = Date.now() + LOGS_USER_SCROLL_QUIET_MS;
+      logsInvalidateMetrics(); // the reader moved the pane — re-measure before the next tick
     };
     pane.addEventListener('wheel', markUserScroll, { passive: true });
     pane.addEventListener('touchstart', markUserScroll, { passive: true });
@@ -297,6 +342,7 @@ function bindLogsPage() {
     // Font size / zoom may have changed the line height and the viewport —
     // re-measure on the next tick so speed tiers follow the new metrics.
     logsLineHeightPx = 0;
+    logsInvalidateMetrics();
   });
   const clearBtn = document.getElementById('logsClear');
   if (clearBtn) {
@@ -306,6 +352,7 @@ function bindLogsPage() {
         el.textContent = '';
         el.scrollTop = 0;
       }
+      logsInvalidateMetrics();
       lastSpeaker = '';
     });
   }

@@ -214,13 +214,18 @@ grep -q "bindThinkingScrollWatchers" "$ROOT/control-plane/public/app.js" \
 grep -q "el.scrollTop = el.scrollHeight" "$ROOT/control-plane/public/app.js" \
   && fail "UI still hard-snaps the thinking log on chunks"
 # Logs page follow-tail: the follow checkbox is the single source of truth.
-# Auto-scroll runs only while it is checked; a reader scroll-up unchecks it
-# and scrolling all the way back to the bottom re-checks it (auto-scroll's own
-# writes are recognized and never toggle anything). The initial backfill snaps
-# straight to the bottom (no catch-up trickle); while checked, a pixel-step
-# timer advances the pane 1 px every 350/lineHeight ms (line height measured
-# from the rendered log), stepping 2 px per tick while the backlog exceeds one
-# page and back to 1 px below one page (interval unchanged). No rAF glide, no
+# Auto-scroll runs only while it is checked; only the user toggles the box
+# (manual scrolling never unchecks/rechecks). ONE fixed 100ms interval timer,
+# started once at bind and never stopped; each tick checks the box and either
+# advances a few pixels or does nothing. Reader input (wheel/touch/pointer)
+# holds the timer off 250ms so a drag is not fought, then scrolling resumes
+# from the current position. Speed tiers by distance-from-end in viewport
+# pages (<1 page 1x = 2 lines/sec, >1 page 2x, >2 pages 3x). Sub-pixel
+# accumulation: the fractional per-tick step is carried in a float
+# accumulator and the ROUNDED TOTAL is applied, so motion is continuous at
+# the exact rate (no 2/2/3 stutter, no rounding drift). Ticks read from a
+# cached-metrics fast path (line height / viewport / distance-to-end
+# refreshed only on pane mutations) — no per-tick reflow. No rAF glide, no
 # native smooth scroll.
 grep -q "LOGS_TICK_MS" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page missing the fixed 100ms tick constant"
@@ -234,7 +239,11 @@ grep -q "behavior: 'smooth'" "$ROOT/control-plane/public/logs.js" \
   && fail "logs page still uses native smooth scroll"
 grep -q "logsUserScrollUntil" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page missing the reader-scroll hold-off"
-grep -q "20261218-simple-scroll" "$ROOT/control-plane/public/logs.html" \
+grep -q "logsScrollDebt" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page missing the sub-pixel accumulator (operator idea #1)"
+grep -q "logsMetricsDirty" "$ROOT/control-plane/public/logs.js" \
+  || fail "logs page missing the cached-metrics tick fast path (no per-tick reflow)"
+grep -q "20261218-subpixel-scroll" "$ROOT/control-plane/public/logs.html" \
   || fail "logs.html missing logs.js cache-bust"
 # Tail-on-select (2026-12-08): selecting a specific file opens the stream WITH
 # the server's historical backfill (last ~32 KB, then live); 'All' stays
@@ -332,26 +341,37 @@ api.setLogsFilter('all');
 ok(/filter=all&backfill=0/.test(esUrls[esUrls.length - 1]), "selecting 'All' returns to the live-only stream");
 ok(pane.textContent === '', "selecting 'All' clears the page before the live stream resumes");
 
-// 2. Speed tiers (2026-12-18 spec): 1x = 2 lines/sec → step = 2*lineHeight/10
-//    per tick (4.8px at the 24px fallback); >1 page behind → 2x; >2 pages →
-//    3x. Drive the timer through a large backlog and verify every tick's step
-//    matches the tier for the remaining distance, and that all three tiers
-//    actually occur on the way down.
+// 2. Speed tiers + sub-pixel accumulation (2026-12-18 spec + operator idea
+//    #1): 1x = 2 lines/sec → step = 2*lineHeight/10 per tick (4.8px at the
+//    24px fallback); >1 page behind → 2x; >2 pages → 3x. The fractional step
+//    is carried in an accumulator and the ROUNDED TOTAL is applied each tick:
+//    every tick moves whole pixels, the cumulative position tracks the exact
+//    float rate within 1px (no rounding drift), and the whole-pixel move
+//    sizes actually vary within a tier (continuous motion, no 2/2/3-style
+//    constant stutter).
 const base = (2 * 24 * api.LOGS_TICK_MS) / 1000;
 api.ingestChunk({ slug: 'hub', text: 'a'.repeat(1000) });
 const seen = new Set();
+const movesByTier = { 1: new Set(), 2: new Set(), 3: new Set() };
 let prev = pane.scrollTop;
+let expected = prev;
+let maxErr = 0;
 for (let i = 0; i < 500 && prev < pane.maxScroll; i++) {
   const remaining = pane.maxScroll - prev;
-  const want = base * (remaining > 2 * pane.clientHeight ? 3 : remaining > pane.clientHeight ? 2 : 1);
-  seen.add(want);
+  const mult = remaining > 2 * pane.clientHeight ? 3 : remaining > pane.clientHeight ? 2 : 1;
+  seen.add(base * mult);
   pump(1);
   const nowTop = pane.scrollTop;
-  ok(Math.abs(nowTop - Math.min(pane.maxScroll, prev + want)) < 1e-9,
-    `tick advances by the tier step (remaining ${remaining.toFixed(1)}, moved ${(nowTop - prev).toFixed(1)}, want ${want.toFixed(1)})`);
+  const moved = nowTop - prev;
+  ok(Number.isInteger(moved), `tick moves whole pixels (moved ${moved})`);
+  expected = Math.min(pane.maxScroll, expected + base * mult);
+  maxErr = Math.max(maxErr, Math.abs(nowTop - expected));
+  movesByTier[mult].add(moved);
   prev = nowTop;
 }
+ok(maxErr <= 1, `sub-pixel carry tracks the exact float rate (max cumulative error ${maxErr.toFixed(3)}px)`);
 ok(seen.has(base * 3) && seen.has(base * 2) && seen.has(base), 'all three speed tiers observed (1x/2x/3x)');
+ok(movesByTier[1].size > 1, `1x whole-pixel steps vary with the fractional carry (sizes: ${[...movesByTier[1]].sort().join(',')})`);
 ok(pane.atBottom, 'timer settles at the bottom');
 ok(pendingTimers() === 1, 'the timer is still running after settling (never stopped)');
 pump(10);
@@ -6112,8 +6132,8 @@ grep -q 'logs_stream_tick_slow' "$ROOT/control-plane/lib/thinking-logs.js" \
   || fail "thinking-logs.js must log slow stream ticks"
 grep -q 'LOGS_STALL_WARN_MS' "$ROOT/control-plane/public/logs.js" \
   && fail "logs.js still carries the removed client-side stall machinery (2026-12-18 simple-scroll rework)"
-grep -q '20261218-simple-scroll' "$ROOT/control-plane/public/logs.html" \
-  || fail "logs.html cache-bust missing for the simple-scroll pass"
+grep -q '20261218-subpixel-scroll' "$ROOT/control-plane/public/logs.html" \
+  || fail "logs.html cache-bust missing for the subpixel-scroll pass"
 # Functional: forced GC + a deliberate 2.2 s event-loop block must both be
 # captured end-to-end into a temp hub's structured.log (real logEvent path).
 node --expose-gc - "$ROOT" <<'NODE'
