@@ -10,8 +10,12 @@
  *   → { "type": "ping" }
  *   ← { "ok": true, "type": "pong", "pid": N }
  *
- *   → { "type": "turn", "requestId": "..." }
+ *   → { "type": "turn", "requestId": "...", "conversationId": "..." }
  *   ← { "ok": true|false, "type": "turn_result", ... }
+ *
+ * `conversationId` is optional: when given (silent-retry drain, 2026-12-18),
+ * the turn runs for that conversation even though its inbox mail is already
+ * archived; when omitted the daemon derives it from the newest hub inbox mail.
  *
  *   → { "type": "cancel", "requestId": "..." }
  *   ← { "ok": true, "type": "cancel_result", cancelled: bool, busy: bool }
@@ -125,7 +129,7 @@ function logByteOffset(file) {
   }
 }
 
-function runTurn() {
+function runTurn(requestedConversationId) {
   return new Promise((resolve) => {
     const start = Date.now();
     const envInfo = loadHubEnv(HUB);
@@ -135,7 +139,12 @@ function runTurn() {
 
     ensureHubRuntimePrompt(HUB);
     const runtimeCwd = ensureHubRuntimeCwd(HUB);
-    const conversationId = getRecentHubInboxMessage(HUB);
+    // Silent-retry drain (2026-12-18): the CP may request a turn for a specific
+    // conversation whose inbox mail is already archived (queued silent-stop
+    // retry) — the inbox-derived id would be empty / wrong there.
+    const conversationId = (typeof requestedConversationId === 'string'
+      && /^[A-Za-z0-9_-]+$/.test(requestedConversationId)
+      && requestedConversationId) || getRecentHubInboxMessage(HUB);
     const startedAt = nowIso();
     const agentLog = path.join(HUB, 'logs', 'dispatch-hub.log');
     const agentStderr = path.join(HUB, 'logs', 'dispatch-hub.stderr');
@@ -386,7 +395,7 @@ function handleLine(line, socket) {
       return;
     }
     busy = true;
-    runTurn()
+    runTurn(typeof msg.conversationId === 'string' ? msg.conversationId : undefined)
       .then((result) => {
         socket.write(`${JSON.stringify({
           type: 'turn_result',

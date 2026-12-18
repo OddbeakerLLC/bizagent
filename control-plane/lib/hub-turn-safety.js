@@ -163,6 +163,33 @@ function markHubTurnRetryAction(hub, conversationId, action) {
   writeHubTurnRetries(hub, entries);
 }
 
+/**
+ * Oldest conversation with a queued silent-stop retry (lastAction
+ * 'failed-retry-queued'), or '' when none is waiting. Read-only — the caller
+ * marks the entry consumed only after it actually launches the retry turn.
+ */
+function peekHubTurnRetry(hub) {
+  const entry = readHubTurnRetries(hub).find(
+    (e) => e && e.conversationId && (e.lastAction || '') === 'failed-retry-queued',
+  );
+  return entry ? entry.conversationId : '';
+}
+
+/**
+ * Mark a queued silent-stop retry as dispatched by the tick drain so it fires
+ * exactly once per queued attempt. The next failed attempt re-queues the entry
+ * (markHubTurnRetryAction 'failed-retry-queued'); a delivered reply clears it.
+ */
+function markHubTurnRetryDispatched(hub, conversationId) {
+  if (!conversationId) return;
+  const entries = readHubTurnRetries(hub);
+  const entry = entries.find((e) => e.conversationId === conversationId);
+  if (!entry) return;
+  entry.lastAction = 'retry-dispatched';
+  entry.retryDispatchedAt = new Date().toISOString();
+  writeHubTurnRetries(hub, entries);
+}
+
 /** A delivered reply (or an already-handled failure) resets the retry ladder. */
 function clearHubTurnRetry(hub, conversationId) {
   if (!conversationId) return;
@@ -886,12 +913,14 @@ module.exports = {
   isProcessNarrationBlock,
   isPushWorthySafetyAction,
   LAUNCH_ACK_KIND,
+  markHubTurnRetryDispatched,
   MIN_BLOB_CHARS,
   MIN_RESERVED_BODY_CHARS,
   notifyConversationMutated,
   onHubCliExit,
   pendingHubTurnsFile,
   pendingRepliesDir,
+  peekHubTurnRetry,
   prepareReservedReplyBody,
   promoteBlobToOutbox,
   readHubTurnRetries,

@@ -2247,6 +2247,74 @@ if (retriesAfterRecovery.length !== 0) {
   process.exit(15);
 }
 
+// --- silent-retry drain on tick (2026-12-18 framework bug): a queued retry
+// must fire on its own schedule — the agent often archives its inbox mail
+// before it dies, so marker re-arming alone leaves the retry stranded until
+// the operator's next message piggybacks a dispatch. ---
+for (const name of fs.readdirSync(path.join(hub, 'inbox'))) {
+  if (name.endsWith('.md')) fs.unlinkSync(path.join(hub, 'inbox', name));
+}
+const convDrain = createConversation(hub, 'RetryDrain');
+postLaunchAck(hub, convDrain.id);
+const drainLog = path.join(hub, 'logs', 'dispatch-hub-drain.log');
+fs.writeFileSync(drainLog, 'Loading session…\n');
+prepareReservedReplyBody(hub, convDrain.id);
+const drainFail = ensureHubUserReply(hub, {
+  conversationId: convDrain.id,
+  logByteOffset: 0,
+  startedAt: new Date().toISOString(),
+  agentLog: drainLog,
+  exitCode: 0,
+});
+if (drainFail.action !== 'failed-retry-queued' || drainFail.attempt !== 1) {
+  console.error('expected queued retry for the drain test', drainFail);
+  process.exit(60);
+}
+// dryRun launch: the drain is observable end-to-end without spawning a real
+// CLI — launchHub posts the ack + builds the turn prompt and returns.
+const drainCfg = { hub, registry: { products: [] }, hubSlots: 1, agentSlots: 1, lockLeaseSecs: 60, dryRun: true };
+const structuredBeforeDrain = fs.readFileSync(path.join(hub, 'logs', 'structured.log'), 'utf8');
+const { dispatchPendingAgents: dispatchDrain } = require(path.join(root, 'control-plane', 'lib', 'dispatcher'));
+const drained = dispatchDrain(drainCfg);
+if (!drained || drained.launched !== 1) {
+  console.error('queued retry must drain on the tick with zero pending mail', drained, {
+    inbox: fs.readdirSync(path.join(hub, 'inbox')),
+    retries: readHubTurnRetries(hub),
+  });
+  process.exit(61);
+}
+const drainEntry = readHubTurnRetries(hub).find((e) => e.conversationId === convDrain.id);
+if (!drainEntry || drainEntry.lastAction !== 'retry-dispatched') {
+  console.error('drained retry must be marked dispatched exactly once', drainEntry);
+  process.exit(62);
+}
+const structuredAfterDrain = fs.readFileSync(path.join(hub, 'logs', 'structured.log'), 'utf8');
+if (structuredAfterDrain.length <= structuredBeforeDrain.length
+  || !structuredAfterDrain.slice(structuredBeforeDrain.length).includes('"event":"hub_retry_drained"')) {
+  console.error('drain must log hub_retry_drained for the queued conversation');
+  process.exit(63);
+}
+// Once consumed, the next tick must NOT re-fire the same retry.
+const drained2 = dispatchDrain(drainCfg);
+if (!drained2 || drained2.launched !== 0) {
+  console.error('consumed retry must not re-fire on the next tick', drained2);
+  process.exit(64);
+}
+// Wiring: the drain must reach the warm daemon with the forced conversation id
+// (the daemon otherwise re-derives the conversation from hub inbox mail).
+const daemonSrc = fs.readFileSync(path.join(root, 'scripts', 'hub-daemon.js'), 'utf8');
+if (!/runTurn\(typeof msg\.conversationId/.test(daemonSrc)) {
+  console.error('hub-daemon must accept a requested conversationId for retry turns');
+  process.exit(65);
+}
+const dispatcherSrcDrain = fs.readFileSync(path.join(root, 'control-plane', 'lib', 'dispatcher.js'), 'utf8');
+if (!/conversationId: opts\.conversationId \|\| undefined/.test(dispatcherSrcDrain)
+  || !/peekHubTurnRetry/.test(dispatcherSrcDrain)
+  || !/markHubTurnRetryDispatched/.test(dispatcherSrcDrain)) {
+  console.error('dispatcher retry-drain wiring missing');
+  process.exit(65);
+}
+
 // --- safety net: hard fail when no outbox and no blob ---
 const conv4 = createConversation(hub, 'Fail');
 postLaunchAck(hub, conv4.id);

@@ -33,9 +33,12 @@ const {
   writeFileUnique,
 } = require('./conversations');
 const {
+  clearHubTurnRetry,
   drainPendingHubTurns,
+  markHubTurnRetryDispatched,
   notifyConversationMutated,
   onHubCliExit,
+  peekHubTurnRetry,
   prepareReservedReplyBody,
   readPendingHubTurns,
   recordPendingHubTurn,
@@ -122,6 +125,10 @@ function requestWarmHubTurn(hub, opts = {}) {
     {
       type: 'turn',
       requestId: `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+      // Silent-retry drain (2026-12-18): the queued retry's conversation has no
+      // pending inbox mail left for the daemon to re-derive — pass the
+      // conversation explicitly so the warm turn answers the right chat.
+      conversationId: opts.conversationId || undefined,
     },
     { connectTimeoutMs: connectMs, turnTimeoutMs: turnMs },
   ).then((msg) => {
@@ -2121,7 +2128,7 @@ function ensureHubDaemon(config, io = {}) {
   }
 }
 
-function launchHub(config) {
+function launchHub(config, opts = {}) {
   const { hub, dryRun, hubModel, hubCliName, _cliJson } = config;
   const cliJson = _cliJson || {};
   const lock = lockDir(hub, 'hub');
@@ -2133,8 +2140,10 @@ function launchHub(config) {
   ensureHubRuntimePrompt(hub);
   const runtimeCwd = ensureHubRuntimeCwd(hub);
 
-  // ALWAYS-WARM: conversation_id is guaranteed — never null
-  const conversationId = getHubConversationId(hub);
+  // ALWAYS-WARM: conversation_id is guaranteed — never null.
+  // Silent-retry drain (2026-12-18): opts.conversationId forces the queued
+  // retry's conversation (its inbox mail may already be archived).
+  const conversationId = (opts && opts.conversationId) || getHubConversationId(hub);
   const startedAt = nowIso();
   const logOffset = logByteOffset(agentLog);
   const stderrOffset = logByteOffset(agentStderr);
@@ -2171,6 +2180,7 @@ function launchHub(config) {
     requestWarmHubTurn(hub, {
       connectTimeoutMs: hubTune.warm_connect_timeout_ms || 500,
       turnTimeoutMs: hubTune.warm_turn_timeout_ms || 600000,
+      conversationId,
     }).then((result) => {
       // Only fall back to cold spawn when the daemon is unreachable / timed out.
       // If the daemon ran the turn (success or failure), do not double-launch.
@@ -2655,6 +2665,70 @@ function dispatchPendingAgents(config) {
         }
       } else {
         skippedLocked += 1;
+      }
+    }
+  }
+
+  // Silent-retry drain (2026-12-18 framework bug): a hub turn that silently
+  // stopped queues a retry in hub-turn-retries.json and re-arms the SAME
+  // unarchived inbox mail — but the agent often archives its mail before it
+  // dies, leaving the queued retry with nothing to re-dispatch (observed live:
+  // the retry only fired when the operator's next message piggybacked a
+  // dispatch). Drain queued retries on the tick itself: launch a fresh turn
+  // for the recorded conversation, independent of any new mail. Same gates as
+  // a mail dispatch (repeat hold, cooldowns, queue hold, preflight, spacing,
+  // slots, lock); pending hub mail always wins the hub slot first. The ladder
+  // stays bounded: each failed retry re-queues while attempt ≤
+  // MAX_SILENT_RETRIES, and the exhausted ladder posts the operator fallback
+  // and marks the entry 'failed', so the drain stops on its own.
+  if (hubNew.length === 0 && hubRunning < hubSlots && !serialBusy()) {
+    const retryConv = peekHubTurnRetry(config.hub);
+    if (retryConv && !getConversation(config.hub, retryConv)) {
+      // Conversation deleted since the failure — drop the stale retry so it
+      // cannot head-of-line-block other queued conversations.
+      clearHubTurnRetry(config.hub, retryConv);
+      logEvent(config.hub, { event: 'hub_retry_dropped', conversation_id: retryConv, reason: 'conversation_missing' });
+    } else if (retryConv && !wasOperatorStopped(config.hub, 'hub')) {
+      const hubProvider = agentProvider(config.registry, 'hub');
+      const hubRepeat = readRepeatLoopState(config.hub, 'hub');
+      if (hubRepeat && hubRepeat.held) {
+        skippedRepeat += 1;
+      } else if (fleetCooldownSecs > 0 || rateLimitCooldownRemaining(config.hub, hubProvider) > 0) {
+        skippedCooldown += 1;
+      } else {
+        const hubQueue = queueGate(hubProvider);
+        if (!hubQueue.open) {
+          skippedQueue += 1;
+          if (hubQueue.held) noteQueueHoldSkip(config.hub, hubProvider);
+        } else if (preflight.preflightGate(config.hub, hubProvider, config.hubModel || '').block) {
+          skippedPreflight += 1;
+        } else if (!apiQueueOpen(hubProvider)) {
+          skippedSpacing += 1;
+        } else if (tryLock(config.hub, 'hub', config.lockLeaseSecs)) {
+          // Consume the queued retry BEFORE launching so a crash between the
+          // two can never double-fire it; a failed retry attempt re-queues.
+          markHubTurnRetryDispatched(config.hub, retryConv);
+          try {
+            launchHub(config, { conversationId: retryConv });
+            launched += 1;
+            hubRunning += 1;
+            noteLaunch(hubProvider);
+            logEvent(config.hub, {
+              event: 'hub_retry_drained',
+              conversation_id: retryConv,
+              t: nowIso(),
+            });
+          } catch (err) {
+            try { fs.rmSync(lockDir(config.hub, 'hub'), { recursive: true, force: true }); } catch (_e) { /* ignore */ }
+            logEvent(config.hub, {
+              event: 'hub_launch_error',
+              message: err.message,
+              status: 'error',
+            });
+          }
+        } else {
+          skippedLocked += 1;
+        }
       }
     }
   }
