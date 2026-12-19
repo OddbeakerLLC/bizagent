@@ -483,7 +483,7 @@ A long-lived **hub daemon** (`scripts/hub-daemon.js` + `hub-daemon.sh`) stays ru
 
 ### Console replies and the write-message path
 
-For console-initiated hub turns the control plane creates a reserved reply body file (`.bizagent/pending-replies/<conversation_id>.body.md`). The hub process must write **only the body** there; the control plane then wraps front-matter and routes it. All operator/user mail must go through `scripts/write-message.sh` (or the equivalent `node scripts/bizagent-control-plane.js write-message`). Stdout is debug-only. On exit with no visible reply the safety net promotes the last assistant blob from the dispatch log or surfaces a clear hard error in the UI.
+For console-initiated hub turns the control plane creates a reserved reply body file (`.bizagent/pending-replies/<conversation_id>.body.md`). The hub process must write **only the body** there; the control plane then wraps front-matter and routes it. All operator/user mail must go through `scripts/write-message.sh` (or the equivalent `node scripts/bizagent-control-plane.js write-message`). Stdout is debug-only. On exit with no visible reply the safety net retries the turn silently (up to two attempts, log-only) before anything reaches the chat; if the retries are exhausted it either promotes a recovered reply (last assistant blob from the dispatch log) or shows one short, human-readable fallback with the exit code and a Retry fix. Genuinely operator-actionable failures (bad API key, exhausted credits, missing/unloadable model, context overflow) skip the silent retries and surface their classified message immediately; raw error output stays in the logs and the failure card, never in chat.
 
 ### Secrets and environment
 
