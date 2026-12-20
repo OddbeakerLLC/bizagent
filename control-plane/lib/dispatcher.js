@@ -2202,6 +2202,15 @@ function launchHub(config, opts = {}) {
           conversation_id: conversationId || result.conversationId || '',
           error: result.error || undefined,
         });
+        // Warm-path clean-exit note (2026-12-20 duplicate-reply fix): the
+        // cold path's child 'exit' handler calls noteCleanTurnExit, but the
+        // warm-daemon path never did — a clean warm turn that left its inbox
+        // mail unarchived kept noop=0, so the recovery sweep re-armed the
+        // mail and the hub answered the same operator message twice. Mirror
+        // the cold path here so the sweep's noop guard covers warm turns.
+        if (result.ok) {
+          try { noteCleanTurnExit(hub, 'hub'); } catch (_err) { /* ignore */ }
+        }
         // Hard-fail: allow the same unarchived inbox mail to re-dispatch.
         // Skip after operator stop (markers must keep holding the mail).
         if (

@@ -2237,6 +2237,17 @@ if (!/conversationId: opts\.conversationId \|\| undefined/.test(dispatcherSrcDra
   console.error('dispatcher retry-drain wiring missing');
   process.exit(65);
 }
+// Warm-path clean-exit note (2026-12-20 duplicate-reply fix): the warm daemon
+// success path must call noteCleanTurnExit so the recovery sweep's noop guard
+// covers warm turns — a clean warm turn that left its inbox mail unarchived
+// otherwise kept noop=0 and the sweep re-armed the mail every sweep
+// (duplicate operator replies). The cold path's child 'exit' handler already
+// calls it with the slug variable; the warm path must pass the hub slug.
+const warmTurnBlock = (dispatcherSrcDrain.split("event: 'hub_turn_completed'")[1] || '').slice(0, 1500);
+if (!warmTurnBlock.includes("noteCleanTurnExit(hub, 'hub')")) {
+  console.error('warm hub turn success path must call noteCleanTurnExit(hub, "hub")');
+  process.exit(66);
+}
 
 // --- safety net: hard fail when no outbox and no blob ---
 const conv4 = createConversation(hub, 'Fail');
