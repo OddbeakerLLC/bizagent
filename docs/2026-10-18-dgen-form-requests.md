@@ -71,3 +71,7 @@ reply body); the router stamps it into the originating conversation.
 - `scripts/bizagent-control-plane.js` — `--kind` flag, `form-answer`, `form-sweep`
 - `scripts/form-answer.sh` (new), `scripts/nightly.sh` — claim + sweep
 - `templates/dispatch.md.template`, `control-plane/lib/hub-memory.js` — agent awareness
+
+## Log redaction (framework-side, 2026-12-20)
+
+`form-answer.sh` must print the values (the agent needs them to act), and the model inevitably echoes them in reasoning/prose — which used to land verbatim in `logs/dispatch-<slug>.log`. The runtime now closes this: `agent-runtime/src/secret-scrub.js` collects field values from any tool result carrying a form-response shape and scrubs them from every `console.log/error/warn` line before it reaches the dispatch log. Values still reach the model context; they just never persist in logs. If a secret must be handled before this fix is deployed, or one leaks another way, purge it from existing logs with `scripts/scrub-secret.sh` (reads values from stdin to keep them out of argv; same-inode rewrite, so scrubbing an actively-appended dispatch log is safe; handles `.gz` rotation too). Even after a log purge, rotate any credential that was leaked — partial fragments can survive truncation.

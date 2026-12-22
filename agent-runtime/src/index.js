@@ -34,6 +34,14 @@ const { buildSystemPrompt } = require('./system-prompt');
 const { startMcpFromHub, stopMcp, getMcpSession } = require('./mcp-client');
 const { isHelperProcess } = require('./helpers');
 const { buildUserContent, loadVisionBlocks, looksImageRelated, parseVisionPaths, collectAttachmentImages, MAX_IMAGES } = require('./vision');
+const { collectFormSecrets, installConsoleScrubbing } = require('./secret-scrub');
+
+// DGen form secrets must never persist in dispatch logs: tool results carrying
+// form field values feed the model context (required), but the model echoes
+// them in reasoning/prose and every stdout line lands in dispatch-<slug>.log.
+// Install the console scrubber before any output; secrets are collected from
+// tool results as they happen (see src/secret-scrub.js).
+installConsoleScrubbing();
 
 // Provider-specific reasoning field names (verified for Venice, Grok; others from provider docs)
 const REASONING_FIELDS = {
@@ -778,6 +786,9 @@ if (require.main === module) {
               hint: 'Fix the error or try a different approach; re-read files if paths were wrong.',
             };
           }
+          // If this result carries a DGen form response, remember its field
+          // values so the console scrubber can keep them out of the logs.
+          collectFormSecrets(result);
 
           // Vision replacement (framework rework §4d): a read_file of a mail
           // with an `Attachments:` block queues the referenced images; they
