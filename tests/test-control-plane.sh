@@ -6167,6 +6167,54 @@ if (!m) process.exit(1);
 if (!/sttField = \(data && typeof data\.field === 'string' && data\.field\) \? data\.field : 'file'/.test(m[0])) process.exit(1);
 NODE
 [ $? -eq 0 ] || fail "probeSttServer must adopt the health-reported field name (default file)"
+# STT audio format (2026-12-22 "Format not recognised" fix): the STT backend
+# decodes uploads with soundfile (libsndfile), which cannot open the webm/opus
+# containers MediaRecorder produces in Chrome/Firefox. The console must capture
+# raw PCM via WebAudio and POST a 16-bit PCM WAV blob instead (MediaRecorder
+# only as a legacy fallback), and name the upload dictation.wav.
+grep -q "function createWavMicRecorder" "$ROOT/control-plane/public/app.js" \
+  || fail "app.js must capture raw PCM via WebAudio (createWavMicRecorder), not only MediaRecorder"
+grep -q "function encodeWavBlob" "$ROOT/control-plane/public/app.js" \
+  || fail "app.js must encode recordings as 16-bit PCM WAV (encodeWavBlob)"
+grep -q "audio/wav" "$ROOT/control-plane/public/app.js" \
+  || fail "app.js must label the recording audio/wav"
+node - "$ROOT/control-plane/public/app.js" <<'NODE'
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+// Pull the real encoder + merger out of app.js and exercise them.
+const grab = (name) => {
+  const m = src.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`));
+  if (!m) process.exit(1);
+  return m[0];
+};
+const mergeFloat32Chunks = eval(`(${grab('mergeFloat32Chunks')})`);
+const encodeWavBlob = eval(`(${grab('encodeWavBlob')})`);
+(async () => {
+  // 0.25s of a 440 Hz tone at 48 kHz, split across chunks like onaudioprocess.
+  const rate = 48000;
+  const chunks = [];
+  for (let c = 0; c < 3; c++) {
+    const buf = new Float32Array(1200);
+    for (let i = 0; i < buf.length; i++) buf[i] = Math.sin((2 * Math.PI * 440 * (c * 1200 + i)) / rate) * 0.5;
+    chunks.push(buf);
+  }
+  const blob = encodeWavBlob(mergeFloat32Chunks(chunks), rate);
+  const bytes = Buffer.from(await blob.arrayBuffer());
+  if (blob.type !== 'audio/wav') process.exit(1);
+  if (bytes.length !== 44 + 3 * 1200 * 2) process.exit(1);
+  if (bytes.toString('ascii', 0, 4) !== 'RIFF' || bytes.toString('ascii', 8, 12) !== 'WAVE') process.exit(1);
+  if (bytes.toString('ascii', 12, 16) !== 'fmt ' || bytes.toString('ascii', 36, 40) !== 'data') process.exit(1);
+  if (bytes.readUint32LE(16) !== 16 || bytes.readUint16LE(20) !== 1) process.exit(1); // PCM
+  if (bytes.readUint16LE(22) !== 1) process.exit(1); // mono
+  if (bytes.readUint32LE(24) !== rate || bytes.readUint16LE(34) !== 16) process.exit(1);
+  if (bytes.readUint32LE(40) !== 3 * 1200 * 2) process.exit(1);
+  // Clipping guard: samples stay within int16 range.
+  let peak = 0;
+  for (let i = 44; i < bytes.length; i += 2) peak = Math.max(peak, Math.abs(bytes.readInt16LE(i)));
+  if (peak > 32767) process.exit(1);
+})().then(() => process.exit(0)).catch(() => process.exit(1));
+NODE
+[ $? -eq 0 ] || fail "encodeWavBlob must emit a valid 16-bit PCM mono WAV header (RIFF/WAVE/fmt/data, correct rate+sizes) and mergeFloat32Chunks must concatenate chunks"
 
 
 # --- GC / event-loop stall observability (2026-12-04 log-viewer stall investigation) ---

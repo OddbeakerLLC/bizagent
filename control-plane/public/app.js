@@ -2955,10 +2955,11 @@ async function probeSttServer(force) {
 function updateMicButtonUi() {
   const btn = document.getElementById('micBtn');
   if (!btn) return;
+  const MicAudioCtx = window.AudioContext || window.webkitAudioContext;
   const hasMedia = typeof navigator !== 'undefined'
     && navigator.mediaDevices
     && typeof navigator.mediaDevices.getUserMedia === 'function'
-    && typeof window.MediaRecorder === 'function';
+    && (typeof MicAudioCtx === 'function' || typeof window.MediaRecorder === 'function');
   if (!hasMedia) {
     // Never hide the button silently: on insecure origins (http:// over a LAN
     // IP) browsers hide navigator.mediaDevices entirely, which read as "the
@@ -3034,7 +3035,8 @@ function insertTranscript(text) {
 
 async function transcribeMicBlob(blob) {
   const form = new FormData();
-  const ext = blob && blob.type && blob.type.includes('webm') ? 'webm' : 'audio';
+  const type = (blob && blob.type) || '';
+  const ext = type.includes('wav') ? 'wav' : type.includes('webm') ? 'webm' : 'audio';
   // Field name comes from the STT proxy health payload (BIZAGENT_STT_FIELD on
   // the server, default "file" for oddbeaker-stt). Sending the wrong name made
   // the FastAPI upstream reject every recording with 422 "Field required".
@@ -3077,7 +3079,8 @@ async function toggleMicRecording() {
       return;
     }
   }
-  if (!navigator.mediaDevices || !window.MediaRecorder) {
+  const MicAudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!navigator.mediaDevices || (!MicAudioCtx && !window.MediaRecorder)) {
     showMicHint('This browser does not support audio recording.');
     return;
   }
@@ -3092,18 +3095,25 @@ async function toggleMicRecording() {
   micChunks = [];
   let recorder;
   try {
-    recorder = new MediaRecorder(stream);
+    // Prefer raw PCM capture encoded as WAV: the STT backend decodes uploads
+    // with soundfile (libsndfile), which cannot open the compressed containers
+    // MediaRecorder produces (webm/opus in Chrome, ogg/opus in Firefox) —
+    // every recording failed with "Format not recognised". WAV is universally
+    // decodable; MediaRecorder stays only as a legacy-browser fallback.
+    recorder = MicAudioCtx ? createWavMicRecorder(stream, MicAudioCtx) : new MediaRecorder(stream);
   } catch (err) {
     cleanupMicRecording();
     showMicHint('Audio recording is not supported in this browser.');
     return;
   }
   micRecorder = recorder;
-  recorder.ondataavailable = (event) => {
-    if (event.data && event.data.size > 0) micChunks.push(event.data);
-  };
+  if (typeof recorder.ondataavailable !== 'undefined') {
+    recorder.ondataavailable = (event) => {
+      if (event.data && event.data.size > 0) micChunks.push(event.data);
+    };
+  }
   recorder.onstop = async () => {
-    const blob = new Blob(micChunks, { type: recorder.mimeType || 'audio/webm' });
+    const blob = recorder.blob || new Blob(micChunks, { type: recorder.mimeType || 'audio/webm' });
     cleanupMicRecording();
     if (!blob.size) {
       showMicHint('No audio captured — try again.');
@@ -3130,7 +3140,7 @@ async function toggleMicRecording() {
     showMicHint('Recording failed. Chat input unaffected.');
   };
   try {
-    recorder.start();
+    if (typeof recorder.start === 'function') recorder.start();
   } catch (err) {
     cleanupMicRecording();
     showMicHint('Could not start recording. Chat input unaffected.');
@@ -3138,6 +3148,94 @@ async function toggleMicRecording() {
   }
   micRecording = true;
   updateMicButtonUi();
+}
+
+/** Concatenate recorded Float32 chunks into one mono buffer. */
+function mergeFloat32Chunks(chunks) {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Float32Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return out;
+}
+
+/** Encode mono float samples (-1..1) as a 16-bit PCM WAV Blob. */
+function encodeWavBlob(samples, sampleRate) {
+  const pcm = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  const header = new ArrayBuffer(44);
+  const view = new DataView(header);
+  const writeStr = (off, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + pcm.length * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); // fmt chunk size
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // byte rate
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // bits per sample
+  writeStr(36, 'data');
+  view.setUint32(40, pcm.length * 2, true);
+  return new Blob([header, pcm.buffer], { type: 'audio/wav' });
+}
+
+/**
+ * Capture raw PCM from the mic and expose a MediaRecorder-like recorder whose
+ * stop() assembles a WAV blob. The STT backend's soundfile decoder cannot open
+ * MediaRecorder containers (webm/opus), so the mic button posts WAV instead.
+ */
+function createWavMicRecorder(stream, AudioCtx) {
+  const ctx = new AudioCtx();
+  const source = ctx.createMediaStreamSource(stream);
+  const processor = ctx.createScriptProcessor(4096, 1, 1);
+  // Force mono downmix so getChannelData(0) is the whole signal.
+  processor.channelCount = 1;
+  processor.channelCountMode = 'explicit';
+  const sink = ctx.createGain();
+  sink.gain.value = 0; // keep the graph pulling audio without echoing to speakers
+  const chunks = [];
+  let stopped = false;
+  processor.onaudioprocess = (event) => {
+    if (stopped) return;
+    chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+  };
+  source.connect(processor);
+  processor.connect(sink);
+  sink.connect(ctx.destination);
+  const recorder = {
+    mimeType: 'audio/wav',
+    blob: null,
+    onstop: null,
+    onerror: null,
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      try {
+        recorder.blob = encodeWavBlob(mergeFloat32Chunks(chunks), ctx.sampleRate);
+      } catch (_) {
+        recorder.blob = null; // onstop reports "No audio captured"
+      } finally {
+        try { source.disconnect(); } catch (_) { /* ignore */ }
+        try { processor.disconnect(); } catch (_) { /* ignore */ }
+        try { sink.disconnect(); } catch (_) { /* ignore */ }
+        try { ctx.close(); } catch (_) { /* ignore */ }
+        try { if (recorder.onstop) recorder.onstop(); } catch (_) { /* ignore */ }
+      }
+    },
+  };
+  return recorder;
 }
 
 function cleanupMicRecording() {
