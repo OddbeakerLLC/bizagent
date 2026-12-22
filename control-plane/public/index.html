@@ -90,7 +90,31 @@
       </form>
     </section>
 
+    <div id="sttLearnBar" class="stt-learn-bar" hidden role="status">
+      <span class="stt-learn-text">Learn voice correction<span class="stt-learn-pairs"></span></span>
+      <button type="button" class="stt-learn-add">Add</button>
+      <button type="button" class="btn-secondary stt-learn-dismiss">Ignore</button>
+      <button type="button" class="btn-secondary stt-learn-manage">Manage…</button>
+    </div>
+
   </main>
+
+  <div id="sttDictModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="sttDictTitle">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3 id="sttDictTitle">Voice dictionary</h3>
+        <button type="button" class="modal-close" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="form-modal-desc">Words the speech recognizer keeps getting wrong, learned from your edits. Future dictation replaces the left side with the right side.</p>
+        <div id="sttDictList"></div>
+        <p id="sttDictStatus" class="modal-status auth-status" hidden></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary stt-dict-done">Done</button>
+      </div>
+    </div>
+  </div>
 
   <div id="configModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal-content">
@@ -216,7 +240,8 @@
   <script src="/enterprise/enterprise-panel.js" onerror="/* enterprise optional */"></script>
   <script src="/qr.js?v=20261113-connect-phone"></script>
   <script src="/markdown.js?v=20261205-md-unwrap"></script>
-  <script src="/app.js?v=20261203-thinking-smooth-follow"></script>
+  <script src="/stt-diff.js?v=20261222-voice-dict"></script>
+  <script src="/app.js?v=20261222-voice-dict"></script>
   <script>
     // PWA: register the app-shell service worker (secure contexts only; silent no-op otherwise).
     if ('serviceWorker' in navigator && window.isSecureContext) {

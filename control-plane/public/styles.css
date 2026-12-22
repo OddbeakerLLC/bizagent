@@ -1873,3 +1873,34 @@ button {
   font-size: 13px;
   color: #374151;
 }
+
+/* --- Voice dictionary: learn bar + manager modal (2026-12-22) --- */
+.stt-learn-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 6px auto 0;
+  max-width: 720px;
+  padding: 8px 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  background: #f9fafb;
+  font-size: 13px;
+  color: #172033;
+}
+.stt-learn-bar[hidden] { display: none; }
+.stt-learn-text { flex: 1 1 auto; min-width: 200px; }
+.stt-learn-pairs { display: block; color: #374151; }
+.stt-learn-pair { display: block; }
+.stt-dict-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid #f3f4f6;
+}
+.stt-dict-row:last-child { border-bottom: none; }
+.stt-dict-pair { font-size: 13px; color: #172033; word-break: break-word; }
+.stt-dict-remove { padding: 2px 10px; font-size: 12px; }

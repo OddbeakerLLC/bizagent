@@ -3025,12 +3025,16 @@ function insertTranscript(text) {
   const trimmed = String(text || '').trim();
   if (!trimmed) return;
   const existing = input.value;
+  // Remember the pre-insertion value so the edit watcher can diff the user's
+  // corrections against exactly what STT produced (voice dictionary learning).
+  const before = existing;
   input.value = existing && !/\s$/.test(existing) ? `${existing} ${trimmed}` : existing + trimmed;
   input.focus();
   // Move the caret to the end.
   try {
     input.setSelectionRange(input.value.length, input.value.length);
   } catch (_) { /* ignore */ }
+  armSttEditWatcher(before, trimmed);
 }
 
 async function transcribeMicBlob(blob) {
@@ -3265,6 +3269,210 @@ function refreshSttProbe() {
   bindMicButton();
   bindSttReprobeListeners();
   probeSttServer(true).catch(() => {});
+}
+
+// --- Voice dictionary: learn corrections from user edits of STT text -------
+
+/** Pending dictation the user may now be correcting: {before, sttText, at}. */
+let sttPendingEdit = null;
+let sttEditTimer = null;
+const STT_EDIT_DEBOUNCE_MS = 1500;
+const STT_EDIT_WINDOW_MS = 3 * 60 * 1000;
+
+/** After dictation inserts text, watch for edits; a quiet pause ends a
+ * correction round. Cleared on send (input emptied) or after the window. */
+function armSttEditWatcher(beforeValue, sttText) {
+  sttPendingEdit = { before: String(beforeValue || ''), sttText: String(sttText || ''), at: Date.now() };
+  const input = document.getElementById('messageInput');
+  if (!input) return;
+  if (input.dataset.sttEditBound !== '1') {
+    input.dataset.sttEditBound = '1';
+    input.addEventListener('input', onSttEditInput);
+  }
+  scheduleSttCorrectionCheck();
+}
+
+function onSttEditInput() {
+  if (!sttPendingEdit) return;
+  const input = document.getElementById('messageInput');
+  if (input && input.value.trim() === '') {
+    clearSttEditWatcher(); // message sent or cleared — nothing to learn
+    hideSttLearnBar();
+    return;
+  }
+  scheduleSttCorrectionCheck();
+}
+
+function scheduleSttCorrectionCheck() {
+  if (typeof setTimeout !== 'function') return;
+  if (sttEditTimer) clearTimeout(sttEditTimer);
+  sttEditTimer = setTimeout(runSttCorrectionCheck, STT_EDIT_DEBOUNCE_MS);
+}
+
+function clearSttEditWatcher() {
+  sttPendingEdit = null;
+  if (sttEditTimer) { clearTimeout(sttEditTimer); sttEditTimer = null; }
+}
+
+function runSttCorrectionCheck() {
+  sttEditTimer = null;
+  if (!sttPendingEdit) return;
+  if (Date.now() - sttPendingEdit.at > STT_EDIT_WINDOW_MS) {
+    clearSttEditWatcher();
+    return;
+  }
+  const input = document.getElementById('messageInput');
+  if (!input) return;
+  const diff = window.sttDiff || {};
+  const pairs = (diff.extractCorrections || function () { return []; })(
+    sttPendingEdit.before, input.value
+  );
+  const relevant = (diff.correctionsFromSttInsert || function () { return []; })(
+    pairs, sttPendingEdit.sttText
+  );
+  if (!relevant.length) {
+    scheduleSttCorrectionCheck(); // keep watching while the user keeps editing
+    return;
+  }
+  showSttLearnBar(relevant);
+  clearSttEditWatcher();
+}
+
+/** One-click confirm bar above the composer: learn these corrections? */
+function showSttLearnBar(pairs) {
+  const bar = document.getElementById('sttLearnBar');
+  if (!bar) return;
+  const list = bar.querySelector('.stt-learn-pairs');
+  if (list) {
+    list.textContent = '';
+    for (const p of pairs.slice(0, 5)) {
+      const item = document.createElement('div');
+      item.className = 'stt-learn-pair';
+      item.textContent = `“${p.said}” → “${p.meant}”`;
+      list.appendChild(item);
+    }
+    if (pairs.length > 5) {
+      const more = document.createElement('div');
+      more.className = 'stt-learn-pair';
+      more.textContent = `…and ${pairs.length - 5} more`;
+      list.appendChild(more);
+    }
+  }
+  bar.hidden = false;
+  bar.dataset.pending = JSON.stringify(pairs);
+  const addBtn = bar.querySelector('.stt-learn-add');
+  if (addBtn) addBtn.focus();
+}
+
+function hideSttLearnBar() {
+  const bar = document.getElementById('sttLearnBar');
+  if (bar) bar.hidden = true;
+}
+
+async function acceptSttLearnBar() {
+  const bar = document.getElementById('sttLearnBar');
+  if (!bar || bar.hidden) return;
+  let pairs = [];
+  try { pairs = JSON.parse(bar.dataset.pending || '[]'); } catch (_) { pairs = []; }
+  hideSttLearnBar();
+  if (!pairs.length) return;
+  try {
+    await api('/api/stt/dictionary', {
+      method: 'POST',
+      body: JSON.stringify({ entries: pairs }),
+    });
+    setAuthStatus(`Voice dictionary updated (${pairs.length} entr${pairs.length === 1 ? 'y' : 'ies'}) — future dictation will use it.`, 'ok');
+  } catch (err) {
+    setAuthStatus(err.message || 'Could not save voice dictionary entry', 'warn');
+  }
+}
+
+async function refreshSttDictModal() {
+  const listEl = document.getElementById('sttDictList');
+  const statusEl = document.getElementById('sttDictStatus');
+  if (!listEl) return;
+  listEl.textContent = '';
+  if (statusEl) statusEl.hidden = true;
+  let entries = [];
+  try {
+    const data = await api('/api/stt/dictionary');
+    entries = Array.isArray(data.entries) ? data.entries : [];
+  } catch (err) {
+    if (statusEl) {
+      statusEl.textContent = err.message || 'Could not load the voice dictionary';
+      statusEl.hidden = false;
+    }
+    return;
+  }
+  if (!entries.length) {
+    const empty = document.createElement('p');
+    empty.className = 'form-modal-desc';
+    empty.textContent = 'No entries yet. Dictate something, edit the text, and the corrections you accept are learned here.';
+    listEl.appendChild(empty);
+    return;
+  }
+  for (const entry of entries) {
+    const row = document.createElement('div');
+    row.className = 'stt-dict-row';
+    const label = document.createElement('span');
+    label.className = 'stt-dict-pair';
+    label.textContent = `“${entry.said}” → “${entry.meant}”`;
+    row.appendChild(label);
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'btn-secondary stt-dict-remove';
+    remove.textContent = 'Remove';
+    remove.addEventListener('click', async () => {
+      try {
+        await api(`/api/stt/dictionary?said=${encodeURIComponent(entry.said)}`, { method: 'DELETE' });
+        await refreshSttDictModal();
+      } catch (err) {
+        if (statusEl) {
+          statusEl.textContent = err.message || 'Could not remove the entry';
+          statusEl.hidden = false;
+        }
+      }
+    });
+    row.appendChild(remove);
+    listEl.appendChild(row);
+  }
+}
+
+function openSttDictModal() {
+  const modal = document.getElementById('sttDictModal');
+  if (!modal) return;
+  modal.hidden = false;
+  refreshSttDictModal().catch(() => {});
+}
+
+function bindSttDictionaryUi() {
+  if (bindSttDictionaryUi.bound) return;
+  bindSttDictionaryUi.bound = true;
+  const bar = document.getElementById('sttLearnBar');
+  if (bar) {
+    const add = bar.querySelector('.stt-learn-add');
+    if (add) add.addEventListener('click', (event) => { event.preventDefault(); acceptSttLearnBar(); });
+    const dismiss = bar.querySelector('.stt-learn-dismiss');
+    if (dismiss) dismiss.addEventListener('click', (event) => { event.preventDefault(); hideSttLearnBar(); });
+    const manage = bar.querySelector('.stt-learn-manage');
+    if (manage) manage.addEventListener('click', (event) => { event.preventDefault(); openSttDictModal(); });
+  }
+  const modal = document.getElementById('sttDictModal');
+  if (modal) {
+    const close = modal.querySelector('.modal-close');
+    if (close) close.addEventListener('click', (event) => { event.preventDefault(); modal.hidden = true; });
+    const done = modal.querySelector('.stt-dict-done');
+    if (done) done.addEventListener('click', (event) => { event.preventDefault(); modal.hidden = true; });
+  }
+  const micBtn = document.getElementById('micBtn');
+  if (micBtn) {
+    // Right-click (or long-press context menu) on the mic opens the manager:
+    // the only always-available entry point to view/edit learned entries.
+    micBtn.addEventListener('contextmenu', (event) => {
+      event.preventDefault();
+      openSttDictModal();
+    });
+  }
 }
 
 let allowConcurrency = true;
@@ -4338,6 +4546,7 @@ bindTtsToggle();
 bindConcurrencyToggle();
 bindComposerAttachments();
 bindComposerPaste();
+bindSttDictionaryUi();
 document.getElementById('newConversation').addEventListener('click', async () => {
   if (!displayName) {
     showNamePanel(true);
@@ -4570,6 +4779,9 @@ document.getElementById('composer').addEventListener('submit', async (event) => 
   stopTtsSpeech();
   const text = content || (hasFiles ? '(attachments)' : '');
   input.value = '';
+  // Sending clears the composer — nothing dictation-related left to learn.
+  clearSttEditWatcher();
+  hideSttLearnBar();
   let attachments = [];
   if (hasFiles) {
     const sel = document.getElementById('attachRecipient');

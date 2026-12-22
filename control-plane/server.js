@@ -170,6 +170,7 @@ const {
   rewriteAudioUrl,
 } = require("./lib/tts-proxy");
 const { sttHealth, sttTranscribe } = require("./lib/stt-proxy");
+const sttDictionary = require("./lib/stt-dictionary");
 const { ttsNormalizeSpeechText } = require("./lib/tts-normalize");
 const { ttsSummarizeForSpeech, summarizerUrl } = require("./lib/tts-summarize");
 const { agentMailStatus, routeOutboxes, writeOutboxMessage } = require("./lib/mail");
@@ -1708,7 +1709,13 @@ async function handleApi(config, req, res) {
         return send(res, 400, { error: "multipart/form-data required" });
       }
       const raw = await readRequestBuffer(req);
-      const result = await sttTranscribe({ body: raw, contentType: ct });
+      // Per-user voice dictionary (learned from user edits of STT output):
+      // forwarded upstream so learned corrections apply to this transcription.
+      const dictionary = sttDictionary.loadDictionary(
+        config.hub,
+        (req.session && req.session.username) || "operator"
+      );
+      const result = await sttTranscribe({ body: raw, contentType: ct, dictionary });
       return send(res, 200, { ok: true, engine: "oddbeaker-stt", ...result });
     } catch (err) {
       const code = err && err.code;
@@ -1722,6 +1729,46 @@ async function handleApi(config, req, res) {
         available: false,
       });
     }
+  }
+
+  // --- Voice dictionary: per-user learned STT corrections (view/manage) ---
+  if (url.pathname === "/api/stt/dictionary" && req.method === "GET") {
+    const entries = sttDictionary.loadDictionary(
+      config.hub,
+      (req.session && req.session.username) || "operator"
+    );
+    return send(res, 200, { ok: true, entries });
+  }
+
+  if (url.pathname === "/api/stt/dictionary" && req.method === "POST") {
+    try {
+      const body = await parseBody(req);
+      const list = Array.isArray(body.entries) ? body.entries : [];
+      if (!list.length) {
+        return send(res, 400, { error: "entries array required" });
+      }
+      const result = sttDictionary.addEntries(
+        config.hub,
+        (req.session && req.session.username) || "operator",
+        list
+      );
+      return send(res, 200, { ok: true, ...result });
+    } catch (err) {
+      return send(res, 400, { error: err.message || "invalid request" });
+    }
+  }
+
+  if (url.pathname === "/api/stt/dictionary" && req.method === "DELETE") {
+    const said = (url.searchParams.get("said") || "").trim();
+    if (!said) {
+      return send(res, 400, { error: "said query parameter required" });
+    }
+    const result = sttDictionary.removeEntry(
+      config.hub,
+      (req.session && req.session.username) || "operator",
+      said
+    );
+    return send(res, 200, { ok: true, ...result });
   }
 
   // --- Chat uploads drop zone (.bizagent/uploads/ or company/) ---

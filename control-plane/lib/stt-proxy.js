@@ -16,6 +16,8 @@ const http = require("http");
 const https = require("https");
 const { URL } = require("url");
 
+const { dictionaryQueryParam } = require("./stt-dictionary");
+
 const DEFAULT_STT_URL = "http://127.0.0.1:9202";
 const DEFAULT_TIMEOUT_MS = 60000;
 /** Multipart field name the upstream STT service expects for the audio blob.
@@ -134,6 +136,16 @@ async function sttHealth() {
   }
 }
 
+/** Wrap the shared dictionary-query serializer so stt-proxy stays decoupled
+ * and the helper can be stubbed in tests. */
+function sttDictionaryQueryParam(entries) {
+  try {
+    return dictionaryQueryParam(entries);
+  } catch (_) {
+    return "";
+  }
+}
+
 /**
  * POST /transcribe on oddbeaker-stt. The caller passes an already-encoded
  * multipart body (forwarded verbatim from the browser) plus its Content-Type
@@ -155,7 +167,15 @@ async function sttTranscribe(opts) {
     throw err;
   }
 
-  const res = await requestStt("POST", "/transcribe", {
+  // Optional personal dictionary (learned from user edits): forwarded as a
+  // URL-encoded JSON `replacements` query param so the multipart audio body
+  // can pass through verbatim. oddbeaker-stt uses it for hotword prompting
+  // plus a post-transcription replacement pass; absent = unchanged behavior.
+  let pathAndQuery = "/transcribe";
+  const dictQuery = sttDictionaryQueryParam(opts && opts.dictionary);
+  if (dictQuery) pathAndQuery = `/transcribe?replacements=${dictQuery}`;
+
+  const res = await requestStt("POST", pathAndQuery, {
     body,
     headers: { "Content-Type": contentType },
   });
@@ -189,5 +209,6 @@ module.exports = {
   sttFieldName,
   sttHealth,
   sttTranscribe,
+  sttDictionaryQueryParam,
   requestStt,
 };

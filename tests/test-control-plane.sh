@@ -6217,6 +6217,101 @@ NODE
 [ $? -eq 0 ] || fail "encodeWavBlob must emit a valid 16-bit PCM mono WAV header (RIFF/WAVE/fmt/data, correct rate+sizes) and mergeFloat32Chunks must concatenate chunks"
 
 
+# --- Voice dictionary: learn STT corrections from user edits (2026-12-22) ---
+# After dictation inserts text, the console diffs the user's edit against the
+# original STT output and offers {said, meant} pairs; accepted pairs persist
+# per-user server-side and are forwarded to oddbeaker-stt on every transcribe
+# (hotword prompt + deterministic replacement pass), so a corrected word
+# ("bus agent" -> "BizAgent") lands correctly from the next dictation on.
+[ -f "$ROOT/control-plane/public/stt-diff.js" ] \
+  || fail "stt-diff.js (shared browser+Node edit-diff) missing"
+[ -f "$ROOT/control-plane/lib/stt-dictionary.js" ] \
+  || fail "stt-dictionary.js (per-user dictionary store) missing"
+grep -q 'stt-diff.js' "$ROOT/control-plane/public/index.html" \
+  || fail "index.html must load the shared stt-diff.js before app.js"
+grep -q 'id="sttLearnBar"' "$ROOT/control-plane/public/index.html" \
+  || fail "index.html must render the learn-confirmation bar"
+grep -q 'id="sttDictModal"' "$ROOT/control-plane/public/index.html" \
+  || fail "index.html must render the voice-dictionary manager modal"
+grep -q 'armSttEditWatcher' "$ROOT/control-plane/public/app.js" \
+  || fail "app.js must arm the edit watcher when dictation inserts text"
+grep -q 'stt-learn-bar' "$ROOT/control-plane/public/styles.css" \
+  || fail "styles.css must style the learn bar"
+# The edit-diff logic itself: exercise the real shared implementation.
+node - "$ROOT/control-plane/public/stt-diff.js" <<'NODE'
+const diff = require(process.argv[2]);
+const need = (cond, label) => { if (!cond) { console.error('FAIL: ' + label); process.exit(1); } };
+// Basic substitution: "bus agent" corrected to "BizAgent".
+let pairs = diff.extractCorrections('hey bus agent please check the logs', 'hey BizAgent please check the logs');
+need(pairs.length === 1 && pairs[0].said === 'bus agent' && pairs[0].meant === 'BizAgent', 'basic substitution pair');
+// Punctuation adjacency must not leak into the learned term.
+pairs = diff.extractCorrections('bus agent run the nightly', 'BizAgent, run the nightly');
+need(pairs.length === 1 && pairs[0].said === 'bus agent' && pairs[0].meant === 'BizAgent', 'punctuation trimmed from pair');
+// No edit -> no pairs; pure insertion/deletion -> no pairs (nothing to replace).
+need(diff.extractCorrections('same text', 'same text').length === 0, 'identical text yields no pairs');
+need(diff.extractCorrections('a b c', 'a b c d').length === 0, 'pure insertion yields no pairs');
+// Case-only change is not a learnable correction.
+need(diff.extractCorrections('hello world', 'Hello world').length === 0, 'case-only change ignored');
+// Multi-word replacement ("framework" matches case-insensitively, so only
+// the misheard part is learned).
+pairs = diff.extractCorrections('the odd beaker framework rocks', 'the Oddbeaker Framework rocks');
+need(pairs.length === 1 && pairs[0].said === 'odd beaker' && pairs[0].meant === 'Oddbeaker', 'multi-word phrase pair');
+// correctionsFromSttInsert keeps only pairs touching the STT-inserted text.
+const kept = diff.correctionsFromSttInsert(
+  [{ said: 'bus agent', meant: 'BizAgent' }, { said: 'milk', meant: 'water' }],
+  'bus agent note'
+);
+need(kept.length === 1 && kept[0].meant === 'BizAgent', 'only STT-text corrections kept');
+console.log('ok: stt-diff extractCorrections');
+NODE
+[ $? -eq 0 ] || fail "stt-diff.js must extract said/meant substitution pairs from user edits (and ignore insertions/deletions/case-only changes)"
+# Per-user store: add dedupes on said, replaces changed meanings, caps size;
+# removeEntry drops by said; query serializer URL-encodes and caps payload.
+node - "$ROOT/control-plane/lib/stt-dictionary.js" <<'NODE'
+const os = require('os'); const fs = require('fs'); const path = require('path');
+const hub = fs.mkdtempSync(path.join(os.tmpdir(), 'sttdict-'));
+const d = require(process.argv[2]);
+const need = (cond, label) => { if (!cond) { console.error('FAIL: ' + label); process.exit(1); } };
+let r = d.addEntries(hub, 'operator', [{ said: 'bus agent', meant: 'BizAgent' }]);
+need(r.added === 1 && r.entries.length === 1, 'first entry added');
+r = d.addEntries(hub, 'operator', [{ said: 'BUS AGENT', meant: 'BizAgent' }]);
+need(r.added === 0 && r.entries.length === 1, 'case-insensitive dedupe');
+r = d.addEntries(hub, 'operator', [{ said: 'bus agent', meant: 'BizAgent LLC' }]);
+need(r.added === 1 && r.entries[0].meant === 'BizAgent LLC', 'changed meaning replaces entry');
+need(d.addEntries(hub, 'operator', [{ said: 'x', meant: 'x' }]).added === 0, 'noop pair rejected');
+need(d.addEntries(hub, 'operator', [null, {}, 'junk']).added === 0, 'garbage entries rejected');
+need(d.removeEntry(hub, 'operator', 'Bus Agent').removed === 1, 'removeEntry is case-insensitive');
+need(d.loadDictionary(hub, 'operator').length === 0, 'entry removed');
+// Per-user isolation: another username has its own file.
+d.addEntries(hub, 'alice', [{ said: 'odd beaker', meant: 'Oddbeaker' }]);
+need(d.loadDictionary(hub, 'operator').length === 0 && d.loadDictionary(hub, 'alice').length === 1, 'per-user isolation');
+// Query serializer: URL-encoded JSON, capped.
+const q = d.dictionaryQueryParam([{ said: 'bus agent', meant: 'BizAgent' }]);
+need(/%5B%7B%22said%22/.test(q), 'query param is URL-encoded JSON');
+const big = Array.from({ length: 2000 }, (_, i) => ({ said: 'w' + i, meant: 'm'.repeat(100) + i }));
+need(d.dictionaryQueryParam(big).length <= d.MAX_UPSTREAM_QUERY_CHARS, 'query payload capped');
+need(d.dictionaryQueryParam([]) === '', 'empty dictionary yields empty query');
+console.log('ok: stt-dictionary store');
+NODE
+[ $? -eq 0 ] || fail "stt-dictionary.js must dedupe/cap/remove per-user entries and serialize a capped upstream query"
+# Proxy: a dictionary rides along as the replacements query param; absent
+# dictionary keeps the plain /transcribe path.
+node - "$ROOT/control-plane/lib/stt-proxy.js" <<'NODE'
+const proxy = require(process.argv[2]);
+const need = (cond, label) => { if (!cond) { console.error('FAIL: ' + label); process.exit(1); } };
+need(proxy.sttDictionaryQueryParam([{ said: 'a', meant: 'b' }]).length > 0, 'dictionary serializes');
+need(proxy.sttDictionaryQueryParam([]) === '', 'empty dictionary serializes empty');
+console.log('ok: stt-proxy dictionary hook');
+NODE
+[ $? -eq 0 ] || fail "stt-proxy must expose the dictionary query serializer for the upstream transcribe call"
+grep -q 'replacements' "$ROOT/control-plane/lib/stt-proxy.js" \
+  || fail "stt-proxy must forward the dictionary as the upstream replacements param"
+grep -q 'loadDictionary' "$ROOT/control-plane/server.js" \
+  || fail "server must inject the session user's dictionary into /api/stt/transcribe"
+grep -q '"/api/stt/dictionary"' "$ROOT/control-plane/server.js" \
+  || fail "server must expose /api/stt/dictionary (GET/POST/DELETE) for viewing and managing entries"
+
+
 # --- GC / event-loop stall observability (2026-12-04 log-viewer stall investigation) ---
 # Monitoring-only instrumentation: gc_pause + event_loop_stall events in
 # structured.log, slow stream ticks logged, client-side stall ring in logs.js.
