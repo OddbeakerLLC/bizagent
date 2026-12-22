@@ -6136,6 +6136,37 @@ if (!/err && err\.sttDown/.test(onstop[0])) process.exit(1);
 if (!/scheduleSttReprobe\(\)/.test(onstop[0])) process.exit(1);
 NODE
 [ $? -eq 0 ] || fail "transcribe failures must mark STT down only on transport errors (502/503), and the onstop catch must re-probe via scheduleSttReprobe"
+# STT multipart field name (2026-12-22 422 fix): the console must send the
+# recording under the field name the upstream backend expects — oddbeaker-stt
+# (FastAPI) expects "file"; posting "audio" made every recording fail with
+# 422 "Field required". The name is configurable server-side
+# (BIZAGENT_STT_FIELD) and delivered to the client via the health payload,
+# so other STT backends don't need a client change.
+grep -q 'DEFAULT_STT_FIELD = "file"' "$ROOT/control-plane/lib/stt-proxy.js" \
+  || fail "stt-proxy must default the multipart field name to file (oddbeaker-stt)"
+grep -q 'BIZAGENT_STT_FIELD' "$ROOT/control-plane/lib/stt-proxy.js" \
+  || fail "stt multipart field name must be configurable via BIZAGENT_STT_FIELD"
+grep -q 'field: sttFieldName()' "$ROOT/control-plane/lib/stt-proxy.js" \
+  || fail "stt health payload must report the expected multipart field name"
+node - "$ROOT/control-plane/public/app.js" <<'NODE'
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const m = src.match(/async function transcribeMicBlob\(blob\) \{[\s\S]*?\n\}/);
+if (!m) process.exit(1);
+const fn = m[0];
+// Must NOT hardcode a field name: append uses the health-reported sttField.
+if (/append\('audio'/.test(fn)) process.exit(1);
+if (!/form\.append\(sttField, blob/.test(fn)) process.exit(1);
+NODE
+[ $? -eq 0 ] || fail "console must send the recording under the health-reported field name (sttField), not a hardcoded 'audio'"
+node - "$ROOT/control-plane/public/app.js" <<'NODE'
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const m = src.match(/if \(sttAvailable\) \{[\s\S]*?\n    \} else \{/);
+if (!m) process.exit(1);
+if (!/sttField = \(data && typeof data\.field === 'string' && data\.field\) \? data\.field : 'file'/.test(m[0])) process.exit(1);
+NODE
+[ $? -eq 0 ] || fail "probeSttServer must adopt the health-reported field name (default file)"
 
 
 # --- GC / event-loop stall observability (2026-12-04 log-viewer stall investigation) ---

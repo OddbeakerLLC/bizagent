@@ -2867,6 +2867,9 @@ let micChunks = [];
 let sttDownLogged = false;
 let sttLastError = '';
 let sttLastUrl = '';
+/** Multipart field name for the audio blob, as reported by the STT proxy
+ * health endpoint (matches the configured backend; oddbeaker-stt = "file"). */
+let sttField = 'file';
 let sttReprobeTimer = null;
 let sttReprobeStep = 0;
 const STT_REPROBE_STEPS_MS = [10 * 1000, 20 * 1000, 40 * 1000];
@@ -2930,6 +2933,7 @@ async function probeSttServer(force) {
     if (sttAvailable) {
       sttLastError = '';
       sttLastUrl = '';
+      sttField = (data && typeof data.field === 'string' && data.field) ? data.field : 'file';
       sttReprobeStep = 0;
       if (sttReprobeTimer) { clearTimeout(sttReprobeTimer); sttReprobeTimer = null; }
     } else {
@@ -3031,7 +3035,10 @@ function insertTranscript(text) {
 async function transcribeMicBlob(blob) {
   const form = new FormData();
   const ext = blob && blob.type && blob.type.includes('webm') ? 'webm' : 'audio';
-  form.append('audio', blob, `dictation.${ext}`);
+  // Field name comes from the STT proxy health payload (BIZAGENT_STT_FIELD on
+  // the server, default "file" for oddbeaker-stt). Sending the wrong name made
+  // the FastAPI upstream reject every recording with 422 "Field required".
+  form.append(sttField, blob, `dictation.${ext}`);
   let res;
   try {
     res = await fetch('/api/stt/transcribe', {

@@ -18,10 +18,18 @@ const { URL } = require("url");
 
 const DEFAULT_STT_URL = "http://127.0.0.1:9202";
 const DEFAULT_TIMEOUT_MS = 60000;
+/** Multipart field name the upstream STT service expects for the audio blob.
+ * oddbeaker-stt (FastAPI) expects `file`; configurable for other backends. */
+const DEFAULT_STT_FIELD = "file";
 
 function sttBaseUrl() {
   const raw = (process.env.BIZAGENT_STT_URL || DEFAULT_STT_URL).trim();
   return raw.replace(/\/+$/, "") || DEFAULT_STT_URL;
+}
+
+function sttFieldName() {
+  const raw = (process.env.BIZAGENT_STT_FIELD || "").trim();
+  return /^[A-Za-z0-9_-]+$/.test(raw) ? raw : DEFAULT_STT_FIELD;
 }
 
 function sttTimeoutMs() {
@@ -113,6 +121,7 @@ async function sttHealth() {
       ok: true,
       available: true,
       url: sttBaseUrl(),
+      field: sttFieldName(),
       upstream: json,
     };
   } catch (err) {
@@ -175,7 +184,9 @@ async function sttTranscribe(opts) {
 
 module.exports = {
   DEFAULT_STT_URL,
+  DEFAULT_STT_FIELD,
   sttBaseUrl,
+  sttFieldName,
   sttHealth,
   sttTranscribe,
   requestStt,
