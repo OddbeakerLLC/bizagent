@@ -3563,6 +3563,8 @@ const need = [
   ['slash-separated tokens', /and\/or.*and or/s],
   ['paths and identifiers', /control-plane\/lib/s],
   ['clock times', /11:30 pm.*eleven thirty P M/s],
+  ['UTC timestamps', /09:34Z.*nine thirty four UTC/s],
+  ['time beats ratio', /never speak a valid clock time as "9 of 34"/s],
   ['elapsed times vs durations', /two minutes thirty seconds/s],
   ['dates untouched', /Dates are not clock times/s],
   ['abbreviations', /e\.g\..*for example/s],
@@ -4230,6 +4232,20 @@ const eqCases = [
   ['p 9:16', p('9:16'), '9 by 16'],
   ['p 16:10', p('16:10'), '16 by 10'],
   ['p 1920:1080', p('1920:1080'), '1920 by 1080'],
+  // UTC / Zulu timestamps (hub dispatch 2026-12-23): trailing Z reads "UTC",
+  // never glued to the minutes and never a ratio ("9 of 34").
+  ['p utc Z', p('09:34Z'), 'nine hours, thirty four minutes UTC'],
+  ['p utc z', p('09:34z'), 'nine hours, thirty four minutes UTC'],
+  ['p utc word', p('09:34 UTC'), 'nine hours, thirty four minutes UTC'],
+  ['p utc double', p('09:34Z UTC'), 'nine hours, thirty four minutes UTC'],
+  ['p utc hms', p('12:34:56Z'), 'twelve hours, thirty four minutes, fifty six seconds UTC'],
+  // Leading-zero / valid clock hour beats the one-digit ratio catch-all.
+  ['p clock lead0', p('09:05'), 'nine hours, five minutes'],
+  ['p clock 23:59', p('23:59'), 'twenty three hours, fifty nine minutes'],
+  // Genuine ratios keep reading "by" (explicit ratio set wins for
+  // non-leading-zero hours).
+  ['p ratio 3:4', p('3:4'), '3 by 4'],
+  ['p ratio 1:2', p('1:2'), '1 by 2'],
   // Additional implemented cases.
   ['p kmh', p('90km/h'), '90 kilometers per hour'],
   ['p kmh sp', p('90 km/h'), '90 kilometers per hour'],

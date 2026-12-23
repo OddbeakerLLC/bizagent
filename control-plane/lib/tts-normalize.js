@@ -53,6 +53,8 @@ const SYSTEM_PROMPT = [
   '- Slash-separated tokens: "and/or" -> "and or"; "input/output" -> "input output"; "24/7" -> "twenty-four seven".',
   '- Paths and identifiers: "control-plane/lib" -> "control plane slash lib"; "server.js" -> "server dot J S"; "user_id" -> "user underscore i d".',
   '- Clock times: "11:30 pm" -> "eleven thirty P M"; "09:15" in a schedule context -> "nine fifteen"; "14:00" in a schedule context -> "fourteen hundred".',
+  '- UTC / Zulu timestamps: "09:34Z", "09:34z", "09:34 UTC" -> "nine thirty four UTC" — the trailing Z means UTC, always speak the token as a time of day.',
+  '- Time beats ratio: a colon token is a TIME OF DAY whenever the hour is 00-23 and the minutes are 00-59 (including a leading-zero hour like "09:05") — never speak a valid clock time as "9 of 34" or "9 out of 34". Read a colon pair as a ratio ("3 to 4", "16 by 9") only when the surrounding text clearly makes it one (scores, odds, aspect ratios) or the hour is outside 00-23.',
   '- Elapsed times: "2:30" when it means a duration -> "two minutes thirty seconds"; "1:05:30" -> "one hour five minutes thirty seconds".',
   '- Durations already written as words ("11 hours and 30 minutes", "90 seconds") stay unchanged.',
   '- Dates are not clock times: leave "2026-11-28" or "November 28" unchanged.',

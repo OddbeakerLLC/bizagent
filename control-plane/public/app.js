@@ -1984,26 +1984,32 @@ function pronounceSlashColonTokens(t) {
 
   // Clock times: "12:34:56" → "twelve hours, thirty four minutes, fifty six
   // seconds"; "12:34" → "twelve hours, thirty four minutes" (singular forms
-  // when the component is 1). Out-of-range or ratio-shaped tokens read "by".
-  t = t.replace(/(^|[^\/.\w:])(\d{1,2}):(\d{1,2}):(\d{1,2})(?![\d:])/g, (m, pre, h, mi, s) => {
+  // when the component is 1). An optional trailing Z/UTC marker ("09:34Z",
+  // hub dispatch 2026-12-23) is spoken as "UTC". Out-of-range or ratio-shaped
+  // tokens read "by".
+  t = t.replace(/(^|[^\/.\w:])(\d{1,2}):(\d{1,2}):(\d{1,2})((?:[Zz](?: ?UTC)?| ?UTC)(?![A-Za-z]))?(?![\d:])/g, (m, pre, h, mi, s, z) => {
     const hh = +h; const mm = +mi; const ss = +s;
     if (hh <= 23 && mm <= 59 && ss <= 59) {
       return `${pre}${speakNumberWords(hh)} ${hh === 1 ? 'hour' : 'hours'}, `
         + `${speakNumberWords(mm)} ${mm === 1 ? 'minute' : 'minutes'}, `
-        + `${speakNumberWords(ss)} ${ss === 1 ? 'second' : 'seconds'}`;
+        + `${speakNumberWords(ss)} ${ss === 1 ? 'second' : 'seconds'}${z ? ' UTC' : ''}`;
     }
-    return `${pre}${hh} by ${mm} by ${ss}`;
+    return `${pre}${hh} by ${mm} by ${ss}${z || ''}`;
   });
-  t = t.replace(/(^|[^\/.\w:])(\d{1,4}):(\d{1,4})(?![\d:])/g, (m, pre, a, b) => {
+  // Precedence (hub dispatch 2026-12-23): a valid clock shape wins over the
+  // generic one-digit ratio catch-all — a leading-zero hour ("09:05") or any
+  // 00-23 hour with 00-59 minutes reads as a time, never "9 by 5". The
+  // explicit SPEECH_RATIO_COLONS set still wins for non-leading-zero hours
+  // ("3:4" scorelines, "16:9" aspect ratios).
+  t = t.replace(/(^|[^\/.\w:])(\d{1,4}):(\d{1,4})((?:[Zz](?: ?UTC)?| ?UTC)(?![A-Za-z]))?(?![\d:])/g, (m, pre, a, b, z) => {
     const aa = +a; const bb = +b;
-    if (SPEECH_RATIO_COLONS.has(`${aa}:${bb}`) || (bb >= 1 && bb <= 9)) {
-      return `${pre}${aa} by ${bb}`;
-    }
-    if (aa <= 23 && bb <= 59) {
+    const clockShaped = aa <= 23 && bb <= 59;
+    const leadingZeroHour = a.length === 2 && a[0] === '0';
+    if (clockShaped && (leadingZeroHour || !SPEECH_RATIO_COLONS.has(`${aa}:${bb}`))) {
       return `${pre}${speakNumberWords(aa)} ${aa === 1 ? 'hour' : 'hours'}, `
-        + `${speakNumberWords(bb)} ${bb === 1 ? 'minute' : 'minutes'}`;
+        + `${speakNumberWords(bb)} ${bb === 1 ? 'minute' : 'minutes'}${z ? ' UTC' : ''}`;
     }
-    return `${pre}${aa} by ${bb}`;
+    return `${pre}${aa} by ${bb}${z || ''}`;
   });
   return t;
 }
