@@ -107,6 +107,8 @@ confirm() {
 # Paths restored from framework on repair / upgrade (relative to hub / source root).
 # Keep in sync with scripts/upgrade.sh FRAMEWORK_PATHS.
 # Never includes cli.json, registry.json, or other operator state.
+# Exception: package.json / package-lock.json are merge-restored (see
+# MERGE_JSON_FILES below) so hub-added dependencies survive repair/upgrade.
 FRAMEWORK_PATHS=(
   control-plane
   scripts
@@ -139,6 +141,28 @@ FRAMEWORK_PATHS=(
 MERGE_PATHS=(
   docs
 )
+
+# Framework FILES restored merge-style (JSON-aware): package.json and
+# package-lock.json are merged instead of wipe-and-copied — the framework
+# tree is authoritative (framework deps/versions win conflicts), but deps the
+# operator/agent added to the hub (e.g. required by private-only overlay
+# modules) survive every repair/upgrade instead of being silently dropped
+# (a wiped dep made the hub crash on start until manually re-added). Merge is
+# best-effort: on any error repair falls back to the plain framework copy.
+# Keep in sync with scripts/upgrade.sh MERGE_JSON_FILES.
+MERGE_JSON_FILES=(
+  package.json
+  package-lock.json
+)
+
+# Is $1 listed in MERGE_JSON_FILES?
+is_merge_json() {
+  local p="$1" m
+  for m in "${MERGE_JSON_FILES[@]}"; do
+    [[ "$p" == "$m" ]] && return 0
+  done
+  return 1
+}
 
 # Ops paths never clobbered by repair; restored by restore-ops when requested.
 # library/ is local operator content (plans/specs) — never overwritten by repair.
@@ -492,8 +516,25 @@ do_repair() {
         copy_tree "$FRAMEWORK_SRC/$path" "$HUB/$path"
       fi
     elif [[ -f "$FRAMEWORK_SRC/$path" ]]; then
-      log "  restore file $path"
-      copy_file "$FRAMEWORK_SRC/$path" "$HUB/$path"
+      if is_merge_json "$path" && [[ -f "$HUB/$path" ]] \
+         && [[ -f "$HUB/scripts/merge-package-json.js" ]] \
+         && command -v node >/dev/null 2>&1; then
+        # Merge-restored: framework deps win conflicts, hub-added deps are
+        # preserved (scripts/ was restored earlier in this loop, so the
+        # merge helper is the fresh framework copy).
+        log "  restore file $path (merge — hub-added deps preserved)"
+        if node "$HUB/scripts/merge-package-json.js" \
+             "$FRAMEWORK_SRC/$path" "$HUB/$path" "$HUB/$path.merge-tmp" >/dev/null 2>&1; then
+          mv "$HUB/$path.merge-tmp" "$HUB/$path"
+        else
+          rm -f "$HUB/$path.merge-tmp"
+          log "  WARN: $path merge failed — falling back to plain framework copy"
+          copy_file "$FRAMEWORK_SRC/$path" "$HUB/$path"
+        fi
+      else
+        log "  restore file $path"
+        copy_file "$FRAMEWORK_SRC/$path" "$HUB/$path"
+      fi
     else
       log "  skip missing $path (not in source)"
       skipped_paths=$((skipped_paths + 1))

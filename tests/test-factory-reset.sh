@@ -23,6 +23,14 @@ grep -q "MERGE_PATHS" "$SCRIPT" || fail "factory-reset.sh missing MERGE_PATHS (d
 grep -q "MERGE_PATHS" "$ROOT/scripts/upgrade.sh" || fail "upgrade.sh missing MERGE_PATHS (keep-in-sync with factory-reset.sh)"
 grep -q "copy_tree_merge" "$SCRIPT" || fail "factory-reset.sh missing copy_tree_merge implementation"
 
+# package.json / package-lock.json merge restore: declared in both scripts
+# (keep-in-sync rule), the merge helper exists, and the repair loop branches
+# on it (hub-added deps must survive repair/upgrade instead of being wiped).
+grep -q "MERGE_JSON_FILES" "$SCRIPT" || fail "factory-reset.sh missing MERGE_JSON_FILES (package.json merge restore)"
+grep -q "MERGE_JSON_FILES" "$ROOT/scripts/upgrade.sh" || fail "upgrade.sh missing MERGE_JSON_FILES (keep-in-sync with factory-reset.sh)"
+[ -f "$ROOT/scripts/merge-package-json.js" ] || fail "scripts/merge-package-json.js missing"
+grep -q "merge-package-json.js" "$SCRIPT" || fail "factory-reset.sh repair loop does not invoke merge-package-json.js"
+
 # Hub prompt fence (companion policy)
 grep -q "user-gated" "$ROOT/control-plane/lib/hub-memory.js" \
   || fail "hub runtime prompt missing user-gated hub-mod fence"
@@ -62,9 +70,69 @@ mkdir -p "$TMP/fw/control-plane/public" "$TMP/fw/scripts" "$TMP/fw/templates" "$
 echo 'GOOD_CP' >"$TMP/fw/control-plane/public/app.js"
 echo '#!/bin/bash' >"$TMP/fw/scripts/factory-reset.sh"
 cp "$ROOT/scripts/factory-reset.sh" "$TMP/fw/scripts/factory-reset.sh"
+cp "$ROOT/scripts/merge-package-json.js" "$TMP/fw/scripts/merge-package-json.js"
 chmod +x "$TMP/fw/scripts/"*.sh 2>/dev/null || true
 echo 'dispatch {{slug}}' >"$TMP/fw/templates/dispatch.md.template"
 echo 'FRAMEWORK_DOC_NEW' >"$TMP/fw/docs/ARCHITECTURE.md"
+# package.json / package-lock.json: framework source ships its own deps; the
+# hub additionally carries an operator-added dep (the regression: wipe-and-copy
+# used to drop it on every repair). Framework version wins the express conflict.
+cat >"$TMP/fw/package.json" <<'EOF'
+{
+  "name": "bizagent",
+  "dependencies": {
+    "express": "^9.9.9"
+  }
+}
+EOF
+cat >"$TMP/fw/package-lock.json" <<'EOF'
+{
+  "name": "bizagent",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "bizagent",
+      "dependencies": {
+        "express": "^9.9.9"
+      }
+    },
+    "node_modules/express": {
+      "version": "9.9.9"
+    }
+  }
+}
+EOF
+cat >"$TMP/hub/package.json" <<'EOF'
+{
+  "name": "hub",
+  "_operator_note": "hub-added deps below survive repair (merge restore)",
+  "dependencies": {
+    "express": "^4.21.2",
+    "imapflow": "^2.15.1"
+  }
+}
+EOF
+cat >"$TMP/hub/package-lock.json" <<'EOF'
+{
+  "name": "hub",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "hub",
+      "dependencies": {
+        "express": "^4.21.2",
+        "imapflow": "^2.15.1"
+      }
+    },
+    "node_modules/express": {
+      "version": "4.21.2"
+    },
+    "node_modules/imapflow": {
+      "version": "2.15.1"
+    }
+  }
+}
+EOF
 # Provide hub-memory so regen can load if node path exists — optional
 mkdir -p "$TMP/fw/control-plane/lib"
 # Minimal stub so require doesn't crash badly if called — copy real if small enough
@@ -116,6 +184,26 @@ grep -q 'OVERLAY_MODULE_KEEP' "$TMP/hub/control-plane/lib/overlay-module.js" \
 # …and the preserve list is the only escape — unlisted framework-path files go.
 [[ ! -e "$TMP/hub/control-plane/lib/unlisted-module.js" ]] \
   || fail "repair kept an unlisted control-plane file (preserve list not the only escape)"
+
+# package.json merge restore: framework deps win conflicts, hub-added deps
+# survive (regression for the wipe-and-copy that dropped operator deps on
+# every repair/upgrade).
+grep -q '"express": "\^9.9.9"' "$TMP/hub/package.json" \
+  || fail "repair did not restore framework package.json dep (framework must win conflicts)"
+grep -q '"imapflow"' "$TMP/hub/package.json" \
+  || fail "repair wiped a hub-added dependency from package.json (merge restore regression)"
+grep -q '"_operator_note"' "$TMP/hub/package.json" \
+  || fail "repair lost a hub-only package.json top-level key (merge must preserve hub-only keys)"
+# package-lock.json merge restore: hub-only lock entries + root deps survive,
+# framework entries win conflicts.
+node -e '
+  const lock = require(process.argv[1]);
+  const pkgs = lock.packages || {};
+  if (!pkgs["node_modules/imapflow"]) { console.error("hub-only lock entry wiped"); process.exit(1); }
+  if (!pkgs[""] || !pkgs[""].dependencies || !pkgs[""].dependencies.imapflow) { console.error("root lock deps lost hub-added dep"); process.exit(1); }
+  if (pkgs["node_modules/express"].version !== "9.9.9") { console.error("framework lock entry did not win conflict"); process.exit(1); }
+' "$TMP/hub/package-lock.json" \
+  || fail "package-lock.json merge restore broken"
 
 # Ops .gitignore: repair must restore the OPS_HUB_GITIGNORE section (the fake
 # hub and the framework source both start without a .gitignore).

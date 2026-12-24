@@ -19,6 +19,8 @@
 #   AGENT.md, NIGHTLY.md, WEEKLY.md, README.md, LICENSE, deploy.sh, viewlog.sh, …
 #   docs/ is restored merge-style: framework docs are overwritten with upstream
 #   state, but operator/agent-created files in docs/ are preserved (MERGE_PATHS).
+#   package.json / package-lock.json are merge-restored too (MERGE_JSON_FILES):
+#   framework deps win conflicts, hub-added dependencies survive the upgrade.
 #
 # Usage:
 #   scripts/upgrade.sh [--hub PATH] [--source PATH|URL] [--ref REF]
@@ -132,6 +134,16 @@ FRAMEWORK_PATHS=(
 # to factory-reset repair, this list documents/declares the behavior here.
 MERGE_PATHS=(
   docs
+)
+
+# Framework files factory-reset.sh repair merges instead of wipe-and-copy
+# (framework deps/versions win conflicts, hub-added dependencies preserved —
+# e.g. deps required by private-only overlay modules). Keep in sync with
+# factory-reset.sh MERGE_JSON_FILES — upgrade delegates the actual copy to
+# factory-reset repair; this list documents/declares the behavior here.
+MERGE_JSON_FILES=(
+  package.json
+  package-lock.json
 )
 
 PRESERVE_PATHS=(
