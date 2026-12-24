@@ -250,6 +250,16 @@ grep -q "logsPaneEl" "$ROOT/control-plane/public/logs.js" \
   || fail "logs page tick must use a cached pane element (no per-tick getElementById)"
 grep -q "20261218-scroll-30fps" "$ROOT/control-plane/public/logs.html" \
   || fail "logs.html missing logs.js cache-bust"
+# Mobile single-line thinking header (2026-12-24): on narrow viewports the
+# logs chrome (title, auth status, Follow, Clear, Agent filter) sits on ONE
+# row — the old stacked multi-row banner is gone.
+LOGS_MOBILE_CSS=$(awk '/@media \(max-width: 760px\)/{f=1; print; next} f{print} f&&/^}/{f=0}' "$ROOT/control-plane/public/styles.css")
+printf '%s\n' "$LOGS_MOBILE_CSS" | grep -q "Single-line header" \
+  || fail "logs mobile header missing the single-line chrome block"
+printf '%s\n' "$LOGS_MOBILE_CSS" | awk '/\.logs-topbar \{/,/}/' | grep -q "flex-direction: row" \
+  || fail "logs mobile topbar must be a single row (no stacked banner)"
+printf '%s\n' "$LOGS_MOBILE_CSS" | awk '/\.logs-chrome \{/,/}/' | grep -q "flex-direction: row" \
+  || fail "logs mobile chrome must lay out topbar and filters on one line"
 # Tail-on-select (2026-12-08): selecting a specific file opens the stream WITH
 # the server's historical backfill (last ~32 KB, then live); 'All' stays
 # live-only (backfill=0) — clear-then-stream from empty.
@@ -1836,6 +1846,7 @@ const {
   LAUNCH_ACK_TEXT,
   postLaunchAck,
   readUserInboxMessages,
+  saveConversation,
   STATUS_ERROR_KIND,
   supersedeLaunchAcks,
 } = require(`${root}/control-plane/lib/conversations`);
@@ -2784,6 +2795,130 @@ if (!fifoTurnText.includes(opReserved)) {
   console.error('buildHubTurnPrompt without opts should still pick operator cid', fifoTurnText.slice(0, 600));
   process.exit(54);
 }
+for (const name of fs.readdirSync(path.join(hub, 'inbox'))) {
+  if (name.endsWith('.md')) fs.unlinkSync(path.join(hub, 'inbox', name));
+}
+
+// --- per-conversation batching: a hub turn must not see other conversations' mail ---
+// (2026-12-24 operator bug report: the turn prompt inlined ALL pending mail, so
+// an over-eager archive step swept other conversations' mail — including mail
+// that arrived mid-generation — unread. Restores the 2026-12-13 batching that
+// the rework step-4 rewrite accidentally dropped.)
+fs.mkdirSync(path.join(hub, 'inbox', 'archive'), { recursive: true });
+const batchConvA = createConversation(hub, 'BatchConvA');
+const batchConvB = createConversation(hub, 'BatchConvB');
+fs.writeFileSync(path.join(hub, 'inbox', '2026-09-17-operator-batch-a.md'), `---
+from: operator
+to: hub
+date: 2026-09-17
+subject: conv a mail
+conversation_id: ${batchConvA.id}
+---
+
+question for conv A
+`);
+fs.writeFileSync(path.join(hub, 'inbox', '2026-09-17-home-control-batch-b.md'), `---
+from: home-control
+to: hub
+date: 2026-09-17
+subject: conv b report
+conversation_id: ${batchConvB.id}
+---
+
+report for conv B
+`);
+const batchTurnA = buildHubTurnPrompt(hub, { conversationId: batchConvA.id });
+const batchTurnAText = fs.readFileSync(batchTurnA, 'utf8');
+if (!batchTurnAText.includes('2026-09-17-operator-batch-a.md')) {
+  console.error('turn prompt lost its own conversation mail (batching regression)');
+  process.exit(55);
+}
+if (batchTurnAText.includes('2026-09-17-home-control-batch-b.md')) {
+  console.error('turn prompt swept another conversation\'s mail into this turn (batching regression)');
+  process.exit(56);
+}
+const batchTurnB = buildHubTurnPrompt(hub, { conversationId: batchConvB.id });
+const batchTurnBText = fs.readFileSync(batchTurnB, 'utf8');
+if (!batchTurnBText.includes('2026-09-17-home-control-batch-b.md')
+  || batchTurnBText.includes('2026-09-17-operator-batch-a.md')) {
+  console.error('per-conversation batching not symmetric', batchTurnBText.slice(0, 600));
+  process.exit(57);
+}
+// The archive instruction must be scoped: only listed files, only after the reply.
+if (!batchTurnAText.includes('Never archive any other inbox file')) {
+  console.error('turn prompt archive step is not scoped to the listed pending mail');
+  process.exit(58);
+}
+for (const name of fs.readdirSync(path.join(hub, 'inbox'))) {
+  if (name.endsWith('.md')) fs.unlinkSync(path.join(hub, 'inbox', name));
+}
+
+// --- restore unanswered operator mail archived during a failed/over-eager turn ---
+// Operator mail for a conversation that the hub never replied to must come back
+// out of inbox/archive/ when a turn for that conversation is built — otherwise
+// the message vanishes (archived mid-generation / archived before a failed
+// reply write) and the retry has nothing to answer.
+const restoreConv = createConversation(hub, 'RestoreConv');
+appendMessage(hub, restoreConv.id, 'user', 'first question');
+appendMessage(hub, restoreConv.id, 'hub', 'first answer');
+// Backdate the hub reply so the archived mail below can carry a real
+// (past) mtime NEWER than the newest reply — the unanswered signature.
+const restoreConvObj = getConversation(hub, restoreConv.id);
+const restoreReplyIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+for (const msg of restoreConvObj.messages) msg.created_at = restoreReplyIso;
+saveConversation(hub, restoreConvObj);
+const restoreReplyTs = Date.parse(restoreReplyIso);
+const restoreArchivedPath = path.join(hub, 'inbox', 'archive', '2026-09-18-operator-restore-vanished.md');
+fs.writeFileSync(restoreArchivedPath, `---
+from: operator
+to: hub
+date: 2026-09-18
+subject: console message
+conversation_id: ${restoreConv.id}
+---
+
+vanished prompt — never answered
+`);
+// Arrived AFTER the hub's last reply → unanswered → must be restored.
+fs.utimesSync(restoreArchivedPath, new Date(restoreReplyTs + 60000), new Date(restoreReplyTs + 60000));
+// Control: older operator mail the hub already answered stays archived.
+const answeredArchivedPath = path.join(hub, 'inbox', 'archive', '2026-09-17-operator-restore-answered.md');
+fs.writeFileSync(answeredArchivedPath, `---
+from: operator
+to: hub
+date: 2026-09-17
+subject: console message
+conversation_id: ${restoreConv.id}
+---
+
+already answered prompt
+`);
+fs.utimesSync(answeredArchivedPath, new Date(restoreReplyTs - 60000), new Date(restoreReplyTs - 60000));
+const restoreTurn = buildHubTurnPrompt(hub, { conversationId: restoreConv.id });
+const restoreTurnText = fs.readFileSync(restoreTurn, 'utf8');
+if (!fs.existsSync(path.join(hub, 'inbox', '2026-09-18-operator-restore-vanished.md'))) {
+  console.error('unanswered operator mail was not restored from the archive');
+  process.exit(59);
+}
+if (fs.existsSync(answeredArchivedPath) === false) {
+  console.error('already-answered operator mail must stay archived');
+  process.exit(60);
+}
+if (!restoreTurnText.includes('2026-09-18-operator-restore-vanished.md')) {
+  console.error('restored mail missing from the turn prompt built after restore');
+  process.exit(61);
+}
+if (restoreTurnText.includes('2026-09-17-operator-restore-answered.md')) {
+  console.error('answered archived mail must not be resurrected into the turn');
+  process.exit(62);
+}
+// Idempotence: a second build must not duplicate or re-move anything.
+buildHubTurnPrompt(hub, { conversationId: restoreConv.id });
+if (!fs.existsSync(path.join(hub, 'inbox', '2026-09-18-operator-restore-vanished.md'))) {
+  console.error('restored mail vanished on a second build (restore not idempotent)');
+  process.exit(63);
+}
+fs.rmSync(path.join(hub, 'inbox', 'archive'), { recursive: true, force: true });
 for (const name of fs.readdirSync(path.join(hub, 'inbox'))) {
   if (name.endsWith('.md')) fs.unlinkSync(path.join(hub, 'inbox', name));
 }

@@ -182,7 +182,7 @@ function deriveHubRuntimePrompt(hub) {
     '## This-turn order (outbox-first)',
     '',
     '1. **Answer first** via reserved body (or write-message fallback). Success = reserved body non-empty.',
-    '2. **Then housekeep:** archive handled `inbox/*.md` immediately. Agent→hub: one summary per mail id; already summarized → just archive.',
+    '2. **Then housekeep:** archive only handled mail — never unread or mid-turn arrivals. Agent→hub: one summary per mail id; already summarized → just archive.',
     '3. Session memory is **CP-owned** — do not rewrite. Optional journal only after.',
     '',
     '## Message delivery (mandatory write path)',
@@ -569,19 +569,84 @@ function isConsoleOperatorMail(file, body) {
   return /operator-console-message/.test(path.basename(file || ''));
 }
 
+/** Only resurrect operator mail archived this recently (blast-radius bound). */
+const RESTORE_UNANSWERED_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
 /**
- * Conversation id for this hub turn.
- * Newest operator/user console mail wins (the chat the operator is waiting in);
- * else oldest pending mail with a conversation_id (FIFO agent reports).
+ * Mid-generation archive race (operator report 2026-12-24): a hub agent that
+ * archives "the inbox" at the end of a turn can sweep operator mail it never
+ * answered — mail that arrived while the turn was still generating, or mail
+ * archived before the reply write failed (hub_safety_fail no_reserved_body).
+ * The prompt vanishes and the retry turn has nothing to answer.
+ *
+ * Before building a turn for a conversation, move that conversation's archived
+ * OPERATOR mail back into the inbox when the hub has never replied after the
+ * mail arrived (mail timestamp newer than the newest hub reply in the
+ * transcript). Operator mail only: agent→hub reports may legitimately be
+ * handled without a transcript reply, so resurrecting those would duplicate
+ * summaries. Idempotent — restored mail is pending, not archived.
+ * Returns the number of messages restored.
  */
-function pickPendingConversationId(hub) {
+function restoreUnansweredOperatorMail(hub, conversationId) {
+  if (!conversationId) return 0;
+  const conversations = require('./conversations');
+  const conv = conversations.getConversation(hub, conversationId);
+  if (!conv || !Array.isArray(conv.messages)) return 0;
+  let newestReplyTs = 0;
+  for (const msg of conv.messages) {
+    if (!msg || msg.role !== 'hub') continue;
+    const ts = Date.parse(msg.created_at || 0);
+    if (Number.isFinite(ts) && ts > newestReplyTs) newestReplyTs = ts;
+  }
+  const floor = Math.max(newestReplyTs, Date.now() - RESTORE_UNANSWERED_MAX_AGE_MS);
+  const inboxDir = path.join(hub, 'inbox');
+  let restored = 0;
+  for (const file of listArchiveInboxFiles(hub)) {
+    try {
+      const name = path.basename(file);
+      const text = fs.readFileSync(file, 'utf8');
+      if (!isConsoleOperatorMail(file, text)) continue;
+      const meta = mailMeta(hub, file, text);
+      if (meta.conversationId !== conversationId) continue;
+      const v2 = parseMailFilename(name);
+      const ts = v2 && Number.isFinite(v2.timestampMs)
+        ? v2.timestampMs
+        : (Number.isFinite(fs.statSync(file).mtimeMs) ? fs.statSync(file).mtimeMs : 0);
+      if (!ts || ts <= floor || ts > Date.now()) continue;
+      let dest = path.join(inboxDir, name);
+      let bump = 0;
+      while (fs.existsSync(dest)) {
+        bump += 1;
+        dest = path.join(inboxDir, name.replace(/\.md$/, `-${bump}.md`));
+      }
+      fs.renameSync(file, dest);
+      restored += 1;
+      try {
+        logEvent(hub, {
+          event: 'hub_mail_restored',
+          conversation_id: conversationId,
+          file: path.basename(dest),
+          reason: 'archived_unanswered',
+        });
+      } catch (_err) { /* ignore */ }
+    } catch (_err) { /* skip unreadable/moved files */ }
+  }
+  return restored;
+}
+
+/**
+ * Resolve every pending hub-inbox mail to its conversation, once, with the
+ * shared resolver (resolveConversationForMail) — the single source both the
+ * turn-time conversation choice and the per-conversation mail batching use.
+ * Returns [{ file, cid, operator }] in pending (oldest-first) order.
+ */
+function resolvePendingMailConversations(hub) {
   // Lazy require: conversations → hub-memory at module load; this keeps the
   // route-time stamping and the turn-time choice on the SAME resolver.
   const conversations = require('./conversations');
   recoverPendingConversationIds(hub);
   const pending = listPendingInboxFiles(hub);
-  let oldest = '';
-  let newestOperator = '';
+  const out = [];
   for (const file of pending) {
     let body = '';
     try {
@@ -595,10 +660,24 @@ function pickPendingConversationId(hub) {
       to: meta.to,
       conversationId: meta.conversationId,
     });
-    const cid = resolved.conversationId;
-    if (!cid) continue;
-    if (!oldest) oldest = cid;
-    if (isConsoleOperatorMail(file, body)) newestOperator = cid;
+    if (!resolved.conversationId) continue;
+    out.push({ file, cid: resolved.conversationId, operator: isConsoleOperatorMail(file, body) });
+  }
+  return out;
+}
+
+/**
+ * Conversation id for this hub turn.
+ * Newest operator/user console mail wins (the chat the operator is waiting in);
+ * else oldest pending mail with a conversation_id (FIFO agent reports).
+ */
+function pickPendingConversationId(hub) {
+  const resolved = resolvePendingMailConversations(hub);
+  let oldest = '';
+  let newestOperator = '';
+  for (const item of resolved) {
+    if (!oldest) oldest = item.cid;
+    if (item.operator) newestOperator = item.cid;
   }
   return newestOperator || oldest || '';
 }
@@ -615,8 +694,55 @@ function buildHubTurnPrompt(hub, opts) {
   // Agent→hub mail often has no conversation_id. Steal one from archive
   // (same sender via from:/filename) so a cold launch cannot crash the CP.
   recoverPendingConversationIds(hub);
-  const pending = listPendingInboxFiles(hub);
-  const conversationIds = [];
+  // Resolve every pending mail to its conversation once (shared resolver —
+  // same source pickPendingConversationId uses), then choose the turn's
+  // conversation, then batch ONLY that conversation's mail into the prompt.
+  const resolvedPending = resolvePendingMailConversations(hub);
+  const pendingByCid = new Map();
+  for (const item of resolvedPending) {
+    if (!pendingByCid.has(item.cid)) pendingByCid.set(item.cid, []);
+    pendingByCid.get(item.cid).push(item.file);
+  }
+
+  // Prefer the id the dispatcher/daemon already chose (operator console mail).
+  // Fall back to newest operator mail, then oldest pending cid.
+  let convId = opts && opts.conversationId ? String(opts.conversationId).trim() : '';
+  if (!convId) {
+    convId = pickPendingConversationId(hub)
+      || (resolvedPending.length ? resolvedPending[0].cid : '');
+  }
+
+  // ALWAYS-WARM: conversation_id is guaranteed by dispatcher.getHubConversationId()
+  // If somehow missing, fail fast rather than cold-launch
+  if (!convId) {
+    throw new Error('hub-turn-prompt: conversation_id is required (warm-launch guarantee violated)');
+  }
+
+  // Mid-generation archive race (2026-12-24): a prior turn may have archived
+  // this conversation's operator mail without ever answering it (archived
+  // mid-generation, or archived before a reply write that then failed). Pull
+  // unanswered operator mail back into the inbox so THIS turn answers it
+  // instead of the retry failing again with nothing pending.
+  try { restoreUnansweredOperatorMail(hub, convId); } catch (_err) { /* best-effort */ }
+
+  // Re-resolve after the restore: resurrected mail must be picked up below.
+  const resolvedAfterRestore = resolvePendingMailConversations(hub);
+  const pendingByCidAfterRestore = new Map();
+  for (const item of resolvedAfterRestore) {
+    if (!pendingByCidAfterRestore.has(item.cid)) pendingByCidAfterRestore.set(item.cid, []);
+    pendingByCidAfterRestore.get(item.cid).push(item.file);
+  }
+
+  // Per-conversation batching (2026-12-13, restored 2026-12-24): a hub turn
+  // reports only mail that belongs to its own conversation — the conversation
+  // this turn is attributed to. Mail from other products/conversations stays
+  // pending and gets its own hub turn (dispatch re-fires on undispatched
+  // pending mail); it must never be swept into another chat's turn, where an
+  // over-eager archive step would swallow it unread. Fallback to all pending
+  // mail only if the filter somehow empties the set (race: mail archived
+  // between choice and build).
+  let pending = pendingByCidAfterRestore.get(convId) || [];
+  if (!pending.length) pending = listPendingInboxFiles(hub);
   const mailBlocks = pending.map((file) => {
     let body = '';
     try {
@@ -624,8 +750,6 @@ function buildHubTurnPrompt(hub, opts) {
     } catch (_err) {
       body = `_unreadable: ${file}_`;
     }
-    const cid = mailMeta(hub, file, body).conversationId;
-    if (cid) conversationIds.push(cid);
     return [
       `### ${path.basename(file)}`,
       '',
@@ -635,19 +759,6 @@ function buildHubTurnPrompt(hub, opts) {
       '',
     ].join('\n');
   });
-
-  // Prefer the id the dispatcher/daemon already chose (operator console mail).
-  // Fall back to newest operator mail, then oldest pending cid.
-  let convId = opts && opts.conversationId ? String(opts.conversationId).trim() : '';
-  if (!convId) {
-    convId = pickPendingConversationId(hub) || (conversationIds.length ? conversationIds[0] : '');
-  }
-
-  // ALWAYS-WARM: conversation_id is guaranteed by dispatcher.getHubConversationId()
-  // If somehow missing, fail fast rather than cold-launch
-  if (!convId) {
-    throw new Error('hub-turn-prompt: conversation_id is required (warm-launch guarantee violated)');
-  }
 
   // Per-chat session memory: `.bizagent/sessions/<conv-id>.md`, scoped to the
   // products bound to this chat (written only on mutation, not on poll).
@@ -735,7 +846,7 @@ function buildHubTurnPrompt(hub, opts) {
     '### Order',
     '1. Read **Pending mail** and **Session excerpt** below (already inlined — avoid tool-reads unless needed).',
     '2. Deliver operator-visible text via reserved body file or `scripts/write-message.sh` (never free-form outbox; never stdout-only).',
-    '3. Archive each handled inbox message to `inbox/archive/` by its exact filename (e.g. `scripts/bx.sh archive hub <file>.md`). Never bulk-archive with a glob or a whole-inbox `mv` — mail that arrived while this turn was running is not in **Pending mail** above; leave it pending so it gets its own dispatch and reply.',
+    '3. AFTER the reply is successfully written, archive ONLY the pending inbox files listed under **Pending mail** above (by exact filename, e.g. `scripts/bx.sh archive hub <file>.md`) to `inbox/archive/`. Never archive any other inbox file — mail that arrived while this turn was running is not in **Pending mail** above; leave it pending so it gets its own dispatch and reply. Never bulk-archive with a glob or a whole-inbox `mv`. If the reply write failed or you are unsure, archive nothing.',
     '4. Do not implement product work; do not edit hub machinery unless the operator explicitly asked; do not rewrite session memory.',
     '5. Setup/interview only when registry is **minimal/UNBUILT** or pending mail is first-run seed — never full §1 rebuild on a configured hub.',
     '',
@@ -1070,6 +1181,8 @@ module.exports = {
   mailMeta,
   pickPendingConversationId,
   recoverPendingConversationIds,
+  resolvePendingMailConversations,
+  restoreUnansweredOperatorMail,
   resetHubSession,
   sessionExcerptForTurnPrompt,
   visionTurnBlock,
