@@ -56,8 +56,11 @@ grep -q 'data-action="quarantine"' "$ROOT/control-plane/public/app.js" \
   || fail "console missing quarantine Re-dispatch/Discard buttons"
 grep -q 'data-action="model"' "$ROOT/control-plane/public/app.js" \
   || fail "console missing Switch-model button"
-grep -q "This week's incidents" "$ROOT/control-plane/public/app.js" \
-  || fail "console missing weekly incident-digest card"
+# 2026-12-24 operator request: the weekly incident-digest line is gone from the
+# status area (server still computes incident_digest for logs/other consumers).
+if grep -q "This week's incidents" "$ROOT/control-plane/public/app.js"; then
+  fail "weekly incident-digest card must stay removed from the status area"
+fi
 grep -q "turnAgeSecsOf" "$ROOT/control-plane/public/app.js" \
   || fail "console missing turn-age label on agent lights"
 grep -q "tickTurnAges" "$ROOT/control-plane/public/app.js" \
@@ -68,7 +71,7 @@ grep -q "e.detail" "$ROOT/control-plane/public/app.js" \
   || fail "console error cards do not render captured stderr detail"
 grep -q "agent-run-now" "$ROOT/control-plane/public/app.js" \
   || fail "console missing Run-now button for idle agents"
-grep -q "20261121-agent-status-tiers" "$ROOT/control-plane/public/index.html" \
+grep -q "20261224-attention-line" "$ROOT/control-plane/public/index.html" \
   || fail "index.html missing cache-bust for the resilience UI"
 grep -q "health-banner-action" "$ROOT/control-plane/public/styles.css" \
   || fail "styles missing health-banner-action"

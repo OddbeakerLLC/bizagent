@@ -95,16 +95,49 @@ fs.rmSync(hub, { recursive: true, force: true });
 console.log("  ok: cross-chat-alerts");
 ' || fail "cross-chat-alerts node test"
 
-# Client: the top banner surfaces reply attention; the badge keeps error/pointer.
+# Client: the top banner surfaces reply attention as ONE line with one hyperlink
+# per agent (2026-12-24 operator request); the badge keeps error/pointer.
 APP="$ROOT/control-plane/public/app.js"
 grep -q "bannerAttentionItems" "$APP" || fail "app.js missing bannerAttentionItems"
-grep -q "Response needs your attention" "$APP" || fail "app.js missing attention banner card"
 grep -q "if (alert.kind === 'reply') return false;" "$APP" || fail "badge no longer excludes reply kind"
-grep -q "attentionHtml" "$APP" || fail "banner does not render attention cards"
-# 2026-11-21 "NaNd ago" fix: the attention card parses the alert's ISO ts via
-# bannerTimeAgo and omits the segment entirely when it is unparseable.
-grep -q "const when = bannerTimeAgo(a.ts)" "$APP" || fail "attention card does not route ts through bannerTimeAgo"
-grep -q 'when ? ` · ${bannerEscape(when)}` : '"''" "$APP" || fail "attention card does not omit an unparseable timestamp"
-grep -q "20261121-agent-status-tiers" "$ROOT/control-plane/public/index.html" || fail "index.html cache-bust missing"
+grep -q "Agents need your attention" "$APP" || fail "app.js missing single-line attention status"
+if grep -q "Response needs your attention" "$APP"; then
+  fail "old per-card 'Response needs your attention' text must stay removed"
+fi
+grep -q "attentionAgentItems" "$APP" || fail "app.js missing attention dedupe helper"
+grep -q "cross-chat-alert-link health-banner-attention-link" "$APP" \
+  || fail "attention links do not reuse the cross-chat jump/clear handler"
+grep -q "attentionLineHtml" "$APP" || fail "banner does not render the attention line"
+# 2026-12-24 two-line amendment: red errors/warnings line + yellow attention
+# line and nothing else — the container itself carries no color class.
+grep -q 'health-banner-line health-banner-red' "$APP" || fail "errors/warnings line missing (red)"
+grep -q 'health-banner-line health-banner-yellow' "$APP" || fail "attention line missing (yellow)"
+grep -q "el.className = 'health-banner';" "$APP" || fail "banner container must not carry a color class (lines do)"
+grep -q "20261224-attention-line" "$ROOT/control-plane/public/index.html" || fail "index.html cache-bust missing"
+
+# Unit: attentionAgentItems (pure, extracted from app.js) dedupes to one entry
+# per conversation and keeps a fallback label for unnamed chats.
+TEST_ROOT="$ROOT" node -e '
+const fs = require("fs");
+const assert = (cond, msg) => { if (!cond) { console.error("FAIL: " + msg); process.exit(1); } };
+const src = fs.readFileSync(process.env.TEST_ROOT + "/control-plane/public/app.js", "utf8");
+const start = src.indexOf("function attentionAgentItems(");
+assert(start !== -1, "attentionAgentItems not found");
+const end = src.indexOf("\n}", start);
+assert(end !== -1, "attentionAgentItems end not found");
+const fn = new Function("return (" + src.slice(start, end + 2) + ")")();
+const items = fn([
+  { kind: "reply", conversationId: "c1", conversation_name: "Home Control" },
+  { kind: "reply", conversationId: "c1", conversation_name: "Home Control" },
+  { kind: "reply", conversationId: "c2" },
+  null,
+  { kind: "reply", conversation_name: "no id" },
+]);
+assert(items.length === 2, "dedupe: one item per conversation, junk dropped");
+assert(items[0].id === "c1" && items[0].name === "Home Control", "first item keeps id + name");
+assert(items[1].id === "c2" && items[1].name === "another conversation", "unnamed chat falls back to a generic label");
+assert(fn([]).length === 0 && fn().length === 0, "empty/missing input yields no items");
+console.log("  ok: attentionAgentItems unit");
+' || fail "attentionAgentItems unit test"
 
 echo "  ok: cross-chat-alerts static"

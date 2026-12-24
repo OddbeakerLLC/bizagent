@@ -5072,12 +5072,27 @@ function bannerDisplayState(h) {
 let connectionLostShown = false;
 
 // Unread-reply attention (2026-11-19): replies that landed in a conversation
-// the operator is not viewing surface as banner cards (same visual treatment
-// as error cards). The badge keeps error/pointer lines only.
+// the operator is not viewing surface in the top health banner as a single
+// "Agents need your attention" line with one hyperlink per agent (2026-12-24).
+// The badge keeps error/pointer lines only.
 function bannerAttentionItems() {
   return crossChatAlertsCache.filter(
     (a) => a && a.kind === 'reply' && a.conversationId && a.conversationId !== currentConversation,
   );
+}
+
+// One hyperlink per agent conversation (2026-12-24): multiple unread replies
+// from the same chat collapse to a single link; chats without a stored name
+// fall back to a generic label. Pure — unit-tested in test-cross-chat-alerts.sh.
+function attentionAgentItems(attention) {
+  const items = [];
+  const seen = new Set();
+  for (const a of attention || []) {
+    if (!a || !a.conversationId || seen.has(a.conversationId)) continue;
+    seen.add(a.conversationId);
+    items.push({ id: a.conversationId, name: a.conversation_name || 'another conversation' });
+  }
+  return items;
 }
 
 /** Keys the banner is currently displaying (empty when the banner is hidden). */
@@ -5137,10 +5152,18 @@ function renderHealthBanner(h) {
   const staleLocks = state.staleLocks || [];
   const quarantinedMail = state.quarantinedMail || [];
   const repeatHolds = state.repeatHolds || [];
-  const digest = h && h.incident_digest && Number(h.incident_digest.total) > 0 ? h.incident_digest : null;
   const red = state.red;
   const yellow = state.yellow;
   const attention = bannerAttentionItems();
+  // Single-line attention status (2026-12-24 operator request): pending agent
+  // attention renders as ONE line — "Agents need your attention" followed by
+  // one hyperlink per agent conversation. Clicking a link opens that
+  // conversation (loadConversation clears its alerts), which removes that
+  // agent from the line; the remaining agents stay listed until clicked.
+  const attentionAgents = attentionAgentItems(attention);
+  const attentionLinksHtml = attentionAgents
+    .map((a) => `<button type="button" class="cross-chat-alert-link health-banner-attention-link" data-conv-id="${bannerEscape(a.id)}" title="Open the ${bannerEscape(a.name)} conversation">${bannerEscape(a.name)}</button>`)
+    .join(', ');
   if (!safeMode) safeModeNoteShown = false; // hub left safe mode — allow the quiet note again
   connectionLostShown = false;
   if (!red && !yellow && !queueHolds.length && !queueBackoffs.length && !attention.length) {
@@ -5149,8 +5172,13 @@ function renderHealthBanner(h) {
     syncChatBannerDedupe();
     return;
   }
+  // Two-line status area (2026-12-24 operator amendment): at most TWO lines —
+  // line 1 (red) carries errors/warnings inline with their one-click actions,
+  // line 2 (yellow) is the attention line. Clicking an attention link opens
+  // that conversation (loadConversation clears its alerts), which removes that
+  // agent from the line; the remaining agents stay listed until clicked.
   el.hidden = false;
-  el.className = `health-banner ${red ? 'health-banner-red' : 'health-banner-yellow'}`;
+  el.className = 'health-banner';
   const title = safeMode
     ? 'Hub is in safe mode (health emergency) — product agents paused; hub PTL still running; chat remains available'
     : red
@@ -5169,9 +5197,7 @@ function renderHealthBanner(h) {
                 ? `Stopped agents — mail quarantined (${quarantinedMail.length})`
                 : cooldown
               ? 'Dispatches paused — rate-limit cooldown'
-              : attention.length
-                ? `Response needs your attention (${attention.length})`
-                : `Hub health: ${level}`;
+              : `Hub health: ${level}`;
   const details = bannerEscape(bad.slice(0, 4).map((c) => `${c.name}: ${c.detail}`).join(' · '));
   const cooldownHtml = cooldown > 0
     ? `<span class="health-banner-detail">Dispatches paused for ${cooldown}s (rate-limit cooldown) — auto-resumes.</span>`
@@ -5181,13 +5207,13 @@ function renderHealthBanner(h) {
     const skipped = Number(q.skipped || 0);
     const wait = Number(q.cooldown_remaining_secs || 0);
     return (
-      `<div class="health-banner-error">` +
+      `<span class="health-banner-item">` +
       `<strong>${bannerEscape(capProvider(q.provider))} queue held</strong> ` +
       `<span class="health-banner-detail">${skipped} launch${skipped === 1 ? '' : 'es'} skipped` +
       (wait > 0 ? ` · auto-resumes in ${wait}s` : '') +
       `</span>` +
       `<button type="button" class="health-banner-queue-resume" data-provider="${bannerEscape(q.provider)}" title="Clear the hold and re-dispatch this provider's pending mail">Resume</button>` +
-      `</div>`
+      `</span>`
     );
   }).join('');
   // Provider backoff cards (2026-11-28 freeze review): informational — the
@@ -5195,25 +5221,22 @@ function renderHealthBanner(h) {
   const backoffsHtml = queueBackoffs.slice(0, BANNER_ERROR_CARD_CAP).map((b) => {
     const secs = Number(b.backoff_remaining_secs || 0);
     return (
-      `<div class="health-banner-error">` +
+      `<span class="health-banner-item">` +
       `<strong>${bannerEscape(capProvider(b.provider))} backing off</strong> ` +
       `<span class="health-banner-detail">${b.consecutive || 0} consecutive failure${(b.consecutive || 0) === 1 ? '' : 's'} · dispatches gated ~${secs}s remaining</span>` +
-      `</div>`
+      `</span>`
     );
   }).join('');
-  // Unread replies waiting in other conversations (2026-11-19) — same card
-  // treatment as error cards; the view button reuses the cross-chat jump.
-  const attentionHtml = attention.slice(0, BANNER_ERROR_CARD_CAP).map((a) => {
-    const name = bannerEscape(a.conversation_name || 'another conversation');
-    const when = bannerTimeAgo(a.ts);
-    return (
-      `<div class="health-banner-error">` +
-      `<strong>Response needs your attention</strong> ` +
-      `<span class="health-banner-detail">in “${name}”${when ? ` · ${bannerEscape(when)}` : ''}</span>` +
-      `<button type="button" class="cross-chat-alert-link" data-conv-id="${bannerEscape(a.conversationId)}" title="Open that conversation">view</button>` +
+  // Attention line (2026-12-24): the yellow line — label + one hyperlink per
+  // agent — replacing the old per-reply attention cards.
+  const attentionLineHtml = attentionAgents.length
+    ? (
+      `<div class="health-banner-line health-banner-yellow">` +
+      `<strong>Agents need your attention</strong>` +
+      attentionLinksHtml +
       `</div>`
-    );
-  }).join('');
+    )
+    : '';
   const errorsHtml = visibleErrors.slice(0, BANNER_ERROR_CARD_CAP).map((e) => {
     const agent = e.slug ? ` — ${bannerEscape(e.slug)}` : '';
     const fix = e.fix ? ` Fix: ${bannerEscape(e.fix)}` : '';
@@ -5238,12 +5261,12 @@ function renderHealthBanner(h) {
     // Captured stderr / diagnostic detail (e.g. hub hard-fail last stderr lines).
     const detailText = e.detail ? ` — ${bannerEscape(String(e.detail).slice(0, 240))}` : '';
     return (
-      `<div class="health-banner-error">` +
+      `<span class="health-banner-item">` +
       `<strong>${bannerEscape(e.title || 'Agent error')}</strong>${agent} ` +
       `<span class="health-banner-detail">${bannerEscape(bannerTimeAgo(e.ts))}${detailText}${fix}${authNote}</span>` +
       actions +
       `<button type="button" class="health-banner-error-dismiss" data-key="${bannerEscape(bannerErrorKey(e))}" title="Dismiss this error card">dismiss</button>` +
-      `</div>`
+      `</span>`
     );
   }).join('');
   // Stale locks (2026-11-21): a dead wrapper left a lock an orphaned CLI child
@@ -5251,48 +5274,43 @@ function renderHealthBanner(h) {
   const staleLocksHtml = staleLocks.slice(0, BANNER_ERROR_CARD_CAP).map((s) => {
     const mins = Math.max(1, Math.round(Number(s.age_secs || 0) / 60));
     return (
-      `<div class="health-banner-error">` +
+      `<span class="health-banner-item">` +
       `<strong>Stale lock — ${bannerEscape(s.slug)}</strong> ` +
       `<span class="health-banner-detail">held ${mins}m by a dead process while an agent process is still lingering — dispatch cannot start this agent.</span>` +
       `<button type="button" class="health-banner-action" data-action="clear-lock" data-slug="${bannerEscape(s.slug)}" title="Stop the leftover process and drop the lock">Clear lock</button>` +
-      `</div>`
+      `</span>`
     );
   }).join('');
   // Quarantined mail (2026-11-21): an operator stop moved pending mail aside so
   // it would not re-fire — offer re-dispatch / discard right here.
   const quarantinedHtml = quarantinedMail.slice(0, BANNER_ERROR_CARD_CAP).map((q) => (
-    `<div class="health-banner-error">` +
+    `<span class="health-banner-item">` +
     `<strong>${bannerEscape(q.slug)} was stopped — ${q.count} mail quarantined</strong> ` +
     `<span class="health-banner-detail">${bannerEscape(q.newest_subject || 'pending mail was moved aside when the agent was stopped')} — choose what to do with it.</span>` +
     `<button type="button" class="health-banner-action" data-action="quarantine" data-slug="${bannerEscape(q.slug)}" data-opt="redispatch" title="Put the mail back in the inbox and run it">Re-dispatch</button>` +
     `<button type="button" class="health-banner-action" data-action="quarantine" data-slug="${bannerEscape(q.slug)}" data-opt="discard" title="Archive the quarantined mail without running it">Discard</button>` +
-    `</div>`
+    `</span>`
   )).join('');
-  // Weekly incident digest (2026-11-21): the week's errors bucketed by
-  // category with counts — shown whenever the banner is up for any reason.
-  const digestHtml = digest
+  // Two-line status area (2026-12-24 operator amendment): line 1 (red) =
+  // errors/warnings inline with their one-click actions; line 2 (yellow) =
+  // the attention line. Either line renders alone when the other has nothing.
+  const errorsLineHtml = (red || yellow || bad.length)
     ? (
-      `<div class="health-banner-error">` +
-      `<strong>This week's incidents (${digest.total})</strong> ` +
-      `<span class="health-banner-detail">${bannerEscape(
-        (digest.categories || []).map((c) => `${c.category} ×${c.count}`).join(' · ') || 'no categorized errors',
-      )} · last 7 days</span>` +
+      `<div class="health-banner-line health-banner-red">` +
+      `<strong>${title}</strong>` +
+      (details ? `<span class="health-banner-detail">${details}</span>` : '') +
+      cooldownHtml +
+      holdsHtml +
+      backoffsHtml +
+      errorsHtml +
+      staleLocksHtml +
+      quarantinedHtml +
+      (safeMode ? `<span class="health-banner-detail">Current health: ${bannerEscape(level)}. The hub will exit safe mode automatically once health is back to ok.</span>` : '') +
+      (fallback && !safeMode ? '<span class="health-banner-detail">Fix the paid provider (top up / new key) to restore normal turns.</span>' : '') +
       `</div>`
     )
     : '';
-  el.innerHTML =
-    `<strong>${title}</strong>` +
-    (details ? `<span class="health-banner-detail">${details}</span>` : '') +
-    cooldownHtml +
-    holdsHtml +
-    backoffsHtml +
-    attentionHtml +
-    errorsHtml +
-    staleLocksHtml +
-    quarantinedHtml +
-    digestHtml +
-    (safeMode ? `<span class="health-banner-detail">Current health: ${bannerEscape(level)}. The hub will exit safe mode automatically once health is back to ok.</span>` : '') +
-    (fallback && !safeMode ? '<span class="health-banner-detail">Fix the paid provider (top up / new key) to restore normal turns.</span>' : '');
+  el.innerHTML = errorsLineHtml + attentionLineHtml;
   syncChatBannerDedupe();
 }
 
@@ -5300,10 +5318,12 @@ function renderConnectionLostBanner() {
   const el = document.getElementById('healthBanner');
   if (!el) return;
   el.hidden = false;
-  el.className = 'health-banner health-banner-red';
+  el.className = 'health-banner';
   el.innerHTML =
+    `<div class="health-banner-line health-banner-red">` +
     '<strong>Connection to hub lost</strong>' +
-    '<span class="health-banner-detail">The console cannot reach the hub server — retrying…</span>';
+    '<span class="health-banner-detail">The console cannot reach the hub server — retrying…</span>' +
+    `</div>`;
   connectionLostShown = true;
   syncChatBannerDedupe();
 }

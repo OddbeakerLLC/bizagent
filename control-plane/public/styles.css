@@ -1705,6 +1705,13 @@ button {
   top: 0;
   z-index: 1000;
   display: flex;
+  flex-direction: column;
+  color: #fff;
+}
+/* Two-line status area (2026-12-24): each line carries its own background —
+   line 1 red (errors/warnings), line 2 yellow (agent attention). */
+.health-banner-line {
+  display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 6px 14px;
@@ -1726,17 +1733,22 @@ button {
 .health-banner-yellow {
   background: #9a6b00;
 }
-/* Recent error entries inside the banner (one line each, newest first). */
-.health-banner-error {
-  flex-basis: 100%;
+/* Attention line (2026-12-24): the yellow status line — "Agents need your
+   attention" + one hyperlink per agent; links reuse .cross-chat-alert-link
+   styling. The line wraps only if the agent list itself outgrows one row. */
+.health-banner-attention-link {
+  font-weight: 600;
+}
+/* Errors/warnings entries inside the red status line (2026-12-24: inline
+   items on one line, actions preserved; wraps only when physically needed). */
+.health-banner-item {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 10px;
-  padding: 4px 0 0;
-  border-top: 1px solid rgba(255, 255, 255, 0.25);
+  align-items: baseline;
+  gap: 4px 8px;
   font-size: 12px;
 }
-.health-banner-error strong {
+.health-banner-item strong {
   font-size: 12px;
 }
 .health-banner-error-dismiss {
