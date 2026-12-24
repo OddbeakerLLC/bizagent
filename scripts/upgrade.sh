@@ -489,15 +489,10 @@ ensure_tts_summarizer_on_upgrade() {
   if [[ "$YES" -eq 1 || ! -t 0 ]]; then
     args+=(--yes)
   else
-    # Interactive: ask once
-    printf 'tts-summarizer (two-sentence spoken summaries) is not healthy on this host. Install/start it now? [Y/n] '
-    read -r ans || ans="y"
-    ans="${ans:-y}"
-    if [[ "$ans" != "y" && "$ans" != "Y" && "$ans" != "yes" ]]; then
-      log "upgrade: skipped tts-summarizer install"
-      return 0
-    fi
-    args+=(--yes)
+    # No interactive prompt for tts-summarizer (operator request, 2026-12-24):
+    # the upgrader must not ask about the summarizer — skip when unhealthy.
+    log "upgrade: tts-summarizer not healthy — skipping install (no upgrade-time prompt)"
+    return 0
   fi
   [[ -n "${BIZAGENT_TTS_SUMMARIZER_SOURCE:-}" ]] && args+=(--source "${BIZAGENT_TTS_SUMMARIZER_SOURCE}")
   log "upgrade: ensuring tts-summarizer (soft-fail)…"
