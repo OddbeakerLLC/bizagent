@@ -393,6 +393,292 @@ copy_file() {
   cp -a "$src" "$dest"
 }
 
+# --- Git-aware 3-way merge restore + divergence report ---
+# Plain copy_tree overwrites every framework file with upstream state, which
+# silently reverts LOCAL COMMITS inside FRAMEWORK_PATHS on every repair/
+# upgrade. For hubs that are git repositories sharing history with the
+# framework source, tracked files are restored with a 3-way merge instead:
+#   base   = file content at merge-base(hub HEAD, upstream HEAD)
+#   ours   = live hub file (working tree, committed or not)
+#   theirs = upstream file
+#   * local unchanged since base    → upstream wins (normal framework update)
+#   * upstream unchanged since base → local file kept (local commit survives)
+#   * both changed                  → per-file operator choice when interactive
+#     (merge / keep local / take upstream), else git merge-file; a clean merge
+#     is written out, conflicts are written WITH MARKERS plus a loud log line —
+#     never a silent overwrite. Local-only tracked files are kept.
+# Operator config/state (registry.json, cli.json, .bizagent/, agents/, mail) is
+# in PRESERVE_PATHS/OPS_PATHS and is NEVER part of this merge — it is never
+# overwritten by repair/upgrade at all.
+# Non-git hubs, non-git sources, and untracked files keep the plain-copy
+# behavior. GIT_ALTERNATE_OBJECT_DIRECTORIES lets the hub repo read the fresh
+# upstream clone's objects without a fetch.
+MERGE_STATE_DIR=""
+GIT_MERGE_BASE=""
+GIT_UP_HEAD=""
+
+merge_state_init() {
+  MERGE_STATE_DIR=""
+  GIT_MERGE_BASE=""
+  GIT_UP_HEAD=""
+  command -v git >/dev/null 2>&1 || return 1
+  git -C "$HUB" rev-parse --git-dir >/dev/null 2>&1 || return 1
+  git -C "$FRAMEWORK_SRC" rev-parse --git-dir >/dev/null 2>&1 || return 1
+  git -C "$HUB" rev-parse --verify HEAD >/dev/null 2>&1 || return 1
+  GIT_UP_HEAD="$(git -C "$FRAMEWORK_SRC" rev-parse --verify HEAD 2>/dev/null)" || return 1
+  MERGE_STATE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ba-merge-XXXXXX")" || { MERGE_STATE_DIR=""; return 1; }
+  mkdir -p "$MERGE_STATE_DIR/choice"
+  : >"$MERGE_STATE_DIR/tracked"
+  git -C "$HUB" ls-files -- "${FRAMEWORK_PATHS[@]}" >"$MERGE_STATE_DIR/tracked" 2>/dev/null \
+    || : >"$MERGE_STATE_DIR/tracked"
+  if GIT_ALTERNATE_OBJECT_DIRECTORIES="$FRAMEWORK_SRC/.git/objects" \
+       git -C "$HUB" merge-base HEAD "$GIT_UP_HEAD" >"$MERGE_STATE_DIR/merge-base" 2>/dev/null; then
+    GIT_MERGE_BASE="$(head -n 1 "$MERGE_STATE_DIR/merge-base")"
+  else
+    log "  WARN: no merge-base between hub HEAD and upstream $GIT_UP_HEAD — tracked-file restores fall back to add/add merges (conflicts surface loudly)"
+  fi
+  return 0
+}
+
+merge_state_cleanup() {
+  if [[ -n "$MERGE_STATE_DIR" && -d "$MERGE_STATE_DIR" ]]; then
+    rm -rf "$MERGE_STATE_DIR"
+  fi
+  MERGE_STATE_DIR=""
+}
+
+is_git_tracked() {
+  [[ -n "$MERGE_STATE_DIR" ]] || return 1
+  grep -qFx -- "$1" "$MERGE_STATE_DIR/tracked" 2>/dev/null
+}
+
+# Text check: grep -I exits 0 only on text files (binary files are skipped).
+file_is_text() { grep -qI . "$1" 2>/dev/null; }
+
+# Base content of one rel path at the merge-base (empty when absent/unknown).
+merge_base_content() {
+  local rel="$1" base="$2"
+  : >"$base"
+  [[ -n "$GIT_MERGE_BASE" ]] || return 1
+  GIT_ALTERNATE_OBJECT_DIRECTORIES="$FRAMEWORK_SRC/.git/objects" \
+    git -C "$HUB" cat-file -e "$GIT_MERGE_BASE:$rel" 2>/dev/null || return 1
+  GIT_ALTERNATE_OBJECT_DIRECTORIES="$FRAMEWORK_SRC/.git/objects" \
+    git -C "$HUB" cat-file -p "$GIT_MERGE_BASE:$rel" >"$base" 2>/dev/null || : >"$base"
+  return 0
+}
+
+# Classify every git-tracked framework file against the upstream source and
+# print a divergence report. Writes $MERGE_STATE_DIR/diverged (rel paths that
+# changed BOTH locally and upstream) and $MERGE_STATE_DIR/local-only (tracked
+# files upstream no longer ships or that upstream did not touch). Sets
+# DIVERGED_COUNT to the number of diverged files.
+divergence_scan() {
+  local diverged=0 local_only=0 updated=0
+  : >"$MERGE_STATE_DIR/diverged"
+  : >"$MERGE_STATE_DIR/local-only"
+  local path f relf base="$MERGE_STATE_DIR/scan-base"
+  for path in "${FRAMEWORK_PATHS[@]}"; do
+    if [[ -d "$FRAMEWORK_SRC/$path" ]]; then
+      # Upstream files that also exist locally (tracked or not).
+      while IFS= read -r f; do
+        [[ "$f" == *node_modules* ]] && continue
+        relf="$path/${f#./}"
+        [[ -f "$HUB/$relf" ]] || continue           # upstream-new → plain copy
+        cmp -s "$FRAMEWORK_SRC/$relf" "$HUB/$relf" && continue  # identical
+        if ! is_git_tracked "$relf"; then
+          continue                                  # untracked local file → plain copy semantics
+        fi
+        merge_base_content "$relf" "$base" || true
+        if cmp -s "$HUB/$relf" "$base"; then
+          updated=$((updated + 1))                  # local clean → upstream applies
+        elif cmp -s "$FRAMEWORK_SRC/$relf" "$base"; then
+          local_only=$((local_only + 1))
+          printf '%s\n' "$relf" >>"$MERGE_STATE_DIR/local-only"
+        else
+          diverged=$((diverged + 1))
+          printf '%s\n' "$relf" >>"$MERGE_STATE_DIR/diverged"
+        fi
+      done < <(cd "$FRAMEWORK_SRC/$path" && find . -type f | sort)
+      # Hub-tracked files upstream no longer ships (local-only or stale).
+      while IFS= read -r relf; do
+        [[ -e "$FRAMEWORK_SRC/$relf" ]] && continue
+        case "$relf" in $path/*) ;; *) continue ;; esac
+        local_only=$((local_only + 1))
+        printf '%s\n' "$relf" >>"$MERGE_STATE_DIR/local-only"
+      done < <(grep -E "^$path/" "$MERGE_STATE_DIR/tracked" 2>/dev/null || true)
+    elif [[ -f "$FRAMEWORK_SRC/$path" && -f "$HUB/$path" ]]; then
+      cmp -s "$FRAMEWORK_SRC/$path" "$HUB/$path" && continue
+      is_git_tracked "$path" || continue
+      merge_base_content "$path" "$base" || true
+      if cmp -s "$HUB/$path" "$base"; then
+        updated=$((updated + 1))
+      elif cmp -s "$FRAMEWORK_SRC/$path" "$base"; then
+        local_only=$((local_only + 1))
+        printf '%s\n' "$path" >>"$MERGE_STATE_DIR/local-only"
+      else
+        diverged=$((diverged + 1))
+        printf '%s\n' "$path" >>"$MERGE_STATE_DIR/diverged"
+      fi
+    fi
+  done
+  log "=== divergence report (live hub vs upstream) ==="
+  log "  clean framework updates: $updated file(s) — local side untouched, upstream applies"
+  log "  local-only changes kept: $local_only file(s) — upstream did not touch them"
+  if [[ "$diverged" -gt 0 ]]; then
+    log "  *** DIVERGENCE WARNING: $diverged file(s) changed BOTH locally and upstream ***"
+    while IFS= read -r relf; do
+      log "      diverged: $relf"
+    done <"$MERGE_STATE_DIR/diverged"
+    log "  *** Your hub has custom framework changes that the public repo does not have. ***"
+    log "  *** Per-file you can merge (local+upstream), keep local, or take upstream; config/state (registry.json, cli.json, .bizagent/, agents/, mail) is NEVER overwritten. ***"
+    log "  *** Best practice: port local changes to github.com/OddbeakerLLC/bizagent so the next upgrade is clean. ***"
+  else
+    log "  no diverged files — hub framework code matches upstream history"
+  fi
+  DIVERGED_COUNT="$diverged"
+}
+
+# Interactive per-file resolution for diverged files (only when stdin is a tty
+# and --yes was not given). BIZAGENT_DIVERGE_ASK=1 forces the prompts even with
+# --yes / non-tty stdin (lets operators script per-file choices via stdin).
+# Writes the choice for each file to
+# $MERGE_STATE_DIR/choice/<rel>: "keep" | "upstream" | "merge" (default merge).
+prompt_divergence_choices() {
+  [[ -s "$MERGE_STATE_DIR/diverged" ]] || return 0
+  if [[ "$YES" -eq 1 || ! -t 0 ]]; then
+    [[ -n "${BIZAGENT_DIVERGE_ASK:-}" ]] || return 0
+  fi
+  local relf ans choice_dir
+  # fd 3 carries the diverged-file list so the answer `read` below reads the
+  # operator's stdin (tty or BIZAGENT_DIVERGE_ASK pipe), not the list itself.
+  while IFS= read -r relf <&3; do
+    printf '  %s changed both locally and upstream. [M]erge (default) / [K]eep local / [T]ake upstream: ' "$relf"
+    read -r ans || ans="m"
+    ans="${ans:-m}"
+    choice_dir="$MERGE_STATE_DIR/choice/$(dirname "$relf")"
+    mkdir -p "$choice_dir"
+    case "$ans" in
+      k|K|keep)      printf 'keep\n'     >"$choice_dir/$(basename "$relf")" ;;
+      t|T|u|U|upstream|take) printf 'upstream\n' >"$choice_dir/$(basename "$relf")" ;;
+      *)             printf 'merge\n'    >"$choice_dir/$(basename "$relf")" ;;
+    esac
+  done 3<"$MERGE_STATE_DIR/diverged"
+}
+
+# 3-way restore of ONE framework file (see the block comment above).
+merge_restore_file() {
+  local src="$1" dest="$2" rel="$3"
+  if [[ -z "$MERGE_STATE_DIR" ]] || ! is_git_tracked "$rel"; then
+    copy_file "$src" "$dest"
+    return 0
+  fi
+  if [[ ! -f "$dest" ]]; then
+    # Tracked in git but missing on disk (deleted locally) → restore upstream.
+    copy_file "$src" "$dest"
+    return 0
+  fi
+  if cmp -s "$src" "$dest"; then
+    return 0
+  fi
+  local base="$MERGE_STATE_DIR/base"
+  merge_base_content "$rel" "$base" || true
+  if cmp -s "$dest" "$base"; then
+    copy_file "$src" "$dest"
+    log "  3-way: $rel — local clean since merge-base, upstream applied"
+    return 0
+  fi
+  if cmp -s "$src" "$base"; then
+    log "  local commits preserved: $rel (upstream unchanged since merge-base)"
+    return 0
+  fi
+  # Diverged: honor an explicit per-file operator choice when one was recorded.
+  local choice="" choice_file="$MERGE_STATE_DIR/choice/$rel"
+  if [[ -f "$choice_file" ]]; then
+    choice="$(tail -n 1 "$choice_file" 2>/dev/null)"
+  fi
+  if [[ "$choice" == "keep" ]]; then
+    log "  kept local version (operator choice): $rel — upstream change NOT applied"
+    return 0
+  fi
+  if [[ "$choice" == "upstream" ]]; then
+    log "  took upstream version (operator choice): $rel — local changes overwritten (pre-repair backup: $BACKUP_DIR)"
+    copy_file "$src" "$dest"
+    return 0
+  fi
+  if ! file_is_text "$dest" || ! file_is_text "$src" || ! file_is_text "$base"; then
+    log "  WARN: $rel changed both locally and upstream and is binary — keeping the LOCAL hub version (upstream change NOT applied; resolve manually)"
+    return 0
+  fi
+  local ours="$MERGE_STATE_DIR/ours" rc=0
+  cp -a "$dest" "$ours"
+  git merge-file -L "hub ($HUB)" -L "merge-base" -L "upstream" \
+    "$ours" "$base" "$src" >/dev/null 2>&1 || rc=$?
+  if [[ "$rc" -eq 255 || "$rc" -gt 127 ]]; then
+    log "  WARN: git merge-file failed for $rel — keeping the LOCAL hub version (upstream change NOT applied)"
+    return 0
+  fi
+  # Content only — the local file keeps its mode/inode.
+  cat "$ours" >"$dest"
+  if [[ "$rc" -gt 0 ]]; then
+    log "  *** MERGE CONFLICT in $rel ($rc conflict hunk(s)) — conflict markers written; local commits NOT overwritten ***"
+    log "  *** resolve $HUB/$rel and commit; pre-repair backup: $BACKUP_DIR ***"
+  else
+    log "  3-way merged: $rel (local commits + upstream changes both kept)"
+  fi
+}
+
+# Restore a framework DIR with per-file 3-way merge for git-tracked files.
+# nodelete=1 (MERGE_PATHS semantics, e.g. docs/): never delete local-only
+# files. nodelete=0: rsync --delete parity — local files upstream no longer
+# ships are removed UNLESS they are git-tracked (local commits survive).
+restore_dir_gitaware() {
+  local src="$1" dest="$2" rel="$3" nodelete="${4:-0}"
+  if [[ -z "$MERGE_STATE_DIR" ]]; then
+    if [[ "$nodelete" -eq 1 ]]; then copy_tree_merge "$src" "$dest"; else copy_tree "$src" "$dest"; fi
+    return 0
+  fi
+  mkdir -p "$dest"
+  local f relf preserved=0 deleted_clean=0
+  # Upstream directories first (empty dirs are part of the framework layout).
+  while IFS= read -r f; do
+    [[ "$f" == *node_modules* ]] && continue
+    mkdir -p "$dest/${f#./}"
+  done < <(cd "$src" && find . -type d | sort)
+  while IFS= read -r f; do
+    [[ "$f" == *node_modules* ]] && continue
+    relf="$rel/${f#./}"
+    merge_restore_file "$src/${f#./}" "$dest/${f#./}" "$relf"
+  done < <(cd "$src" && find . -type f | sort)
+  while IFS= read -r f; do
+    [[ "$f" == *node_modules* ]] && continue
+    relf="$rel/${f#./}"
+    [[ -e "$src/${f#./}" ]] && continue
+    if is_git_tracked "$relf"; then
+      # Upstream deleted the file: honor the deletion only when the hub never
+      # modified it since the merge-base; a locally changed/added file is a
+      # local commit — keep it loudly.
+      local base="$MERGE_STATE_DIR/base"
+      if merge_base_content "$relf" "$base" && cmp -s "$dest/${f#./}" "$base"; then
+        rm -f "$dest/${f#./}"
+        deleted_clean=$((deleted_clean + 1))
+      else
+        preserved=$((preserved + 1))
+        log "  local commits preserved (file deleted upstream): $relf"
+      fi
+      continue
+    fi
+    [[ "$nodelete" -eq 1 ]] && continue
+    rm -rf "$dest/${f#./}"
+  done < <(cd "$dest" && find . -type f | sort)
+  if [[ "$preserved" -gt 0 ]]; then
+    log "  local-only tracked files preserved under $rel/: $preserved"
+  fi
+  if [[ "$deleted_clean" -gt 0 ]]; then
+    log "  upstream deletions applied under $rel/: $deleted_clean"
+  fi
+  return 0
+}
+
 # Local overlay preserve (private installs only): .bizagent/overlay-preserve.txt
 # lists hub-relative framework paths (one per line, '#' comments allowed) that
 # exist in THIS hub but are not shipped by the public framework source
@@ -493,6 +779,16 @@ do_repair() {
   [[ -n "$FRAMEWORK_SRC" && -d "$FRAMEWORK_SRC" ]] || die "could not resolve framework source"
   [[ -d "$FRAMEWORK_SRC/control-plane" ]] || die "framework source missing control-plane/: $FRAMEWORK_SRC"
 
+  # Git-aware 3-way merge state: preserves local framework commits instead of
+  # silently overwriting them (see the block comment above copy_file).
+  # Falls back to plain copy for non-git hubs or non-git sources.
+  if merge_state_init; then
+    divergence_scan   # logs the report; sets DIVERGED_COUNT + the diverged list
+    prompt_divergence_choices
+  else
+    merge_state_cleanup
+  fi
+
   # Never let a *temp clone's* operator files bleed into live ops.
   # Only strip from disposable clones — never mutate a --source path the operator owns.
   if [[ "${CLEANUP_FRAMEWORK_SRC:-0}" -eq 1 ]]; then
@@ -510,10 +806,10 @@ do_repair() {
     if [[ -d "$FRAMEWORK_SRC/$path" ]]; then
       if is_merge_path "$path"; then
         log "  restore dir  $path/ (merge — operator-added files preserved)"
-        copy_tree_merge "$FRAMEWORK_SRC/$path" "$HUB/$path"
+        restore_dir_gitaware "$FRAMEWORK_SRC/$path" "$HUB/$path" "$path" 1
       else
         log "  restore dir  $path/"
-        copy_tree "$FRAMEWORK_SRC/$path" "$HUB/$path"
+        restore_dir_gitaware "$FRAMEWORK_SRC/$path" "$HUB/$path" "$path" 0
       fi
     elif [[ -f "$FRAMEWORK_SRC/$path" ]]; then
       if is_merge_json "$path" && [[ -f "$HUB/$path" ]] \
@@ -533,7 +829,7 @@ do_repair() {
         fi
       else
         log "  restore file $path"
-        copy_file "$FRAMEWORK_SRC/$path" "$HUB/$path"
+        merge_restore_file "$FRAMEWORK_SRC/$path" "$HUB/$path" "$path"
       fi
     else
       log "  skip missing $path (not in source)"
@@ -553,6 +849,8 @@ do_repair() {
     rm -rf "$OVERLAY_STASH"
     OVERLAY_STASH=""
   fi
+
+  merge_state_cleanup
 
   # Ops .gitignore: repair/upgrade must never leave the hub without its
   # operational tracking rules (registry, journal, company, agents, …).

@@ -6,7 +6,7 @@ Before making any change to a project or exploring its files: read that project'
 
 Stay inside the project paths listed in {{agent_md}}. Do not edit other products, other agents' trees, or hub control-plane/registry/UI unless that path is one of *your* projects and the mail asks for it. Minimal diffs; no speculative refactors.
 
-**Live-hub code is pure upstream.** Never edit framework code (`control-plane/`, `scripts/`, `templates/`, `agent-runtime/`, hub web UI) on a live hub — the ONLY way code enters a live hub is `scripts/upgrade.sh` overwriting framework paths from upstream, and those overwrite semantics are intended (never convert them to merge/preserve-local). When the hub asks for a feature or fix, build it in the public BizAgent repo (`github.com/OddbeakerLLC/bizagent`) so every user gets it. PTL keeps stewardship of settings/config/registry/mail — that is operations, not code work.
+**Live-hub code is pure upstream.** Never edit framework code (`control-plane/`, `scripts/`, `templates/`, `agent-runtime/`, hub web UI) on a live hub — the ONLY way code enters a live hub is `scripts/upgrade.sh` from upstream. When the hub asks for a feature or fix, build it in the public BizAgent repo (`github.com/OddbeakerLLC/bizagent`) so every user gets it; the upgrader's own divergence report and per-file merge/keep/override choices are the framework-sanctioned way local changes survive upgrades. PTL keeps stewardship of settings/config/registry/mail — that is operations, not code work.
 
 Before testing anything end-to-end, identify which paths, URLs, and files are live production versus test or staging. Never exercise a write, deploy, or publish action against a production target just to verify it works.
 

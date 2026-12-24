@@ -229,4 +229,107 @@ bash "$TMP/hub/scripts/factory-reset.sh" repair \
 [[ "$(grep -c 'OPS_HUB_GITIGNORE' "$TMP/hub/.gitignore")" -eq 1 ]] \
   || fail "repair duplicated OPS_HUB_GITIGNORE section"
 
+# --- Git-aware 3-way merge + divergence report (git hub + git upstream) ---
+# Sandbox: hub repo = "old framework" base commit; upstream = clone with new
+# commits; hub also carries local commits. Classification expected:
+#   shared.js     — both changed (different regions) → clean 3-way merge
+#   diverged.js   — both changed (same region)       → conflict markers (non-interactive)
+#   local-only.js — hub-only tracked file            → preserved
+#   clean.js      — hub unchanged                    → upstream applies
+GITTMP="$TMP/git"
+mkdir -p "$GITTMP/hub/control-plane/lib" "$GITTMP/hub/scripts" "$GITTMP/hub/.bizagent"
+cat >"$GITTMP/hub/registry.json" <<'EOF'
+{"org":"Git","products":[{"slug":"alpha","name":"Alpha","agent_name":"Agent A","projects":[]}]}
+EOF
+echo 'KEEP_ME_CLI' >"$GITTMP/hub/cli.json"
+printf 'A\nB\nC\n' >"$GITTMP/hub/control-plane/lib/shared.js"
+printf 'X\n' >"$GITTMP/hub/control-plane/lib/diverged.js"
+printf 'local-only module\n' >"$GITTMP/hub/control-plane/lib/local-only.js"
+printf 'clean base\n' >"$GITTMP/hub/control-plane/lib/clean.js"
+git -C "$GITTMP/hub" init -q -b main
+git -C "$GITTMP/hub" -c user.email=t@t -c user.name=t add -A
+git -C "$GITTMP/hub" -c user.email=t@t -c user.name=t commit -qm base
+git clone -q "$GITTMP/hub" "$GITTMP/fw"
+# Upstream changes: shared.js top region, diverged.js same line, clean.js.
+printf 'A2\nB\nC\n' >"$GITTMP/fw/control-plane/lib/shared.js"
+printf 'X-up\n'    >"$GITTMP/fw/control-plane/lib/diverged.js"
+printf 'clean upstream\n' >"$GITTMP/fw/control-plane/lib/clean.js"
+git -C "$GITTMP/fw" -c user.email=t@t -c user.name=t commit -qam upstream
+# Hub local changes: shared.js bottom region, diverged.js same line, plus a
+# hub-only tracked file.
+printf 'A\nB\nC2\n' >"$GITTMP/hub/control-plane/lib/shared.js"
+printf 'X-local\n'  >"$GITTMP/hub/control-plane/lib/diverged.js"
+printf 'hub extra\n' >"$GITTMP/hub/control-plane/lib/hub-extra.js"
+git -C "$GITTMP/hub" -c user.email=t@t -c user.name=t add -A
+git -C "$GITTMP/hub" -c user.email=t@t -c user.name=t commit -qm local
+cp "$ROOT/scripts/factory-reset.sh" "$GITTMP/hub/scripts/factory-reset.sh"
+chmod +x "$GITTMP/hub/scripts/factory-reset.sh"
+cat >"$GITTMP/hub/scripts/control-plane.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "stub control-plane $*"
+exit 0
+STUB
+chmod +x "$GITTMP/hub/scripts/control-plane.sh"
+GITLOG="$GITTMP/repair.log"
+bash "$GITTMP/hub/scripts/factory-reset.sh" repair \
+  --hub "$GITTMP/hub" \
+  --source "$GITTMP/fw" \
+  --yes --no-restart >"$GITLOG" 2>&1 \
+  || { cat "$GITLOG"; fail "git-sandbox repair failed"; }
+grep -q 'A2' "$GITTMP/hub/control-plane/lib/shared.js" \
+  || fail "3-way merge lost the upstream change (shared.js)"
+grep -q 'C2' "$GITTMP/hub/control-plane/lib/shared.js" \
+  || fail "3-way merge lost the local change (shared.js)"
+grep -q 'local-only module' "$GITTMP/hub/control-plane/lib/local-only.js" \
+  || fail "local-only tracked file was wiped by repair"
+grep -q 'hub extra' "$GITTMP/hub/control-plane/lib/hub-extra.js" \
+  || fail "hub-only tracked file was wiped by repair"
+grep -q 'clean upstream' "$GITTMP/hub/control-plane/lib/clean.js" \
+  || fail "clean file did not take the upstream change"
+grep -q '<<<<<<<' "$GITTMP/hub/control-plane/lib/diverged.js" \
+  || fail "diverged file was silently overwritten instead of conflict-marked"
+grep -q 'X-local' "$GITTMP/hub/control-plane/lib/diverged.js" \
+  && grep -q 'X-up' "$GITTMP/hub/control-plane/lib/diverged.js" \
+  || fail "conflict markers missing both sides"
+grep -q 'DIVERGENCE WARNING' "$GITLOG" \
+  || fail "divergence report did not warn about diverged files"
+grep -q 'diverged: control-plane/lib/diverged.js' "$GITLOG" \
+  || fail "divergence report did not list the diverged file"
+grep -q 'local commits preserved' "$GITLOG" \
+  || fail "divergence report/restore did not log preserved local-only files"
+
+# Interactive per-file choice: keep local / take upstream (default merge).
+mk_stub_cp() {
+  # Each repair restores scripts/ from the (old) upstream source, which
+  # replaces the script under test — put the fresh copy + CP stub back.
+  cp "$ROOT/scripts/factory-reset.sh" "$GITTMP/hub/scripts/factory-reset.sh"
+  chmod +x "$GITTMP/hub/scripts/factory-reset.sh"
+  cat >"$GITTMP/hub/scripts/control-plane.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "stub control-plane $*"
+exit 0
+STUB
+  chmod +x "$GITTMP/hub/scripts/control-plane.sh"
+}
+# Resolve the conflict to the local side, then ask to KEEP local.
+printf 'X-local\n' >"$GITTMP/hub/control-plane/lib/diverged.js"
+git -C "$GITTMP/hub" -c user.email=t@t -c user.name=t commit -qam resolve-local
+mk_stub_cp
+printf 'k\n' | BIZAGENT_DIVERGE_ASK=1 bash "$GITTMP/hub/scripts/factory-reset.sh" repair \
+  --hub "$GITTMP/hub" --source "$GITTMP/fw" --yes --no-restart >"$GITLOG" 2>&1 \
+  || { cat "$GITLOG"; fail "interactive keep-local repair failed"; }
+grep -q 'X-local' "$GITTMP/hub/control-plane/lib/diverged.js" \
+  || fail "keep-local choice did not keep the local version"
+grep -q 'kept local version (operator choice)' "$GITLOG" \
+  || fail "keep-local choice not logged"
+# Now take upstream.
+mk_stub_cp
+printf 't\n' | BIZAGENT_DIVERGE_ASK=1 bash "$GITTMP/hub/scripts/factory-reset.sh" repair \
+  --hub "$GITTMP/hub" --source "$GITTMP/fw" --yes --no-restart >"$GITLOG" 2>&1 \
+  || { cat "$GITLOG"; fail "interactive take-upstream repair failed"; }
+grep -q 'X-up' "$GITTMP/hub/control-plane/lib/diverged.js" \
+  || fail "take-upstream choice did not apply the upstream version"
+grep -q 'took upstream version (operator choice)' "$GITLOG" \
+  || fail "take-upstream choice not logged"
+
 echo "  ok: factory-reset"

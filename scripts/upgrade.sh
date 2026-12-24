@@ -21,6 +21,15 @@
 #   state, but operator/agent-created files in docs/ are preserved (MERGE_PATHS).
 #   package.json / package-lock.json are merge-restored too (MERGE_JSON_FILES):
 #   framework deps win conflicts, hub-added dependencies survive the upgrade.
+#   Git-tracked framework files are restored with a 3-way merge (base =
+#   merge-base of hub HEAD and upstream): local commits inside the framework
+#   paths survive the upgrade. A divergence report classifies every framework
+#   file (clean / local-only / diverged) before the restore; diverged files
+#   (changed both locally and upstream) can be resolved per file when
+#   interactive — merge (default), keep local, or take upstream — and are
+#   auto-merged non-interactively, with conflicts written out with markers plus
+#   a loud log line — never a silent overwrite. Config/state (registry.json,
+#   cli.json, .bizagent/, agents/, mail) is never overwritten.
 #
 # Usage:
 #   scripts/upgrade.sh [--hub PATH] [--source PATH|URL] [--ref REF]
