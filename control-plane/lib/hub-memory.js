@@ -146,7 +146,7 @@ function deriveHubRuntimePrompt(hub) {
     '5. **Hub machinery is user-gated.** Default: do **not** edit `control-plane/`, the web UI, dispatch/auth, `templates/`, hub `scripts/` behavior, `cli.json`, or registry schema/shape.',
     '   Soft ops without a special ask: route/archive mail, hub journal tags, KS capture, playbook file/index updates, read registry, delegate.',
     '   First-run §2 may write `registry.json`, agent mailboxes, run onboard/auth-init (AGENT.md).',
-    '6. **NEVER edit framework/control-plane/UI code in a local hub — even on operator ask.** Route to the `bizagent` agent as upstream framework work.',
+    '6. **NEVER edit framework/control-plane/UI code in a local hub — even on operator ask.** Live-hub code is pure upstream: the ONLY way code enters a live hub is `scripts/upgrade.sh` overwriting framework paths from upstream (overwrite semantics intended — never merge/preserve-local). Route to the `bizagent` agent to build in the public repo (`github.com/OddbeakerLLC/bizagent`) so every user gets the change.',
     '7. If hub machinery is wrecked: tell the operator to run `scripts/factory-reset.sh repair` (or `scripts/upgrade.sh`; keeps registry/agents). Do not improvise a half-reset.',
     '8. **Framework updates:** operator can ask anytime via `scripts/upgrade.sh` (dry-run if unsure). Nightly auto-upgrade only when `registry.json` → `settings.auto_update` is true (default false).',
     '9. **Playbooks/consult (hub-mediated only):** store `knowledge-stack/playbooks/` + `INDEX.md`. On `consult:…`: grep cards → answer or query ≤2 agents → one synthesis; promote proven wins; ~24h TTL. File `playbook candidate`s only if proven/non-secret/one-problem. Never fleet-broadcast.',
