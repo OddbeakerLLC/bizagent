@@ -894,3 +894,97 @@ NODE
 then
   fail "safe-mode product-agent suspension checks failed"
 fi
+
+# --- Mid-turn mail must survive pending and get its own dispatch (2026-12-24) ---
+# Operator-reported bug: mail arriving while a turn is in flight was archived
+# unread (agent bulk-archive encouraged by vague prompt wording) and never
+# answered. Regression covers the framework side:
+# (a) dispatcher: mail that arrives after markMailDispatched is NOT swallowed —
+#     it stays pending-undispatched and gets its own turn;
+# (b) turn prompts carry explicit by-filename archive guidance (no globs, no
+#     whole-inbox mv; mid-turn arrivals stay pending).
+if ! node - "$ROOT" <<'NODE'
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const root = process.argv[2];
+const dispatcher = require(path.join(root, 'control-plane/lib/dispatcher'));
+const { buildAgentTurnPrompt } = require(path.join(root, 'control-plane/lib/hub-memory'));
+
+function fail(code, msg) {
+  console.error(msg);
+  process.exit(code);
+}
+
+const prevDry = process.env.BIZAGENT_DRY_RUN;
+process.env.BIZAGENT_DRY_RUN = '1';
+
+const hub = fs.mkdtempSync(path.join(os.tmpdir(), 'bizagent-midturn-mail-'));
+for (const dir of ['agents/alpha/inbox/archive', 'agents/alpha/outbox', 'logs']) {
+  fs.mkdirSync(path.join(hub, dir), { recursive: true });
+}
+fs.writeFileSync(path.join(hub, 'agents/alpha/agent.md'), '# alpha\n');
+fs.writeFileSync(path.join(hub, 'registry.json'), JSON.stringify({
+  settings: { dispatch: { agent_slots: 2, lock_lease_secs: 60 } },
+  products: [{ slug: 'alpha', name: 'Alpha', agent_name: 'Agent A', provider: 'grok', projects: [] }],
+}));
+const writeMail = (name) => fs.writeFileSync(path.join(hub, 'agents/alpha/inbox', name), [
+  '---', 'from: hub', 'to: alpha', 'date: 2026-12-24', 'subject: t', '---', '', 'body', '',
+].join('\n'));
+
+const RETRY = 60, LEASE = 60;
+const inbox = path.join(hub, 'agents/alpha/inbox');
+
+// (a) Launch-time snapshot: only mail A is pending and gets marked dispatched.
+writeMail('2026-12-24T160000Z--hub--alpha.md');
+const mailA = path.join(inbox, '2026-12-24T160000Z--hub--alpha.md');
+dispatcher.markMailDispatched(hub, 'alpha', [mailA], RETRY, LEASE);
+
+// Mid-turn arrival: mail B lands while the turn is in flight.
+writeMail('2026-12-24T160100Z--hub--alpha.md');
+const mailB = path.join(inbox, '2026-12-24T160100Z--hub--alpha.md');
+
+// B must still be pending-undispatched: it was never part of the launch
+// snapshot, so the next tick must give it its own turn and reply.
+let fresh = dispatcher.pendingUndispatchedMail(hub, 'alpha', RETRY, LEASE);
+if (!fresh.some((f) => path.basename(f) === path.basename(mailB))) {
+  fail(1, 'mid-turn mail must stay pending-undispatched (get its own dispatch)');
+}
+if (fresh.some((f) => path.basename(f) === path.basename(mailA))) {
+  fail(2, 'launch-dispatched mail must stay marker-held while the lease runs');
+}
+
+// A re-mark of the launch set (idempotent path) must not swallow B either.
+dispatcher.markMailDispatched(hub, 'alpha', [mailA], RETRY, LEASE);
+fresh = dispatcher.pendingUndispatchedMail(hub, 'alpha', RETRY, LEASE);
+if (!fresh.some((f) => path.basename(f) === path.basename(mailB))) {
+  fail(3, 're-marking the launch set must not mark mid-turn mail dispatched');
+}
+
+// (b) Turn prompt must forbid bulk archiving and demand by-filename archives.
+const turnFile = buildAgentTurnPrompt(hub, 'alpha');
+const turnText = fs.readFileSync(turnFile, 'utf8');
+for (const [needle, why] of [
+  ['by its exact filename', 'prompt must demand by-filename archiving'],
+  ['Never bulk-archive', 'prompt must forbid bulk archiving'],
+  ['arrived while this turn was running', 'prompt must explain the mid-turn race'],
+]) {
+  if (!turnText.includes(needle)) fail(4, `agent turn prompt: ${why}`);
+}
+// The upstream hub turn prompt carries the same discipline (static check —
+// building a full hub turn prompt needs a conversations/session sandbox).
+const hubMemorySrc = fs.readFileSync(path.join(root, 'control-plane/lib/hub-memory.js'), 'utf8');
+if (!hubMemorySrc.includes('Never bulk-archive with a glob or a whole-inbox `mv`')) {
+  fail(5, 'hub turn prompt builder missing no-bulk-archive guidance');
+}
+if (!hubMemorySrc.includes('by its exact filename')) {
+  fail(6, 'hub turn prompt builder missing by-filename guidance');
+}
+
+fs.rmSync(hub, { recursive: true, force: true });
+if (prevDry === undefined) delete process.env.BIZAGENT_DRY_RUN;
+else process.env.BIZAGENT_DRY_RUN = prevDry;
+NODE
+then
+  fail "mid-turn mail survival / archive-guidance checks failed"
+fi
