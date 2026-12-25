@@ -65,7 +65,7 @@ function buildSystemPrompt({ cwd, mcpToolNames, helper } = {}) {
   lines.push(
     '',
     '## BizAgent conventions (when in a hub)',
-    '- Operator-facing plans/specs → `library/` (+ manifest if you know how); company KS inputs → `company/`.',
+    '- Operator-facing plans/specs → `docs/` (surfaced in the Library UI Hub section); company KS inputs → `company/`.',
     '- Product work belongs in the product agent / project repo, not freestyle hub machinery edits unless asked.',
     '- Mail is markdown files in inbox/outbox; do not invent a database.',
     '- MCP (if enabled) adds optional external tools for this turn only. Agent-to-agent work still uses filesystem mail via hub.',
