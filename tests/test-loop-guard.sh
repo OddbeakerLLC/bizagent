@@ -115,13 +115,20 @@ grep -q 'BIZAGENT_AGENT_LOOP_STOP' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
   || fail "runtime missing BIZAGENT_AGENT_LOOP_STOP"
 grep -q 'identical tool call repeated' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
   || fail "runtime missing loop-guard stdout lines"
-# Stride-aware cycle detection + escalation ladder (2026-11-30 hardening).
+# Stride-aware cycle detection + nudge ladder (2026-11-30 hardening; 2026-12-26
+# policy change: the second strike injects a diagnostic hint — temperature
+# escalation made stuck turns erratic and is gone).
 grep -q 'periodicToolLoop' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
   || fail "runtime missing stride-aware periodicToolLoop"
 grep -q 'periodic tool-call cycle detected' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
   || fail "runtime missing stride-cycle nudge line"
-grep -q 'BIZAGENT_AGENT_LOOP_ESCALATION_TEMP' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
-  || fail "runtime missing escalation temperature knob"
+grep -q 'LOOP_DIAGNOSE_TEXT' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
+  || fail "runtime missing diagnostic-hint nudge text"
+grep -q 'injecting diagnostic hint' "$SCRIPT_DIR/../agent-runtime/src/index.js" \
+  || fail "runtime missing diagnostic-hint log line"
+grep -q 'loopEscalationTemperature\|BIZAGENT_AGENT_LOOP_ESCALATION_TEMP\|escalatedTemp' \
+  "$SCRIPT_DIR/../agent-runtime/src/index.js" \
+  && fail "runtime still escalates loop-guard temperature (removed 2026-12-26)"
 # Iteration cap: env-configurable hard ceiling (2026-12-08 — the fixed 120
 # clamp silently truncated BIZAGENT_AGENT_MAX_ITERATIONS=200 down to 120).
 grep -q 'BIZAGENT_AGENT_MAX_ITERATIONS_CEILING' "$SCRIPT_DIR/../agent-runtime/src/index.js" \

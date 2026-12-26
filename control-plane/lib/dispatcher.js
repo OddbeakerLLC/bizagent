@@ -1932,9 +1932,15 @@ function launchAgent(config, slug, model = '', cliName = '') {
     // window that a concurrent /api/state read rendered as the epoch
     // (2026-11-21 "running 29921391m" incident).
     'date +%s > "$lockdir/.start.tmp" 2>/dev/null && mv "$lockdir/.start.tmp" "$lockdir/start" 2>/dev/null',
-    'trap \'rm -rf "$lockdir"; rm -f "$pfile"\' EXIT',
+    // Per-run tmpdir for the stderr FIFO (2026-12-26 hub incident): a FIFO
+    // created directly in logs/ lingers when the wrapper is killed hard, and
+    // any later recursive grep over logs/ then blocks forever on it. FIFOs
+    // now live in a per-run tmpdir that the EXIT trap removes.
+    'runtmp=""',
+    'trap \'[ -n "${runtmp:-}" ] && rm -rf "$runtmp" 2>/dev/null; rm -rf "$lockdir"; rm -f "$pfile"\' EXIT',
     'cd "$HUB" || exit 1',
     'mkdir -p "$(dirname "$agentlog")" "$(dirname "$stderrlog")" 2>/dev/null || true',
+    'runtmp="$(mktemp -d "$HUB/logs/.dispatch-$$.XXXXXX" 2>/dev/null || mktemp -d)"',
     // Turn banners (not every stdout line — model chatter stays readable).
     'printf "%s === dispatch start slug=%s cli=%s ===\\n" "$(ts)" "$slug" "$cli" >> "$agentlog"',
     'printf "%s === dispatch start slug=%s cli=%s ===\\n" "$(ts)" "$slug" "$cli" >> "$stderrlog"',
@@ -1947,7 +1953,7 @@ function launchAgent(config, slug, model = '', cliName = '') {
     // turn ended (observed 2026-12-07/08: stuck pumps holding dead turns'
     // stderr pipes for days). With a FIFO we own the pump pid and stop it
     // after a short drain grace; orphaned writers are unaffected.
-    'errfifo="$stderrlog.$$.fifo"',
+    'errfifo="$runtmp/stderr.fifo"',
     'if mkfifo "$errfifo" 2>/dev/null; then',
     '  (while IFS= read -r line || [ -n "$line" ]; do printf "%s %s\\\\n" "$(ts)" "$line"; done) < "$errfifo" >> "$stderrlog" &',
     '  pump_pid=$!',
@@ -1958,7 +1964,7 @@ function launchAgent(config, slug, model = '', cliName = '') {
     '"$cli" $pflag "$pfile" $extra >> "$agentlog" 2>"$stderr_target"',
     'code=$?',
     'if [ -n "$pump_pid" ]; then',
-    '  rm -f "$errfifo"',
+    '  rm -rf "$runtmp" 2>/dev/null || true',
     '  # Drain grace: let the pump flush what is already buffered, then stop it',
     '  # even if orphaned writers keep the fifo open.',
     '  sleep 0.3 2>/dev/null || true',
@@ -2433,6 +2439,7 @@ function launchHubCold(config, ctx) {
     'cleanup() {',
     '  rm -rf "$lockdir"',
     '  rm -f "$pfile"',
+    '  [ -n "${runtmp:-}" ] && rm -rf "$runtmp" 2>/dev/null || true',
     '  if [ -n "$turnjson" ] && [ "$turnjson" != "{}" ] && command -v node >/dev/null 2>&1; then',
     // Merge exit code in Node (safer than sed on JSON).
     '    node -e "const m=require(process.argv[1]); const t=JSON.parse(process.argv[3]||\\"{}\\"); t.exitCode=Number(process.argv[4]); if(t.conversationId) m.onHubCliExit(process.argv[2], t);" "$safemod" "$HUB" "$turnjson" "$code" >>"$cplog" 2>&1 || true',
@@ -2445,8 +2452,11 @@ function launchHubCold(config, ctx) {
     'start_ms=$(date +%s%3N 2>/dev/null || python3 -c "import time;print(int(time.time()*1000))")',
     'set +e',
     // stderr: timestamp each line via a FIFO pump we own (NOT a procsub) —
-    // same orphan-holds-the-pipe fix as the agent wrapper above.
-    'errfifo="$stderrlog.$$.fifo"',
+    // same orphan-holds-the-pipe fix as the agent wrapper above. The FIFO
+    // lives in a per-run tmpdir (removed by cleanup()/trap) so a hard-killed
+    // wrapper can never leave a stale FIFO in logs/ (2026-12-26 incident).
+    'runtmp="$(mktemp -d "$HUB/logs/.dispatch-$$.XXXXXX" 2>/dev/null || mktemp -d)"',
+    'errfifo="$runtmp/stderr.fifo"',
     'if mkfifo "$errfifo" 2>/dev/null; then',
     '  (while IFS= read -r line || [ -n "$line" ]; do printf "%s %s\\\\n" "$(ts)" "$line"; done) < "$errfifo" >> "$stderrlog" &',
     '  pump_pid=$!',
@@ -2457,7 +2467,7 @@ function launchHubCold(config, ctx) {
     '"$cli" $pflag "$pfile" $extra >> "$agentlog" 2>"$stderr_target"',
     'code=$?',
     'if [ -n "$pump_pid" ]; then',
-    '  rm -f "$errfifo"',
+    '  rm -rf "$runtmp" 2>/dev/null || true',
     '  sleep 0.3 2>/dev/null || true',
     '  kill "$pump_pid" 2>/dev/null || true',
     '  wait "$pump_pid" 2>/dev/null || true',

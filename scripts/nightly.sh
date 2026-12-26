@@ -105,6 +105,22 @@ else
   echo "nightly: log-rotate.js missing — skip"
 fi
 
+# --- 0d2. sweep stale FIFOs / temp files out of logs/ -----------------------
+# A stale named pipe in logs/ hangs every recursive grep that walks the hub
+# (2026-12-26 incident: 22 leftover dispatch-*.stderr.NNN.fifo files). Dispatch
+# wrappers now create their FIFOs in a per-run tmpdir with an EXIT trap; this
+# sweep is the backstop for anything that still leaks through. Remove every
+# fifo/socket in logs/ (any age — a fifo has no legitimate long-term life
+# there) plus temp files and leftover per-run tmpdirs older than a day.
+if [ -d "$HUB/logs" ]; then
+  echo "nightly: sweeping stale fifos/temp files from logs/..."
+  find "$HUB/logs" \( -type p -o -type s \) -mtime +0 -print -delete 2>/dev/null |
+    while IFS= read -r f; do echo "  removed fifo/socket: $f"; done
+  find "$HUB/logs" -type f \( -name '*.fifo' -o -name '*.tmp' \) -mtime +0 -print -delete 2>/dev/null |
+    while IFS= read -r f; do echo "  removed temp file: $f"; done
+  find "$HUB/logs" -maxdepth 1 -type d -name '.dispatch-*' -mtime +0 -exec rm -rf {} + 2>/dev/null
+fi
+
 # --- 0e. live-vs-public drift report (non-fatal) ---------------------------
 # The live hub is deploy-only for framework code (changes arrive via
 # scripts/upgrade.sh from the public repo). Report any divergence between the

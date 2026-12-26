@@ -3,12 +3,8 @@
 const fs = require('fs').promises;
 const fsSync = require('fs');
 const path = require('path');
-const { execFile, exec } = require('child_process');
-const { promisify } = require('util');
+const { spawn } = require('child_process');
 const { MAIL_TOOLS, isMailTool, mailToolsEnabled } = require('./mail-tools');
-
-const execAsync = promisify(exec);
-const execFileAsync = promisify(execFile);
 
 const MAX_READ_CHARS = 120000;
 const MAX_SHELL_CHARS = 80000;
@@ -335,6 +331,105 @@ function truncate(str, max) {
   return `${s.slice(0, max)}\n…[truncated ${s.length - max} chars]`;
 }
 
+// Hard-bounded command runner (2026-12-26 hub incident): child_process.exec's
+// `timeout` option only signals the DIRECT child — a pipeline grandchild that
+// ignores the signal (e.g. grep blocked forever reading a stale FIFO) keeps
+// the stdio pipes open and the promisified exec never settles, so the
+// "timeout" never actually fires. Spawn detached in its own process group and
+// SIGKILL the whole group on timeout, so the call ALWAYS settles within the
+// bound and returns a clear timed_out result instead of hanging the turn.
+function runCmd(file, args, { timeoutMs = 30000, maxBuffer = 5 * 1024 * 1024, cwd } = {}) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(file, args, {
+        cwd: cwd ? path.resolve(cwd) : process.cwd(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: true,
+      });
+    } catch (err) {
+      resolve({ code: 127, stdout: '', stderr: String(err.message || err), timedOut: false });
+      return;
+    }
+    const killGroup = () => {
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch (_e) {
+        try {
+          child.kill('SIGKILL');
+        } catch (_e2) {
+          /* already gone */
+        }
+      }
+    };
+    let stdout = '';
+    let stderr = '';
+    let capped = false;
+    const cap = (chunk, key) => {
+      if (capped) return;
+      const acc = key === 'out' ? stdout : stderr;
+      if (acc.length + chunk.length > maxBuffer) {
+        capped = true;
+        const room = Math.max(0, maxBuffer - acc.length);
+        if (key === 'out') stdout += chunk.slice(0, room);
+        else stderr += chunk.slice(0, room);
+        killGroup(); // output cap reached — stop reading, don't buffer forever
+        return;
+      }
+      if (key === 'out') stdout += chunk;
+      else stderr += chunk;
+    };
+    child.stdout.on('data', (c) => cap(c, 'out'));
+    child.stderr.on('data', (c) => cap(c, 'err'));
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup();
+    }, timeoutMs);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve({
+        code: 127,
+        stdout,
+        stderr: `${stderr}\n${String(err.message || err)}`.trim(),
+        timedOut,
+      });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code: code == null ? (timedOut ? -1 : 1) : code, stdout, stderr, timedOut });
+    });
+  });
+}
+
+// Global per-tool-call timeout (2026-12-26 hub incident): every tool execution
+// is bounded even when the tool itself has no internal timeout (MCP calls,
+// future tools). On timeout the model gets a clear, actionable error instead
+// of a generic failure after a long silence. hire_helper is exempt — helpers
+// manage their own lifecycle and can legitimately run for minutes.
+function toolTimeoutMs() {
+  const n = Number(process.env.BIZAGENT_TOOL_TIMEOUT_MS);
+  return Number.isFinite(n) && n >= 1000 ? Math.min(n, 600000) : 120000;
+}
+
+function withToolTimeout(name, promise) {
+  if (name === 'hire_helper') return promise;
+  const ms = toolTimeoutMs();
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      resolve({
+        success: false,
+        timed_out: true,
+        error:
+          `tool ${name} timed out after ${ms}ms — do NOT retry the identical call. ` +
+          'Narrow the request (smaller path/glob/limit), list files first, or use a different approach.',
+      });
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function listDirectoryTool(dirPath = '.') {
   const resolved = path.resolve(dirPath || '.');
   const entries = await fs.readdir(resolved, { withFileTypes: true });
@@ -358,14 +453,15 @@ async function globFilesTool(pattern, root = '.') {
   const pat = String(pattern || '').trim();
   if (!pat) throw new Error('pattern required');
 
-  // Prefer rg --files -g if available
-  try {
-    const args = ['--files', '-g', pat, resolvedRoot];
-    const { stdout } = await execFileAsync('rg', args, {
-      timeout: 20000,
-      maxBuffer: 5 * 1024 * 1024,
-    });
-    const files = stdout
+  // Prefer rg --files -g if available (listing never opens file contents, so
+  // a FIFO in the tree cannot hang it; the find fallback is -type f only).
+  const rg = await runCmd(
+    'rg',
+    ['--files', '-g', pat, resolvedRoot],
+    { timeoutMs: 20000 },
+  );
+  if (!rg.timedOut && rg.code === 0) {
+    const files = rg.stdout
       .split('\n')
       .map((l) => l.trim())
       .filter(Boolean)
@@ -378,14 +474,14 @@ async function globFilesTool(pattern, root = '.') {
       files,
       truncated: files.length >= MAX_GLOB_RESULTS,
     };
-  } catch (_rgErr) {
-    /* fall through to find */
   }
+  if (rg.timedOut) throw new Error(`glob_files timed out after 20000ms — narrow the root or pattern`);
 
-  // find heuristic: take last path segment as -name
+  // find heuristic: take last path segment as -name. -type f keeps the walk
+  // FIFO-proof (2026-12-26 hub incident: stale FIFOs hung hub-wide searches).
   const namePart = pat.includes('/') ? pat.split('/').pop() : pat;
   const nameGlob = namePart.replace(/\*\*/g, '*') || '*';
-  const { stdout } = await execFileAsync(
+  const r = await runCmd(
     'find',
     [
       resolvedRoot,
@@ -400,9 +496,13 @@ async function globFilesTool(pattern, root = '.') {
       '-name',
       nameGlob,
     ],
-    { timeout: 30000, maxBuffer: 5 * 1024 * 1024 },
+    { timeoutMs: 30000 },
   );
-  const files = stdout
+  if (r.timedOut) throw new Error(`glob_files timed out after 30000ms — narrow the root or pattern`);
+  if (r.code !== 0 && !r.stdout.trim()) {
+    throw new Error(`find failed (exit ${r.code}): ${truncate(r.stderr, 300)}`);
+  }
+  const files = r.stdout
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean)
@@ -429,19 +529,21 @@ async function grepSearchTool({
   const pat = String(pattern || '');
   if (!pat) throw new Error('pattern required');
 
-  // Try ripgrep first
-  try {
-    const args = ['-n', '--no-heading', '--color', 'never'];
-    if (ci) args.push('-i');
-    if (fixed) args.push('-F');
-    if (glob) args.push('-g', String(glob));
-    args.push('--max-count', '20');
-    args.push(pat, resolved);
-    const { stdout } = await execFileAsync('rg', args, {
-      timeout: 30000,
-      maxBuffer: 5 * 1024 * 1024,
-    });
-    const lines = stdout
+  // FIFO-proof search (2026-12-26 hub incident): 22 stale dispatch-*.fifo
+  // files in logs/ hung every hub-wide grep forever. rg skips non-regular
+  // files during directory traversal; the grep fallback must NEVER use -R
+  // (dereference-recursive OPENS FIFOs and blocks) — it searches an explicit
+  // regular-file list (find -type f) instead. Both paths are hard-timeout
+  // bounded so even an unexpected stall returns a timed_out result.
+  const rgArgs = ['-n', '--no-heading', '--color', 'never'];
+  if (ci) rgArgs.push('-i');
+  if (fixed) rgArgs.push('-F');
+  if (glob) rgArgs.push('-g', String(glob));
+  rgArgs.push('--max-count', '20');
+  rgArgs.push(pat, resolved);
+  const rg = await runCmd('rg', rgArgs, { timeoutMs: 30000 });
+  if (!rg.timedOut && (rg.code === 0 || rg.code === 1)) {
+    const lines = rg.stdout
       .split('\n')
       .filter(Boolean)
       .slice(0, MAX_GREP_MATCHES);
@@ -452,26 +554,40 @@ async function grepSearchTool({
       truncated: lines.length >= MAX_GREP_MATCHES,
       engine: 'rg',
     };
-  } catch (err) {
-    // rg exits 1 when no matches
-    if (err && err.code === 1) {
-      return { success: true, matches: [], count: 0, engine: 'rg' };
-    }
   }
+  if (rg.timedOut) {
+    return {
+      success: false,
+      timed_out: true,
+      error: `grep_search timed out after 30000ms — narrow the path or use a glob filter`,
+    };
+  }
+  // rg missing (127) or failed → fall through to the grep fallback.
 
-  const grepArgs = ['-RIn', '--exclude-dir=node_modules', '--exclude-dir=.git'];
-  if (ci) grepArgs.push('-i');
-  if (fixed) grepArgs.push('-F');
-  grepArgs.push(pat, resolved);
-  try {
-    const { stdout } = await execFileAsync('grep', grepArgs, {
-      timeout: 30000,
-      maxBuffer: 5 * 1024 * 1024,
-    });
-    const lines = stdout
-      .split('\n')
-      .filter(Boolean)
-      .slice(0, MAX_GREP_MATCHES);
+  // grep fallback over an explicit regular-file list. `grep -R` is forbidden
+  // here: it dereference-recurses INTO fifos/devices and blocks forever.
+  const grepScript =
+    'find "$2" -type f ! -path "*/node_modules/*" ! -path "*/.git/*" -print0' +
+    ' | xargs -0 -r grep -Hn ' +
+    (ci ? '-i ' : '') +
+    (fixed ? '-F ' : '') +
+    '-- "$1"';
+  const r = await runCmd('bash', ['-c', grepScript, '_', pat, resolved], { timeoutMs: 30000 });
+  if (r.timedOut) {
+    return {
+      success: false,
+      timed_out: true,
+      error: `grep_search timed out after 30000ms — narrow the path or use a glob filter`,
+    };
+  }
+  const lines = r.stdout
+    .split('\n')
+    .filter(Boolean)
+    .slice(0, MAX_GREP_MATCHES);
+  // grep: 0 = matched, 1 = no match; xargs reports 123 when some invocation
+  // failed (e.g. unreadable file) — with output present that's still a match
+  // set, with no output it's treated as no-match.
+  if (lines.length || r.code === 0 || r.code === 1 || r.code === 123) {
     return {
       success: true,
       matches: lines,
@@ -479,16 +595,40 @@ async function grepSearchTool({
       truncated: lines.length >= MAX_GREP_MATCHES,
       engine: 'grep',
     };
-  } catch (err) {
-    if (err && err.code === 1) {
-      return { success: true, matches: [], count: 0, engine: 'grep' };
-    }
-    throw err;
   }
+  return {
+    success: false,
+    error: `grep failed (exit ${r.code}): ${truncate(r.stderr, 300)}`,
+  };
 }
 
 async function readFileTool(filePath, offset, limit) {
   const resolved = path.resolve(filePath);
+  // FIFO/socket/device guard (2026-12-26 hub incident): fs.readFile on a named
+  // pipe blocks forever (no writer ever closes it). Refuse non-regular files
+  // with an actionable error instead of hanging the turn.
+  const st = await fs.stat(resolved).catch((err) => {
+    throw new Error(`read_file: cannot stat ${filePath}: ${err.message}`);
+  });
+  if (!st.isFile()) {
+    const kind = st.isFIFO()
+      ? 'fifo/named pipe'
+      : st.isSocket()
+        ? 'socket'
+        : st.isDirectory()
+          ? 'directory'
+          : st.isCharacterDevice()
+            ? 'character device'
+            : st.isBlockDevice()
+              ? 'block device'
+              : 'non-regular file';
+    return {
+      success: false,
+      error:
+        `refusing to read ${resolved}: it is a ${kind}, not a regular file ` +
+        `(reading it would block or misbehave). If it is a stale dispatch/temp artifact, it can be deleted.`,
+    };
+  }
   const raw = await fs.readFile(resolved, 'utf8');
   const lines = raw.split('\n');
   const totalLines = lines.length;
@@ -570,39 +710,56 @@ async function deleteFileTool(filePath) {
 
 async function executeShellCommandTool(command, timeout = 60000, cwd) {
   const t = Math.min(Math.max(Number(timeout) || 60000, 1000), 300000);
-  const options = {
-    timeout: t,
-    maxBuffer: 5 * 1024 * 1024,
-    cwd: cwd ? path.resolve(cwd) : process.cwd(),
-  };
-  try {
-    const { stdout, stderr } = await execAsync(command, options);
+  // runCmd (not exec): the timeout must kill the WHOLE process group — a
+  // pipeline grandchild blocked on a FIFO otherwise keeps the pipes open and
+  // the call never settles (2026-12-26 hub incident).
+  const r = await runCmd('bash', ['-c', command], { timeoutMs: t, cwd });
+  if (r.timedOut) {
+    return {
+      success: false,
+      exit_code: 124,
+      timed_out: true,
+      error: `command timed out after ${t}ms and was killed — do NOT retry the identical command; narrow it, background long work, or use a different approach.`,
+      stdout: truncate(r.stdout.trimEnd(), MAX_SHELL_CHARS),
+      stderr: truncate(r.stderr.trimEnd(), MAX_SHELL_CHARS / 2),
+      cwd: cwd ? path.resolve(cwd) : process.cwd(),
+    };
+  }
+  if (r.code === 0) {
     return {
       success: true,
       exit_code: 0,
-      stdout: truncate((stdout || '').trimEnd(), MAX_SHELL_CHARS),
-      stderr: truncate((stderr || '').trimEnd(), MAX_SHELL_CHARS / 2),
-      cwd: options.cwd,
-    };
-  } catch (err) {
-    // Non-zero exit still returns useful output to the model
-    return {
-      success: false,
-      exit_code: typeof err.code === 'number' ? err.code : 1,
-      error: err.message,
-      stdout: truncate((err.stdout || '').toString().trimEnd(), MAX_SHELL_CHARS),
-      stderr: truncate((err.stderr || '').toString().trimEnd(), MAX_SHELL_CHARS / 2),
-      cwd: options.cwd,
+      stdout: truncate(r.stdout.trimEnd(), MAX_SHELL_CHARS),
+      stderr: truncate(r.stderr.trimEnd(), MAX_SHELL_CHARS / 2),
+      cwd: cwd ? path.resolve(cwd) : process.cwd(),
     };
   }
+  // Non-zero exit still returns useful output to the model
+  return {
+    success: false,
+    exit_code: r.code,
+    error: `exit code ${r.code}`,
+    stdout: truncate(r.stdout.trimEnd(), MAX_SHELL_CHARS),
+    stderr: truncate(r.stderr.trimEnd(), MAX_SHELL_CHARS / 2),
+    cwd: cwd ? path.resolve(cwd) : process.cwd(),
+  };
 }
 
 async function fetchUrlTool(url) {
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (compatible; BizAgentAgent/0.2)',
-    },
-  });
+  let res;
+  try {
+    res = await fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; BizAgentAgent/0.2)',
+      },
+      signal: AbortSignal.timeout(30000),
+    });
+  } catch (err) {
+    if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      throw new Error(`fetch_url timed out after 30000ms: ${url}`);
+    }
+    throw err;
+  }
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
   const text = await res.text();
   return { success: true, content: text.slice(0, 100000), truncated: text.length > 100000 };
@@ -767,4 +924,7 @@ module.exports = {
   searchReplaceTool,
   readFileTool,
   grepSearchTool,
+  runCmd,
+  withToolTimeout,
+  toolTimeoutMs,
 };

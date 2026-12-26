@@ -3,13 +3,11 @@ const assert = require("node:assert/strict");
 const {
   toolCallSignature,
   loopGuardThresholds,
-  loopEscalationTemperature,
   periodicToolLoop,
   maxIterations,
   deliverFallbackSummary,
   LOOP_NUDGE_TEXT,
-  LOOP_STRIDE_NUDGE_TEXT,
-  LOOP_ESCALATE_TEXT,
+  LOOP_DIAGNOSE_TEXT,
 } = require("../src/index");
 
 describe("toolCallSignature", () => {
@@ -186,27 +184,21 @@ describe("periodicToolLoop (stride-aware guard)", () => {
   });
 });
 
-describe("loop escalation", () => {
-  it("escalation temperature defaults to 1.0 and honors env", () => {
-    const saved = process.env.BIZAGENT_AGENT_LOOP_ESCALATION_TEMP;
-    try {
-      delete process.env.BIZAGENT_AGENT_LOOP_ESCALATION_TEMP;
-      assert.equal(loopEscalationTemperature(), 1.0);
-      process.env.BIZAGENT_AGENT_LOOP_ESCALATION_TEMP = "0.9";
-      assert.equal(loopEscalationTemperature(), 0.9);
-      process.env.BIZAGENT_AGENT_LOOP_ESCALATION_TEMP = "bogus";
-      assert.equal(loopEscalationTemperature(), 1.0);
-    } finally {
-      if (saved != null) process.env.BIZAGENT_AGENT_LOOP_ESCALATION_TEMP = saved;
-      else delete process.env.BIZAGENT_AGENT_LOOP_ESCALATION_TEMP;
-    }
+describe("loop diagnose (2026-12-26 policy: no temperature escalation)", () => {
+  it("source no longer escalates temperature on repeated failures", () => {
+    const src = require("fs").readFileSync(
+      require("path").join(__dirname, "..", "src", "index.js"),
+      "utf8",
+    );
+    assert.doesNotMatch(src, /loopEscalationTemperature/);
+    assert.doesNotMatch(src, /BIZAGENT_AGENT_LOOP_ESCALATION_TEMP/);
+    assert.doesNotMatch(src, /escalatedTemp/);
   });
 
-  it("stride nudge and escalation texts describe the cycle and the raise", () => {
-    assert.match(LOOP_STRIDE_NUDGE_TEXT, /fixed cycle/);
-    assert.match(LOOP_STRIDE_NUDGE_TEXT, /summarize/);
-    assert.match(LOOP_ESCALATE_TEXT, /temperature has been raised/);
-    assert.match(LOOP_ESCALATE_TEXT, /summarize now/);
+  it("diagnostic hint tells the model to narrow the request, not retry", () => {
+    assert.match(LOOP_DIAGNOSE_TEXT, /failing, hanging/);
+    assert.match(LOOP_DIAGNOSE_TEXT, /narrower path/);
+    assert.match(LOOP_DIAGNOSE_TEXT, /summarize now/);
   });
 });
 

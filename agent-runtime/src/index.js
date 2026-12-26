@@ -23,7 +23,14 @@ const readline = require('readline');
 const { spawnSync } = require('child_process');
 const { createClient, chatCompletion, sanitizeMessages, isLlmApiMode } = require('./client');
 const { resolveProvider, listProviders } = require('./providers');
-const { TOOLS, DESTRUCTIVE_TOOLS, executeToolCall, helperToolsForKind, MAIL_TOOLS } = require('./tools');
+const {
+  TOOLS,
+  DESTRUCTIVE_TOOLS,
+  executeToolCall,
+  helperToolsForKind,
+  MAIL_TOOLS,
+  withToolTimeout,
+} = require('./tools');
 const {
   archiveHandledInboxMail,
   bodiesTextForVision,
@@ -132,7 +139,7 @@ const LOOP_NUDGE_TEXT =
  * Deterministic result-injection for repeated tool calls (2026-12-07, live
  * ternary dispatches): a weak model re-issues the identical call even after a
  * user-message nudge, burning the turn until the guard kills it. When the
- * guard fires (nudge/escalate), the repeated call is NOT executed again — the
+ * guard fires (nudge/diagnose), the repeated call is NOT executed again — the
  * tool result slot itself carries the correction, in result position where the
  * model actually reads it. The previous identical call's result is already in
  * the conversation, so no information is lost.
@@ -193,17 +200,19 @@ const LOOP_STRIDE_NUDGE_TEXT =
   're-read the last tool result, take a DIFFERENT approach, or if the work is ' +
   'done/blocked, stop calling tools and summarize.';
 
-const LOOP_ESCALATE_TEXT =
-  'Loop guard escalation: the same tool-call cycle persisted after the previous ' +
-  'warning. The sampling temperature has been raised to break the repetition. ' +
-  'Do NOT continue the cycle. If the work is done or blocked, stop calling tools ' +
-  'and summarize now.';
-
-/** Sampling temperature used for the escalated retry (second nudge). */
-function loopEscalationTemperature() {
-  const n = Number(process.env.BIZAGENT_AGENT_LOOP_ESCALATION_TEMP);
-  return Number.isFinite(n) && n > 0 ? n : 1.0;
-}
+// Loop-guard policy (2026-12-26 hub incident): the old second-strike response
+// raised the sampling temperature — that converts "stuck search" into "erratic
+// wander" (the model starts doing random unrelated work at high temperature).
+// Instead the second strike injects a DIAGNOSTIC HINT into the retry context
+// (the tool may be failing/hanging; narrow the request or change approach) and
+// the third strike still forces a no-tools summary. Temperature is never
+// touched by the guard.
+const LOOP_DIAGNOSE_TEXT =
+  'Loop guard: the same tool-call cycle persisted after the previous warning. ' +
+  'A tool may be failing, hanging, or returning the same error every time. Do ' +
+  'NOT keep retrying the same calls. Diagnose instead: try a narrower path or ' +
+  'a smaller request, list files before searching, use a different tool or ' +
+  'approach, and if the work is blocked, stop calling tools and summarize now.';
 
 // Mirror of the control plane's safeConversationFileStem (hub-turn-safety.js):
 // conversation ids are already constrained; this only sanitizes for filenames.
@@ -431,13 +440,12 @@ module.exports = {
   extractReasoning,
   toolCallSignature,
   loopGuardThresholds,
-  loopEscalationTemperature,
   periodicToolLoop,
   maxIterations,
   deliverFallbackSummary,
   LOOP_NUDGE_TEXT,
   LOOP_STRIDE_NUDGE_TEXT,
-  LOOP_ESCALATE_TEXT,
+  LOOP_DIAGNOSE_TEXT,
 };
 
 if (require.main === module) {
@@ -536,13 +544,14 @@ if (require.main === module) {
       const loopGuard = loopGuardThresholds();
       let lastSignature = null;
       let identicalStreak = 0;
-      // Stride-aware guard state + nudge escalation ladder: nudge #1 repeats
-      // the warning text, nudge #2 raises the sampling temperature for the
-      // retry, nudge #3 forces a no-tools summary turn. A repeated identical
-      // nudge demonstrably fails to break temp-0.2 cycles (Mark/Sal, 2026-11-28).
+      // Stride-aware guard state + nudge ladder: nudge #1 repeats the warning
+      // text, nudge #2 injects a diagnostic hint (a tool may be failing or
+      // hanging — narrow the request or change approach; temperature is NOT
+      // touched: escalation made stuck turns erratic, 2026-12-26), nudge #3
+      // forces a no-tools summary turn. A repeated identical nudge
+      // demonstrably fails to break temp-0.2 cycles (Mark/Sal, 2026-11-28).
       const sigHistory = [];
       let nudgeCount = 0;
-      let escalatedTemp = null;
       let forceSummarize = false;
       let guardNudgedThisResponse = false;
 
@@ -560,9 +569,6 @@ if (require.main === module) {
               thinking: String(
                 opts.thinking || process.env.BIZAGENT_AGENT_THINKING || '',
               ).trim(),
-              // Loop-guard escalation: explicit opts win over the per-provider
-              // sampling block (resolution order in client.js resolveSampling).
-              ...(escalatedTemp != null ? { temperature: escalatedTemp } : {}),
             },
           );
         } catch (err) {
@@ -634,7 +640,7 @@ if (require.main === module) {
 
           // Loop guard: (1) consecutive identical calls (period 1) and
           // (2) periodic stride cycles (period 2..8, engine-mirrored). Both
-          // feed one escalation ladder — see sigHistory/nudgeCount above.
+          // feed one nudge ladder — see sigHistory/nudgeCount above.
           const signature = toolCallSignature(name, args);
           if (signature === lastSignature) {
             identicalStreak += 1;
@@ -649,12 +655,12 @@ if (require.main === module) {
           if (identicalStreak >= loopGuard.stop) {
             guardAction = 'stop';
           } else if (identicalStreak >= loopGuard.nudge) {
-            guardAction = nudgeCount === 0 ? 'nudge' : nudgeCount === 1 ? 'escalate' : 'stop';
+            guardAction = nudgeCount === 0 ? 'nudge' : nudgeCount === 1 ? 'diagnose' : 'stop';
           }
           if (!guardAction && !guardNudgedThisResponse) {
             const period = periodicToolLoop(sigHistory);
             if (period > 0) {
-              guardAction = nudgeCount === 0 ? 'nudge' : nudgeCount === 1 ? 'escalate' : 'stop';
+              guardAction = nudgeCount === 0 ? 'nudge' : nudgeCount === 1 ? 'diagnose' : 'stop';
               guardPeriod = period;
             }
           }
@@ -669,13 +675,12 @@ if (require.main === module) {
             iteration = MAX_ITERATIONS; // fall through to the final-summary path
             break;
           }
-          if (guardAction === 'escalate') {
+          if (guardAction === 'diagnose') {
             nudgeCount = 2;
-            escalatedTemp = loopEscalationTemperature();
             console.log(
               `Loop guard: cycle persisted after nudge` +
                 (guardPeriod > 1 ? ` (period-${guardPeriod})` : '') +
-                ` — escalating: temperature raised to ${escalatedTemp} for the retry`,
+                ' — injecting diagnostic hint for the retry',
             );
           } else if (guardAction === 'nudge') {
             nudgeCount = 1;
@@ -688,11 +693,11 @@ if (require.main === module) {
             );
           }
 
-          // Deterministic interception (2026-12-07): a nudged/escalated call is
+          // Deterministic interception (2026-12-07): a nudged/diagnosed call is
           // a repeat — do not execute it again. The correction rides in the
           // tool-result slot (result position beats a bare user nudge for weak
           // models); the real result of this exact call is already above.
-          if (guardAction === 'nudge' || guardAction === 'escalate') {
+          if (guardAction === 'nudge' || guardAction === 'diagnose') {
             messages.push({
               tool_call_id: toolCall.id,
               role: 'tool',
@@ -704,8 +709,8 @@ if (require.main === module) {
             messages.push({
               role: 'user',
               content:
-                guardAction === 'escalate'
-                  ? LOOP_ESCALATE_TEXT
+                guardAction === 'diagnose'
+                  ? LOOP_DIAGNOSE_TEXT
                   : guardPeriod > 1
                     ? LOOP_STRIDE_NUDGE_TEXT
                     : LOOP_NUDGE_TEXT,
@@ -775,9 +780,12 @@ if (require.main === module) {
           try {
             const mcp = getMcpSession();
             if (mcp && mcp.isMcpTool(name)) {
-              result = await mcp.callTool(name, args);
+              // withToolTimeout (2026-12-26 hub incident): every tool execution
+              // is hard-bounded; a hung call returns a clear timed_out error to
+              // the model instead of stalling the turn after a long silence.
+              result = await withToolTimeout(name, mcp.callTool(name, args));
             } else {
-              result = await executeToolCall(toolCall);
+              result = await withToolTimeout(name, executeToolCall(toolCall));
             }
           } catch (err) {
             result = {
@@ -875,12 +883,13 @@ if (require.main === module) {
         // One last chance for a text summary without tools. No explicit
         // temperature: the per-provider sampling block applies (the old
         // hardcoded 0.2 kept the summary in the very regime that caused the
-        // loop). An escalated guard raises it further.
+        // loop). The guard never touches temperature (2026-12-26 policy
+        // change — escalation made stuck turns erratic).
         try {
           messages.push({
             role: 'user',
             content: forceSummarize
-              ? 'Loop guard: the tool loop was ended after repeated loop-guard escalations. Stop using tools. Summarize what you completed, what is left, and any blockers. Be strictly honest: base the summary ONLY on tool results you actually observed in this conversation — if you did not see a successful tool result for a step, report that step as NOT done. Never claim work you did not observe.'
+              ? 'Loop guard: the tool loop was ended after repeated loop-guard warnings. Stop using tools. Summarize what you completed, what is left, and any blockers. Be strictly honest: base the summary ONLY on tool results you actually observed in this conversation — if you did not see a successful tool result for a step, report that step as NOT done. Never claim work you did not observe.'
               : 'You hit the tool iteration limit. Stop using tools. Summarize what you completed, what is left, and any blockers. Be strictly honest: base the summary ONLY on tool results you actually observed in this conversation — never claim work you did not observe.',
           });
           const final = await chatCompletion(
@@ -888,7 +897,7 @@ if (require.main === module) {
             resolved.model,
             messages,
             undefined,
-            escalatedTemp != null ? { temperature: escalatedTemp } : {},
+            {},
           );
           const text =
             final.choices &&
