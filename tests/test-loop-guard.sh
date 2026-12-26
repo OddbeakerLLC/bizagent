@@ -61,7 +61,7 @@ fs.writeFileSync(path.join(hub, "logs", "dispatch-ba.log"), "nothing to see\n");
 fs.writeFileSync(path.join(hub, "logs", "dispatch-ba.stderr"), "");
 assert.equal(d.notifyIterationCap(hub, "ba"), false, "no marker, no mail");
 const hubInbox = path.join(hub, "inbox");
-assert.equal((fs.existsSync(hubInbox) ? fs.readdirSync(hubInbox) : []).length, 0);
+if (fs.existsSync(hubInbox)) assert.equal(fs.readdirSync(hubInbox).length, 0, "no mail without marker");
 
 // --- notifyIterationCap: marker -> one mail to hub inbox -------------------
 fs.rmSync(path.join(hub, ".bizagent", "iteration-cap-notify-ba.json"), { force: true });

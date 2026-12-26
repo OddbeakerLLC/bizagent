@@ -373,7 +373,10 @@ function runCmd(file, args, { timeoutMs = 30000, maxBuffer = 5 * 1024 * 1024, cw
         const room = Math.max(0, maxBuffer - acc.length);
         if (key === 'out') stdout += chunk.slice(0, room);
         else stderr += chunk.slice(0, room);
-        killGroup(); // output cap reached — stop reading, don't buffer forever
+        // Output cap reached — stop buffering but keep draining: data events
+        // keep firing and cap() just discards them, so the child can finish
+        // on its own instead of being killed mid-flight. The timeout still
+        // bounds a process that never stops producing output.
         return;
       }
       if (key === 'out') stdout += chunk;
@@ -562,7 +565,13 @@ async function grepSearchTool({
       error: `grep_search timed out after 30000ms — narrow the path or use a glob filter`,
     };
   }
-  // rg missing (127) or failed → fall through to the grep fallback.
+  // rg missing (127) or failed → fall through to the grep fallback. Log the
+  // original rg error first so the fallback never silently masks it.
+  if (rg.code !== 127 && rg.stderr.trim()) {
+    console.error(
+      `[grep_search] rg exit ${rg.code}, falling back to grep: ${rg.stderr.trim().split('\n')[0]}`
+    );
+  }
 
   // grep fallback over an explicit regular-file list. `grep -R` is forbidden
   // here: it dereference-recurses INTO fifos/devices and blocks forever.
