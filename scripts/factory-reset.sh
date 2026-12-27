@@ -760,7 +760,7 @@ restore_dir_gitaware() {
     return 0
   fi
   mkdir -p "$dest"
-  local f relf preserved=0 deleted_clean=0
+  local f relf preserved=0 preserved_synthetic=0 deleted_clean=0
   # Upstream directories first (empty dirs are part of the framework layout).
   while IFS= read -r f; do
     [[ "$f" == *node_modules* ]] && continue
@@ -783,7 +783,8 @@ restore_dir_gitaware() {
         # Conservative: upstream deletions re-apply once a real base exists
         # (recorded framework ref or shared history).
         preserved=$((preserved + 1))
-        log "  local commits preserved (no reliable merge base — kept): $relf"
+        preserved_synthetic=$((preserved_synthetic + 1))
+        log "  preserved (no reliable merge base — upstream deletion not applied): $relf"
         continue
       fi
       # Upstream deleted the file: honor the deletion only when the hub never
@@ -804,6 +805,9 @@ restore_dir_gitaware() {
   done < <(cd "$dest" && find . -type f | sort)
   if [[ "$preserved" -gt 0 ]]; then
     log "  local-only tracked files preserved under $rel/: $preserved"
+  fi
+  if [[ "$preserved_synthetic" -gt 0 ]]; then
+    log "  of those, $preserved_synthetic kept only because no reliable merge base exists (upstream deletion not verifiable — re-check against the pre-repair backup)"
   fi
   if [[ "$deleted_clean" -gt 0 ]]; then
     log "  upstream deletions applied under $rel/: $deleted_clean"
