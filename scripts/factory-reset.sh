@@ -407,6 +407,21 @@ copy_file() {
 #     (merge / keep local / take upstream), else git merge-file; a clean merge
 #     is written out, conflicts are written WITH MARKERS plus a loud log line —
 #     never a silent overwrite. Local-only tracked files are kept.
+# Base selection when hub and framework histories are UNRELATED (merge-base
+# always fails — e.g. a hub repo with its own ops history):
+#   1. The last-applied framework commit recorded in
+#      .bizagent/framework-ref (written by every successful repair) — the
+#      framework version this hub actually ran, i.e. the correct base.
+#   2. Otherwise the hub's own HEAD tree as an APPROXIMATE base (logged
+#      loudly): files unchanged since the last hub commit take the upstream
+#      version, uncommitted local edits are 3-way merged. Limitation: local
+#      framework changes already committed into hub HEAD are invisible to the
+#      merge (base == ours) — the summary says so and points at the backup.
+#   3. Per file with no base content at all (file absent at the base): add/add
+#      merge with an EMPTY base — the empty base is treated as TEXT so both
+#      sides conflict out loud with markers. Never classify an empty base as
+#      binary: that used to silently keep the LOCAL version of every diverging
+#      file while the upgrade reported success (2026-12-27 incident).
 # Operator config/state (registry.json, cli.json, .bizagent/, agents/, mail) is
 # in PRESERVE_PATHS/OPS_PATHS and is NEVER part of this merge — it is never
 # overwritten by repair/upgrade at all.
@@ -416,11 +431,52 @@ copy_file() {
 MERGE_STATE_DIR=""
 GIT_MERGE_BASE=""
 GIT_UP_HEAD=""
+# Which repo holds the base tree: "hub" (merge-base or synthetic hub HEAD) or
+# "framework" (recorded last-applied framework commit).
+GIT_BASE_REPO="hub"
+# 1 when GIT_MERGE_BASE is an approximation (hub HEAD with unrelated
+# histories) rather than a true common ancestor.
+GIT_SYNTHETIC_BASE=0
+# Per-file restore outcome counters (see merge_restore_summary).
+MERGE_APPLIED=0
+MERGE_MERGED=0
+MERGE_CONFLICTS=0
+MERGE_KEPT=0
+
+# Last-applied framework commit, recorded by every successful repair. Lives in
+# .bizagent/ (operator state — never overwritten by repair/upgrade).
+FRAMEWORK_REF_FILE=".bizagent/framework-ref"
+
+# Use the recorded framework commit as the 3-way merge base (unrelated
+# histories). The commit lives in the framework repo's history; a shallow temp
+# clone may not have it, so fetch it best-effort (GitHub allows fetch-by-sha)
+# before giving up and falling back to the synthetic hub-HEAD base.
+framework_ref_base_init() {
+  local ref file="$HUB/$FRAMEWORK_REF_FILE"
+  [[ -f "$file" ]] || return 1
+  ref="$(head -n 1 "$file" 2>/dev/null | tr -d '[:space:]')"
+  [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
+  if ! git -C "$FRAMEWORK_SRC" cat-file -e "$ref^{commit}" 2>/dev/null; then
+    git -C "$FRAMEWORK_SRC" fetch -q --depth=1 origin "$ref" >>"$LOG_FILE" 2>&1 || true
+    git -C "$FRAMEWORK_SRC" cat-file -e "$ref^{commit}" 2>/dev/null || return 1
+  fi
+  GIT_MERGE_BASE="$ref"
+  GIT_BASE_REPO="framework"
+  GIT_SYNTHETIC_BASE=0
+  log "  no merge-base between hub HEAD and upstream $GIT_UP_HEAD (unrelated histories) — using the recorded last-applied framework commit $ref ($FRAMEWORK_REF_FILE) as the 3-way merge base"
+  return 0
+}
 
 merge_state_init() {
   MERGE_STATE_DIR=""
   GIT_MERGE_BASE=""
   GIT_UP_HEAD=""
+  GIT_BASE_REPO="hub"
+  GIT_SYNTHETIC_BASE=0
+  MERGE_APPLIED=0
+  MERGE_MERGED=0
+  MERGE_CONFLICTS=0
+  MERGE_KEPT=0
   command -v git >/dev/null 2>&1 || return 1
   git -C "$HUB" rev-parse --git-dir >/dev/null 2>&1 || return 1
   git -C "$FRAMEWORK_SRC" rev-parse --git-dir >/dev/null 2>&1 || return 1
@@ -434,8 +490,21 @@ merge_state_init() {
   if GIT_ALTERNATE_OBJECT_DIRECTORIES="$FRAMEWORK_SRC/.git/objects" \
        git -C "$HUB" merge-base HEAD "$GIT_UP_HEAD" >"$MERGE_STATE_DIR/merge-base" 2>/dev/null; then
     GIT_MERGE_BASE="$(head -n 1 "$MERGE_STATE_DIR/merge-base")"
+    GIT_BASE_REPO="hub"
+  elif framework_ref_base_init; then
+    : # GIT_MERGE_BASE / GIT_BASE_REPO set by framework_ref_base_init
   else
-    log "  WARN: no merge-base between hub HEAD and upstream $GIT_UP_HEAD — tracked-file restores fall back to add/add merges (conflicts surface loudly)"
+    # Unrelated histories and no recorded framework ref: approximate the base
+    # with the hub's own HEAD tree so upstream changes still APPLY (silently
+    # skipping every diverging file was the 2026-12-27 upgrade bug). Loudly
+    # logged; see the block comment above for the limitation.
+    GIT_MERGE_BASE="$(git -C "$HUB" rev-parse --verify HEAD)"
+    GIT_BASE_REPO="hub"
+    GIT_SYNTHETIC_BASE=1
+    log "  WARN: no merge-base between hub HEAD and upstream $GIT_UP_HEAD (unrelated histories) and no recorded framework ref"
+    log "        using the hub's own HEAD tree as an APPROXIMATE merge base: files unchanged since the last hub commit take the upstream version;"
+    log "        uncommitted local edits are 3-way merged (conflicts surface loudly). Local framework changes already committed into hub HEAD are"
+    log "        NOT detectable as local — if you had any, compare against the pre-repair backup afterwards ($BACKUP_DIR)."
   fi
   return 0
 }
@@ -453,17 +522,32 @@ is_git_tracked() {
 }
 
 # Text check: grep -I exits 0 only on text files (binary files are skipped).
-file_is_text() { grep -qI . "$1" 2>/dev/null; }
+# An EMPTY file counts as text: with no base content (file absent at the merge
+# base / unrelated histories) the base file is empty, and classifying it as
+# binary used to route every diverging file to "binary — keeping the LOCAL
+# version" — the upgrade reported success while applying nothing
+# (2026-12-27 incident). Empty base now means add/add merge with loud
+# conflict markers instead of a silent skip.
+file_is_text() {
+  if [[ -s "$1" ]]; then grep -qI . "$1" 2>/dev/null; else return 0; fi
+}
 
-# Base content of one rel path at the merge-base (empty when absent/unknown).
+# Base content of one rel path at the merge base (empty when absent/unknown).
+# GIT_BASE_REPO selects where the base tree lives: the hub repo (merge-base or
+# synthetic hub HEAD) or the framework repo (recorded last-applied commit).
 merge_base_content() {
   local rel="$1" base="$2"
   : >"$base"
   [[ -n "$GIT_MERGE_BASE" ]] || return 1
-  GIT_ALTERNATE_OBJECT_DIRECTORIES="$FRAMEWORK_SRC/.git/objects" \
-    git -C "$HUB" cat-file -e "$GIT_MERGE_BASE:$rel" 2>/dev/null || return 1
-  GIT_ALTERNATE_OBJECT_DIRECTORIES="$FRAMEWORK_SRC/.git/objects" \
-    git -C "$HUB" cat-file -p "$GIT_MERGE_BASE:$rel" >"$base" 2>/dev/null || : >"$base"
+  if [[ "$GIT_BASE_REPO" == "framework" ]]; then
+    git -C "$FRAMEWORK_SRC" cat-file -e "$GIT_MERGE_BASE:$rel" 2>/dev/null || return 1
+    git -C "$FRAMEWORK_SRC" cat-file -p "$GIT_MERGE_BASE:$rel" >"$base" 2>/dev/null || : >"$base"
+  else
+    GIT_ALTERNATE_OBJECT_DIRECTORIES="$FRAMEWORK_SRC/.git/objects" \
+      git -C "$HUB" cat-file -e "$GIT_MERGE_BASE:$rel" 2>/dev/null || return 1
+    GIT_ALTERNATE_OBJECT_DIRECTORIES="$FRAMEWORK_SRC/.git/objects" \
+      git -C "$HUB" cat-file -p "$GIT_MERGE_BASE:$rel" >"$base" 2>/dev/null || : >"$base"
+  fi
   return 0
 }
 
@@ -575,6 +659,7 @@ merge_restore_file() {
   if [[ ! -f "$dest" ]]; then
     # Tracked in git but missing on disk (deleted locally) → restore upstream.
     copy_file "$src" "$dest"
+    MERGE_APPLIED=$((MERGE_APPLIED + 1))
     return 0
   fi
   if cmp -s "$src" "$dest"; then
@@ -585,6 +670,7 @@ merge_restore_file() {
   if cmp -s "$dest" "$base"; then
     copy_file "$src" "$dest"
     log "  3-way: $rel — local clean since merge-base, upstream applied"
+    MERGE_APPLIED=$((MERGE_APPLIED + 1))
     return 0
   fi
   if cmp -s "$src" "$base"; then
@@ -598,15 +684,18 @@ merge_restore_file() {
   fi
   if [[ "$choice" == "keep" ]]; then
     log "  kept local version (operator choice): $rel — upstream change NOT applied"
+    MERGE_KEPT=$((MERGE_KEPT + 1))
     return 0
   fi
   if [[ "$choice" == "upstream" ]]; then
     log "  took upstream version (operator choice): $rel — local changes overwritten (pre-repair backup: $BACKUP_DIR)"
     copy_file "$src" "$dest"
+    MERGE_APPLIED=$((MERGE_APPLIED + 1))
     return 0
   fi
   if ! file_is_text "$dest" || ! file_is_text "$src" || ! file_is_text "$base"; then
     log "  WARN: $rel changed both locally and upstream and is binary — keeping the LOCAL hub version (upstream change NOT applied; resolve manually)"
+    MERGE_KEPT=$((MERGE_KEPT + 1))
     return 0
   fi
   local ours="$MERGE_STATE_DIR/ours" rc=0
@@ -615,6 +704,7 @@ merge_restore_file() {
     "$ours" "$base" "$src" >/dev/null 2>&1 || rc=$?
   if [[ "$rc" -eq 255 || "$rc" -gt 127 ]]; then
     log "  WARN: git merge-file failed for $rel — keeping the LOCAL hub version (upstream change NOT applied)"
+    MERGE_KEPT=$((MERGE_KEPT + 1))
     return 0
   fi
   # Content only — the local file keeps its mode/inode.
@@ -622,9 +712,41 @@ merge_restore_file() {
   if [[ "$rc" -gt 0 ]]; then
     log "  *** MERGE CONFLICT in $rel ($rc conflict hunk(s)) — conflict markers written; local commits NOT overwritten ***"
     log "  *** resolve $HUB/$rel and commit; pre-repair backup: $BACKUP_DIR ***"
+    MERGE_CONFLICTS=$((MERGE_CONFLICTS + 1))
   else
     log "  3-way merged: $rel (local commits + upstream changes both kept)"
+    MERGE_MERGED=$((MERGE_MERGED + 1))
   fi
+}
+
+# End-of-restore summary: an upgrade must never read as success while files
+# were silently skipped. Every differing tracked file ends in exactly one of
+# these counters (or was identical / local-only and logged as such).
+merge_restore_summary() {
+  [[ -n "$MERGE_STATE_DIR" ]] || return 0
+  log "=== framework restore summary ==="
+  log "  upstream applied cleanly: $MERGE_APPLIED file(s); 3-way merged: $MERGE_MERGED; conflict markers written: $MERGE_CONFLICTS"
+  if [[ "$MERGE_KEPT" -gt 0 ]]; then
+    log "  *** WARN: $MERGE_KEPT file(s) kept the LOCAL version with upstream changes NOT applied (binary/failed merge/operator keep) — resolve manually; pre-repair backup: $BACKUP_DIR ***"
+  else
+    log "  no differing tracked file was silently skipped — each was applied, merged, conflict-marked, or explicitly kept"
+  fi
+  if [[ "$GIT_SYNTHETIC_BASE" -eq 1 ]]; then
+    log "  NOTE: merge base was APPROXIMATE (hub HEAD — unrelated histories, no recorded framework ref). Local framework changes already committed into hub HEAD are not detectable as local; compare against the pre-repair backup if in doubt: $BACKUP_DIR"
+  fi
+}
+
+# Record the framework commit this repair applied, so the NEXT upgrade/repair
+# has a real 3-way merge base even when the hub repo's history is unrelated to
+# the framework repo's (merge-base can never succeed there). Best-effort: a
+# non-git framework source simply records nothing.
+record_framework_ref() {
+  local ref
+  ref="$(git -C "$FRAMEWORK_SRC" rev-parse --verify HEAD 2>/dev/null)" || return 0
+  [[ -n "$ref" ]] || return 0
+  mkdir -p "$HUB/.bizagent"
+  printf '%s\n' "$ref" >"$HUB/$FRAMEWORK_REF_FILE"
+  log "Recorded applied framework commit $ref → $FRAMEWORK_REF_FILE (future upgrades use it as the 3-way merge base when histories are unrelated)."
 }
 
 # Restore a framework DIR with per-file 3-way merge for git-tracked files.
@@ -654,6 +776,16 @@ restore_dir_gitaware() {
     relf="$rel/${f#./}"
     [[ -e "$src/${f#./}" ]] && continue
     if is_git_tracked "$relf"; then
+      if [[ "$GIT_SYNTHETIC_BASE" -eq 1 ]]; then
+        # Synthetic base (unrelated histories, hub HEAD): a hub-only tracked
+        # file EXISTS in the base tree, so "dest == base" cannot distinguish
+        # "upstream deleted it" from "the hub added it" — preserve loudly.
+        # Conservative: upstream deletions re-apply once a real base exists
+        # (recorded framework ref or shared history).
+        preserved=$((preserved + 1))
+        log "  local commits preserved (no reliable merge base — kept): $relf"
+        continue
+      fi
       # Upstream deleted the file: honor the deletion only when the hub never
       # modified it since the merge-base; a locally changed/added file is a
       # local commit — keep it loudly.
@@ -850,7 +982,12 @@ do_repair() {
     OVERLAY_STASH=""
   fi
 
+  merge_restore_summary
   merge_state_cleanup
+
+  # Remember which framework version this repair applied so the next upgrade
+  # has a real 3-way merge base even with unrelated git histories.
+  record_framework_ref
 
   # Ops .gitignore: repair/upgrade must never leave the hub without its
   # operational tracking rules (registry, journal, company, agents, …).

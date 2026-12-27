@@ -332,4 +332,95 @@ grep -q 'X-up' "$GITTMP/hub/control-plane/lib/diverged.js" \
 grep -q 'took upstream version (operator choice)' "$GITLOG" \
   || fail "take-upstream choice not logged"
 
+# --- Unrelated histories: hub repo and framework repo share NO common ancestor ---
+# Regression (2026-12-27): with no merge-base the old code produced an EMPTY
+# base file, file_is_text() classified it as binary, and every diverging file
+# took "binary — keeping the LOCAL version" — the upgrade reported success
+# while applying nothing. Now: a synthetic hub-HEAD base applies stale
+# upstream files, uncommitted local edits 3-way merge, hub-only tracked files
+# survive (and are never deleted via the fake base), and the applied framework
+# commit is recorded to .bizagent/framework-ref for the next run.
+UNRTMP="$TMP/unrelated"
+mkdir -p "$UNRTMP/hub/control-plane/lib" "$UNRTMP/hub/.bizagent" "$UNRTMP/fw/control-plane/lib"
+cat >"$UNRTMP/hub/registry.json" <<'EOF'
+{"org":"Unrelated","products":[{"slug":"alpha","name":"Alpha","agent_name":"Agent A","projects":[]}]}
+EOF
+echo 'KEEP_ME_CLI' >"$UNRTMP/hub/cli.json"
+# Framework repo: its own root commit (no shared history with the hub repo).
+printf 'stale v1\n' >"$UNRTMP/fw/control-plane/lib/stale.js"
+printf 'base line\n' >"$UNRTMP/fw/control-plane/lib/dirty.js"
+printf 'shared\n' >"$UNRTMP/fw/control-plane/lib/conflict.js"
+git -C "$UNRTMP/fw" init -q -b main
+git -C "$UNRTMP/fw" -c user.email=t@t -c user.name=t add -A
+git -C "$UNRTMP/fw" -c user.email=t@t -c user.name=t commit -qm "framework history root"
+# Hub repo: independent init → unrelated history. Committed files are the
+# stale framework copies the hub "ran last".
+printf 'stale v1\n' >"$UNRTMP/hub/control-plane/lib/stale.js"
+printf 'base line\n' >"$UNRTMP/hub/control-plane/lib/dirty.js"
+printf 'shared\n' >"$UNRTMP/hub/control-plane/lib/conflict.js"
+printf 'hub-only module\n' >"$UNRTMP/hub/control-plane/lib/hub-only.js"
+git -C "$UNRTMP/hub" init -q -b main
+git -C "$UNRTMP/hub" -c user.email=t@t -c user.name=t add -A
+git -C "$UNRTMP/hub" -c user.email=t@t -c user.name=t commit -qm "hub ops history (unrelated)"
+# Upstream moves ahead; hub gets UNCOMMITTED local edits (committed local
+# edits are invisible to a synthetic hub-HEAD base — documented limitation).
+printf 'stale v2\n' >"$UNRTMP/fw/control-plane/lib/stale.js"
+printf 'base line\nupstream line\n' >"$UNRTMP/fw/control-plane/lib/dirty.js"
+printf 'shared-up\n' >"$UNRTMP/fw/control-plane/lib/conflict.js"
+git -C "$UNRTMP/fw" -c user.email=t@t -c user.name=t commit -qam "framework update"
+printf 'base line\nlocal line\n' >"$UNRTMP/hub/control-plane/lib/dirty.js"
+printf 'shared-local\n' >"$UNRTMP/hub/control-plane/lib/conflict.js"
+cp "$ROOT/scripts/factory-reset.sh" "$UNRTMP/hub/scripts/factory-reset.sh" 2>/dev/null \
+  || { mkdir -p "$UNRTMP/hub/scripts" && cp "$ROOT/scripts/factory-reset.sh" "$UNRTMP/hub/scripts/factory-reset.sh"; }
+chmod +x "$UNRTMP/hub/scripts/factory-reset.sh"
+cat >"$UNRTMP/hub/scripts/control-plane.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "stub control-plane $*"
+exit 0
+STUB
+chmod +x "$UNRTMP/hub/scripts/control-plane.sh"
+UNRLOG="$UNRTMP/repair.log"
+bash "$UNRTMP/hub/scripts/factory-reset.sh" repair \
+  --hub "$UNRTMP/hub" \
+  --source "$UNRTMP/fw" \
+  --yes --no-restart >"$UNRLOG" 2>&1 \
+  || { cat "$UNRLOG"; fail "unrelated-histories repair failed"; }
+grep -q 'stale v2' "$UNRTMP/hub/control-plane/lib/stale.js" \
+  || fail "unrelated histories: stale file did not take the upstream version (silent skip regression)"
+grep -q 'local line' "$UNRTMP/hub/control-plane/lib/dirty.js" \
+  && grep -q 'upstream line' "$UNRTMP/hub/control-plane/lib/dirty.js" \
+  || fail "unrelated histories: uncommitted local edit + upstream change not merged (dirty.js)"
+grep -q '<<<<<<<' "$UNRTMP/hub/control-plane/lib/conflict.js" \
+  && grep -q 'shared-local' "$UNRTMP/hub/control-plane/lib/conflict.js" \
+  && grep -q 'shared-up' "$UNRTMP/hub/control-plane/lib/conflict.js" \
+  || fail "unrelated histories: add/add-style conflict not surfaced with markers (conflict.js)"
+grep -q 'hub-only module' "$UNRTMP/hub/control-plane/lib/hub-only.js" \
+  || fail "unrelated histories: hub-only tracked file was wiped"
+grep -q 'binary — keeping the LOCAL' "$UNRLOG" \
+  && fail "unrelated histories: empty base still classified as binary (silent skip path hit)"
+grep -q 'APPROXIMATE merge base' "$UNRLOG" \
+  || fail "unrelated histories: synthetic hub-HEAD base not logged loudly"
+grep -q 'framework restore summary' "$UNRLOG" \
+  || fail "unrelated histories: restore summary missing"
+UNRREF="$(git -C "$UNRTMP/fw" rev-parse HEAD)"
+[[ "$(cat "$UNRTMP/hub/.bizagent/framework-ref" 2>/dev/null)" == "$UNRREF" ]] \
+  || fail "unrelated histories: applied framework commit not recorded to .bizagent/framework-ref"
+# Second run: the recorded framework commit is now the merge base (no
+# synthetic approximation) and the next upstream change still applies.
+printf 'stale v3\n' >"$UNRTMP/fw/control-plane/lib/stale.js"
+git -C "$UNRTMP/fw" -c user.email=t@t -c user.name=t commit -qam "framework update 2"
+bash "$UNRTMP/hub/scripts/factory-reset.sh" repair \
+  --hub "$UNRTMP/hub" \
+  --source "$UNRTMP/fw" \
+  --yes --no-restart >"$UNRLOG" 2>&1 \
+  || { cat "$UNRLOG"; fail "unrelated-histories second repair failed"; }
+grep -q 'recorded last-applied framework commit' "$UNRLOG" \
+  || fail "second repair did not use the recorded framework ref as merge base"
+grep -q 'stale v3' "$UNRTMP/hub/control-plane/lib/stale.js" \
+  || fail "second repair did not apply the next upstream change via the recorded base"
+grep -q 'local line' "$UNRTMP/hub/control-plane/lib/dirty.js" \
+  || fail "second repair lost the merged local edit"
+grep -q 'hub-only module' "$UNRTMP/hub/control-plane/lib/hub-only.js" \
+  || fail "second repair wiped the hub-only tracked file"
+
 echo "  ok: factory-reset"

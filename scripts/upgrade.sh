@@ -22,8 +22,12 @@
 #   package.json / package-lock.json are merge-restored too (MERGE_JSON_FILES):
 #   framework deps win conflicts, hub-added dependencies survive the upgrade.
 #   Git-tracked framework files are restored with a 3-way merge (base =
-#   merge-base of hub HEAD and upstream): local commits inside the framework
-#   paths survive the upgrade. A divergence report classifies every framework
+#   merge-base of hub HEAD and upstream; when the histories are unrelated the
+#   base falls back to the last-applied framework commit recorded in
+#   .bizagent/framework-ref, then to an approximate hub-HEAD base — both
+#   logged loudly, conflicts always surface with markers, and a summary counts
+#   every applied/merged/conflicted/kept file so nothing is skipped silently):
+#   local commits inside the framework paths survive the upgrade. A divergence report classifies every framework
 #   file (clean / local-only / diverged) before the restore; diverged files
 #   (changed both locally and upstream) can be resolved per file when
 #   interactive — merge (default), keep local, or take upstream — and are
