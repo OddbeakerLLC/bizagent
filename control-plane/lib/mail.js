@@ -13,6 +13,7 @@ const {
   userInbox,
 } = require('./conversations');
 const { logEvent, appendLog } = require('./log');
+const { readJsonState, writeJsonAtomic } = require('./atomic-state');
 const { newFormId, parseFormRequestMessage } = require('./forms');
 const {
   buildMailBody,
@@ -245,6 +246,38 @@ function quarantineOutboxFile(hub, file, reason) {
 
 function inboxQuarantineDir(hub, slug) {
   return path.join(inboxFor(hub, slug), 'quarantine');
+}
+
+// --- Unknown-recipient grace tracking ----------------------------------------
+// A file addressed to a slug that is not in the registry used to WARN on every
+// poll tick (2s) forever — 2026-12-27 incident: three legacy-shorthand files
+// generated ~41k `unknown_recipient` warnings each per day for four days.
+// Warns are now counted per file (state in `.bizagent/mail-unknown-recipient.json`)
+// and the file is quarantined like the missing-to path once the grace period
+// expires, giving the operator time to fix the address or add the product.
+
+function unknownRecipientStateFile(hub) {
+  return path.join(appDir(hub), 'mail-unknown-recipient.json');
+}
+
+function unknownRecipientQuarantineAfter() {
+  const raw = parseInt(process.env.BIZAGENT_MAIL_UNKNOWN_RECIPIENT_TICKS || '', 10);
+  if (Number.isFinite(raw) && raw >= 1) return raw;
+  return 150; // 2s poll tick → ~5 minutes of grace
+}
+
+function loadUnknownRecipientState(hub) {
+  return readJsonState(unknownRecipientStateFile(hub), {});
+}
+
+function saveUnknownRecipientState(hub, state) {
+  try {
+    writeJsonAtomic(unknownRecipientStateFile(hub), state);
+  } catch (_err) { /* state loss only restarts the grace count */ }
+}
+
+function unknownRecipientKey(hub, file) {
+  return path.relative(hub, file) || path.basename(file);
 }
 
 /**
@@ -571,6 +604,9 @@ function routeOutboxesV2(hub) {
   let warnings = 0;
   let quarantined = 0;
   const startTime = Date.now();
+  const unknownState = loadUnknownRecipientState(hub);
+  let unknownStateDirty = false;
+  const scannedKeys = new Set();
   // Deferred mail poller: due files move from .bizagent/deferred/ into inboxes.
   try {
     delivered += deliverDueDeferredMail(hub);
@@ -586,6 +622,7 @@ function routeOutboxesV2(hub) {
   const outbox = path.join(hub, 'outbox');
   for (const file of markdownFiles(outbox)) {
     const base = path.basename(file);
+    scannedKeys.add(unknownRecipientKey(hub, file));
     const parsed = parseMailFilename(base);
     if (!parsed) {
       quarantineOutboxFile(hub, file, 'unparseable-filename');
@@ -621,8 +658,22 @@ function routeOutboxesV2(hub) {
     const dest = safeInboxFor(hub, to);
     if (dest) ensureDir(dest);
     if (!dest || !fs.existsSync(dest)) {
+      // Unknown single recipient: WARN (operator may fix `to:` or add the
+      // product), but only for a grace period — after N consecutive warns the
+      // file is quarantined so a bad address cannot spam the logs forever.
+      // Multi-to / missing / invalid quarantine at once.
+      const key = unknownRecipientKey(hub, file);
+      const warnCount = (unknownState[key] || 0) + 1;
+      unknownState[key] = warnCount;
+      unknownStateDirty = true;
       warnings += 1;
-      logEvent(hub, { event: 'warn', type: 'unknown_recipient', to, file: base });
+      logEvent(hub, { event: 'warn', type: 'unknown_recipient', to, file: base, warn_count: warnCount });
+      if (warnCount >= unknownRecipientQuarantineAfter()) {
+        if (quarantineOutboxFile(hub, file, `unknown-recipient:${to}`)) {
+          delete unknownState[key];
+          quarantined += 1;
+        }
+      }
       continue;
     }
 
@@ -673,6 +724,16 @@ function routeOutboxesV2(hub) {
     logEvent(hub, { event: 'route', file: base, to, duration_ms: Math.round((Date.now() - startTime) * 100) / 100 });
     logEvent(hub, { event: 'routed', file: base, to });
   }
+  // Prune grace entries for files that left the outbox (delivered, quarantined
+  // elsewhere, removed) so the state file cannot grow without bound; a
+  // reappearing filename simply restarts its grace count.
+  for (const key of Object.keys(unknownState)) {
+    if (!scannedKeys.has(key)) {
+      delete unknownState[key];
+      unknownStateDirty = true;
+    }
+  }
+  if (unknownStateDirty) saveUnknownRecipientState(hub, unknownState);
   return { delivered, warnings, quarantined };
 }
 
@@ -682,12 +743,16 @@ function routeOutboxes(hub) {
   let warnings = 0;
   let quarantined = 0;
   const startTime = Date.now();
+  const unknownState = loadUnknownRecipientState(hub);
+  let unknownStateDirty = false;
+  const scannedKeys = new Set();
   for (const outbox of outboxes(hub)) {
     for (const file of markdownFiles(outbox)) {
       const text = fs.readFileSync(file, 'utf8');
       const to = frontmatterValue(text, 'to');
       const from = frontmatterValue(text, 'from');
       const base = path.basename(file);
+      scannedKeys.add(unknownRecipientKey(hub, file));
 
       if (!to) {
         // Unrouteable forever — quarantine once instead of WARN every tick.
@@ -748,15 +813,28 @@ function routeOutboxes(hub) {
       // recipient before writing, so delivery never fails on a missing dir.
       if (dest) ensureDir(dest);
       if (!dest || !fs.existsSync(dest)) {
-        // Unknown single recipient: leave in place + WARN (operator may fix `to:`
-        // or add the product). Multi-to / missing / invalid already quarantined.
+        // Unknown single recipient: WARN (operator may fix `to:` or add the
+        // product), but only for a grace period — after N consecutive warns
+        // the file is quarantined so a bad address cannot spam the logs
+        // forever. Multi-to / missing / invalid already quarantine at once.
+        const key = unknownRecipientKey(hub, file);
+        const warnCount = (unknownState[key] || 0) + 1;
+        unknownState[key] = warnCount;
+        unknownStateDirty = true;
         warnings += 1;
         logEvent(hub, {
           event: 'warn',
           type: 'unknown_recipient',
           to: to,
-          file: base
+          file: base,
+          warn_count: warnCount
         });
+        if (warnCount >= unknownRecipientQuarantineAfter()) {
+          if (quarantineOutboxFile(hub, file, `unknown-recipient:${to}`)) {
+            delete unknownState[key];
+            quarantined += 1;
+          }
+        }
         continue;
       }
       let deliveredFile;
@@ -844,6 +922,13 @@ function routeOutboxes(hub) {
       });
     }
   }
+  for (const key of Object.keys(unknownState)) {
+    if (!scannedKeys.has(key)) {
+      delete unknownState[key];
+      unknownStateDirty = true;
+    }
+  }
+  if (unknownStateDirty) saveUnknownRecipientState(hub, unknownState);
   return { delivered, warnings, quarantined };
 }
 

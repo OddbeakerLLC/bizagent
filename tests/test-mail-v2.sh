@@ -132,6 +132,21 @@ assert(fs.existsSync(qdir) && fs.readdirSync(qdir).some((f) => f === "garbage.md
 const leftInOutbox = fs.readdirSync(path.join(hub, "outbox")).filter((f) => f.endsWith(".md")).sort();
 assert(leftInOutbox.length === 2 && leftInOutbox.some((f) => /--alpha--nosuch\.md$/.test(f)) && leftInOutbox.some((f) => /--alpha--user\.md$/.test(f)), "non-hub user mail held + unknown recipient left with WARN (legacy parity), never delivered");
 
+// 5b. unknown-recipient grace: after N consecutive unknown_recipient warns the
+// file is quarantined (like missing-to) instead of warning every tick forever.
+process.env.BIZAGENT_MAIL_UNKNOWN_RECIPIENT_TICKS = "3";
+const stuck = mf.writeMailFile(path.join(hub, "outbox"), { from: "alpha", to: "nosuch", subject: "stuck", body: "no", stamp: true });
+let stuckQuarantined = false;
+for (let i = 0; i < 5 && !stuckQuarantined; i++) {
+  mail.routeOutboxes(hub);
+  stuckQuarantined = fs.existsSync(path.join(qdir, stuck.basename)) || fs.readdirSync(qdir).some((f) => f.endsWith("-" + stuck.basename));
+}
+assert(stuckQuarantined, "unknown-recipient file quarantined after the grace threshold");
+assert(!fs.existsSync(stuck.file), "quarantined unknown-recipient file left the outbox");
+const graceState = JSON.parse(fs.readFileSync(path.join(hub, ".bizagent", "mail-unknown-recipient.json"), "utf8"));
+assert(Object.keys(graceState).length === 0, "grace state pruned after quarantine: " + JSON.stringify(graceState));
+delete process.env.BIZAGENT_MAIL_UNKNOWN_RECIPIENT_TICKS;
+
 // 6. deferred poller: due file delivered, future file stays.
 const defDir = mf.deferredDir(hub);
 fs.mkdirSync(defDir, { recursive: true });
