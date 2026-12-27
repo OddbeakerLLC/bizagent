@@ -153,11 +153,33 @@ function cleanModelOutput(out) {
   return s;
 }
 
-/** Guard against a hallucinated rewrite: empty, or wildly longer than the input. */
+/**
+ * Guard against a hallucinated rewrite. A faithful spoken-form translation can
+ * expand dense tokens a lot ("32768" → "thirty-two thousand seven hundred
+ * sixty-eight"), so the length cap is generous — but a rewrite that is EMPTY,
+ * wildly longer than the input, or still full of markdown structure is not a
+ * translation, it is the model inventing content (incident 2026-12-27: a
+ * two-sentence ```tts summary was spoken as a ~70-second invented reply — the
+ * rewrite tripled the input, passed the old 3x cap, and invented shell
+ * commands the summary never contained). Failure here throws; the caller
+ * falls back to the un-normalized text, which is always safe to speak.
+ */
 function plausibleRewrite(input, output) {
-  if (!output.trim()) return false;
-  const limit = Math.max(input.length * 3 + 120, 400);
-  return output.length <= limit;
+  const out = String(output || '');
+  if (!out.trim()) return false;
+  const src = String(input || '');
+  // Length: a faithful rewrite rarely exceeds ~1.5x; 2x + slack rejects
+  // runaway expansions while leaving room for number/symbol-heavy prose.
+  const limit = Math.max(src.length * 2 + 120, 400);
+  if (out.length > limit) return false;
+  // Structure: the spoken form is plain prose. Fenced code blocks and bold
+  // markers in the OUTPUT (absent from the input) mean the model echoed or
+  // invented markdown instead of translating — reject. (Inputs from both
+  // callers are prose: the console ```tts fence body and Library Listen
+  // chunks, which already have fenced code stripped.)
+  if (/```/.test(out) && !/```/.test(src)) return false;
+  if (/\*\*/.test(out) && !/\*\*/.test(src)) return false;
+  return true;
 }
 
 // Small result cache: re-listening to the same document must not re-pay the
@@ -211,4 +233,5 @@ async function ttsNormalizeSpeechText(config, text) {
 module.exports = {
   SYSTEM_PROMPT,
   ttsNormalizeSpeechText,
+  plausibleRewrite,
 };

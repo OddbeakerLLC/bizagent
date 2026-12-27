@@ -2731,6 +2731,19 @@ async function normalizeSummarySpeech(text) {
       logTtsDebug('normalize returned no text');
       return source;
     }
+    // Hallucination guard (incident 2026-12-27): the summary is the
+    // agent-authored fence body — the spoken text must never grow into a
+    // full-reply-sized monologue or grow markdown structure the summary does
+    // not have. A "rewrite" that is far longer than its input or still
+    // carries ``` fences is not a translation; speak the un-normalized
+    // summary instead (always safe, matches the on-screen bubble).
+    if (out.length > source.length * 2 + 80 || /```/.test(out)) {
+      logTtsDebug('normalize rejected (unfaithful rewrite)', {
+        inChars: source.length,
+        outChars: out.length,
+      });
+      return source;
+    }
     logTtsDebug('normalize used', { ms: Date.now() - t0, chars: out.length });
     return out;
   } catch (err) {
