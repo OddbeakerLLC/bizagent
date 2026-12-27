@@ -4,7 +4,7 @@ const fs = require('fs').promises;
 const fsSync = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
-const { MAIL_TOOLS, isMailTool, mailToolsEnabled } = require('./mail-tools');
+const { MAIL_TOOLS, isMailTool } = require('./mail-tools');
 
 const MAX_READ_CHARS = 120000;
 const MAX_SHELL_CHARS = 80000;
@@ -884,18 +884,9 @@ async function executeToolCall(toolCall) {
     case 'mail_get':
     case 'send_message': {
       // Messaging tool contract (docs/2026-12-11-messaging-tool-contract.md):
-      // ON by default (operator decision 2026-12-27); opt out via
-      // registry.settings.mail_tools: false (hub-wide) or the product's own
-      // mail_tools: false. While disabled the tools are not
-      // offered (activeTools filters them) and refuse to execute.
-      if (!mailToolsEnabled()) {
-        result = {
-          success: false,
-          error:
-            'mail tools are disabled on this hub — opt-out is registry.settings.mail_tools: false (or the agent product\'s mail_tools: false flag)',
-        };
-        break;
-      }
+      // these tools ARE the mail path (operator decision 2026-12-27 — they
+      // replace the shell-script mail path; no opt-in/opt-out switch).
+      // Helpers never get them (activeTools filters them out).
       const mt = require('./mail-tools');
       result =
         toolCall.function.name === 'inbox_read'
@@ -929,7 +920,6 @@ module.exports = {
   executeToolCall,
   helperToolsForKind,
   isMailTool,
-  mailToolsEnabled,
   // exported for tests
   searchReplaceTool,
   readFileTool,

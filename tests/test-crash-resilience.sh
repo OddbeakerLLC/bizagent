@@ -240,7 +240,7 @@ assert(crashLog.includes("control_plane_crash") && crashLog.includes("uncaughtEx
 const mtHub = fs.mkdtempSync(path.join(os.tmpdir(), "crash-mailtools-"));
 fs.mkdirSync(path.join(mtHub, "agents", "alpha", "inbox", "archive"), { recursive: true });
 fs.writeFileSync(path.join(mtHub, "registry.json"), JSON.stringify({
-  settings: { mail_v2: true, mail_filename_stamp: true, mail_tools: true },
+  settings: { mail_v2: true, mail_filename_stamp: true },
   products: [{ slug: "alpha", name: "Alpha", projects: [] }],
 }));
 const mt = require(path.join(ROOT, "agent-runtime/src/mail-tools"));

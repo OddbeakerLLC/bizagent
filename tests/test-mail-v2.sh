@@ -404,12 +404,6 @@ ln -s "$TMP/scripts/bizagent-control-plane.js" "$MT_HUB/scripts/bizagent-control
 cat > "$MT_HUB/registry.json" <<'JSON'
 {"settings":{"mail_v2":true,"mail_filename_stamp":true},"products":[{"slug":"alpha","name":"Alpha","projects":[]},{"slug":"beta","name":"Beta","projects":[]}]}
 JSON
-# Opt-out sandbox: hub-wide mail_tools: false (the default-ON opt-out path).
-MT_OFF_HUB="$TMP/mt-optout"
-mkdir -p "$MT_OFF_HUB/agents/alpha/inbox" "$MT_OFF_HUB/agents/beta/inbox"
-cat > "$MT_OFF_HUB/registry.json" <<'JSON'
-{"settings":{"mail_v2":true,"mail_filename_stamp":true,"mail_tools":false},"products":[{"slug":"alpha","name":"Alpha","projects":[]},{"slug":"beta","name":"Beta","projects":[]}]}
-JSON
 node - "$TMP" "$ROOT" "$MT_HUB" <<'NODE' || fail "messaging tool contract block failed"
 const path = require('path');
 const fs = require('fs');
@@ -424,12 +418,10 @@ process.env.BIZAGENT_AGENT_SLUG = 'alpha';
 delete process.env.BIZAGENT_CONVERSATION_ID;
 mt.resetTurnState();
 
-// Gate: default ON (settings.mail_tools unset — operator decision 2026-12-27);
-// hub-wide opt-out (mail_tools: false) disables.
-assert(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: 'alpha' }) === true, 'mail_tools gate on by default (unset)');
-assert(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: 'hub' }) === true, 'default on covers the hub agent too');
-assert(mt.mailToolsEnabled({ hubRoot: tmp + '/mt-optout', agentSlug: 'alpha' }) === false, 'hub-wide mail_tools: false opts out');
-assert(mt.mailToolsEnabled({ hubRoot: tmp + '/mt-optout', agentSlug: 'hub' }) === false, 'hub-wide opt-out covers the hub agent');
+// Gate: none — the mail tools ARE the mail path (operator decision
+// 2026-12-27: replacement, no opt-in/opt-out switch); the gate function is
+// gone from the module.
+assert(mt.mailToolsEnabled === undefined, 'mail_tools switch removed');
 
 // Seed: two pending mails (oldest last-written on purpose) + one room mail.
 const inbox = path.join(hub, 'agents/alpha/inbox');
@@ -499,11 +491,11 @@ mt.inboxRead({ hubRoot: hub, agentSlug: 'alpha' });
 mt.resetTurnState(); // simulate death before the clean-exit hook
 assert(fs.readdirSync(inbox).some((f) => f.endsWith('--hub--alpha.md')), 'crash leaves mail pending');
 
-// Tool-layer gating through executeToolCall (hub-wide opt-out -> refused, not thrown).
-process.env.BIZAGENT_HUB = tmp + '/mt-optout';
+// Tool-layer wiring through executeToolCall (no gate — serves inbox_read).
+process.env.BIZAGENT_HUB = hub;
 const { executeToolCall } = require(path.join(root, 'agent-runtime/src/tools'));
-executeToolCall({ function: { name: 'inbox_read', arguments: '{}' } }).then((refused) => {
-  assert(refused.success === false && /mail tools are disabled/.test(refused.error), 'executeToolCall refuses when opted out');
+executeToolCall({ function: { name: 'inbox_read', arguments: '{}' } }).then((served) => {
+  assert(served.success === true && served.messages[0].subject === 'Survives', 'executeToolCall serves inbox_read with no gate');
   console.log('  messaging tool contract: inbox_read/mail_get/send_message + Option A archive green');
 });
 NODE

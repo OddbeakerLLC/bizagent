@@ -1,7 +1,7 @@
 # Messaging tool contract — inbox_read / mail_get / send_message
 
 - **Date:** 2026-12-11 (drafted) · **Implemented 2026-12-12** (all decisions resolved; see "Resolved decisions")
-- **Status:** ADOPTED — implemented as built-in agent-runtime tools; rollout default **ON** for everybody (operator decision 2026-12-27), opt-out via `registry.settings.mail_tools: false` (hub-wide) or a product's own `mail_tools: false` (per agent)
+- **Status:** ADOPTED — implemented as built-in agent-runtime tools; **the mail path, full stop** (operator decision 2026-12-27, corrected same day: the tools REPLACE the shell-script mail path — there is no opt-in/opt-out switch and no dual-path fallback)
 - **Supersedes for the agent surface:** `scripts/send-message.sh`, `bx.sh read|archive`, `directory_path` kind `inbox`/`outbox`/`archive` (superseded only once templates flip at rework step 3; the scripts keep working for humans and tests)
 - **Related:** `docs/2026-12-08-framework-rework-plan.md` (§3, §4 revised by this doc; §10 step 2.5)
 - **Implementation:** `agent-runtime/src/mail-tools.js`, registered in `agent-runtime/src/tools.js`; turn-exit archive hook in `agent-runtime/src/index.js`
@@ -14,7 +14,7 @@ Receiving and sending a message is a **tool call with no environment knowledge**
 
 ## Tool surface
 
-Three tools, registered as built-ins alongside `read_file` and `journal_search` (`agent-runtime/src/mail-tools.js`, exported as `MAIL_TOOLS` and appended by `activeTools()` only when the gate is enabled — default ON since 2026-12-27; helpers never get them).
+Three tools, registered as built-ins alongside `read_file` and `journal_search` (`agent-runtime/src/mail-tools.js`, exported as `MAIL_TOOLS` and appended by `activeTools()` for every non-helper agent — they are the mail path, no switch; helpers never get them).
 
 ### `inbox_read`
 
@@ -121,7 +121,7 @@ Tradeoff (a turn that reads 5 and handles 2 archives all 5 on success) is mitiga
 
 ## Rollout
 
-**Operator decision 2026-12-27: default ON for everybody.** The tools ship enabled — `registry.settings.mail_tools` is treated as ON when unset — and the original "small-model profile first" staging note is retired. Opt-out is preserved for existing hubs: `registry.settings.mail_tools: false` disables hub-wide (products cannot override it back on), and a product's own `mail_tools: false` disables per agent. The legacy explicit-enable flags (`mail_tools: true` at either level) remain valid no-ops. Helpers never get the tools regardless of the gate; `send_message` stays in DESTRUCTIVE_TOOLS (interactive confirm). Retire `send-message.sh` and `bx.sh read|archive` from templates in step 3 of the rework plan, not before.
+**Operator decision 2026-12-27 (corrected same day): the mail tools REPLACE the shell-script mail path — no opt-in, no opt-out, no switch.** The earlier rollout framing (small-model profile first, then a default-ON flip with a `mail_tools` opt-out) was an agent-side staging decision, not an operator requirement; the `mailToolsEnabled` gate and the `registry.settings.mail_tools` / per-product `mail_tools` flags are removed entirely. The tools are offered to every non-helper agent and refuse nothing; helpers never get them (helper allowlist, not a rollout gate); `send_message` stays in DESTRUCTIVE_TOOLS (interactive confirm). The shell-script mail path (`send-message.sh`, `write-message.sh`, `bx.sh read|archive`) is REPLACED for agent use: the scripts remain as infrastructure (the tools' send path writes through `send-message.sh` → `writeOutboxMessage` → `writeMailFile`, and operators may still use them directly) but agents no longer use them as a mail interface — retiring them from the dispatch/agent templates is step 3 of the rework plan.
 
 ## Non-goals
 

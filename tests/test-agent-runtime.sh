@@ -27,7 +27,7 @@ if (JSON.stringify(KINDS) !== JSON.stringify(approved)) process.exit(1);
 NODE
 
 # Messaging tool contract (docs/2026-12-11-messaging-tool-contract.md):
-# inbox_read / mail_get / send_message built-ins behind settings.mail_tools.
+# inbox_read / mail_get / send_message built-ins — the mail path, no switch.
 [ -f "$ROOT/agent-runtime/src/mail-tools.js" ] || fail "mail-tools.js missing"
 [ -f "$ROOT/agent-runtime/test/mail-tools.test.js" ] || fail "mail-tools.test.js missing"
 for tool in inbox_read mail_get send_message; do
@@ -35,7 +35,7 @@ for tool in inbox_read mail_get send_message; do
   grep -q "name: '$tool'" "$ROOT/agent-runtime/src/mail-tools.js" || fail "mail-tools.js missing $tool definition"
 done
 grep -q "archiveHandledInboxMail" "$ROOT/agent-runtime/src/index.js" || fail "index.js missing clean-exit archive hook"
-grep -q "mailToolsEnabled" "$ROOT/agent-runtime/src/index.js" || fail "index.js missing mail_tools gating"
+grep -q "MAIL_TOOLS" "$ROOT/agent-runtime/src/index.js" || fail "index.js missing MAIL_TOOLS wiring"
 node - "$ROOT" <<'NODE' || fail "mail tools contract constants check failed"
 const mt = require(process.argv[2] + "/agent-runtime/src/mail-tools");
 if (JSON.stringify(mt.MAIL_TOOL_NAMES) !== JSON.stringify(["inbox_read", "mail_get", "send_message"])) process.exit(1);
