@@ -21,7 +21,9 @@ after(() => {
 });
 
 let hub;
-function makeHub({ mailTools = true, productMailTools = false } = {}) {
+// mailTools / productMailTools: undefined = key absent (default ON), true/false
+// = explicit registry value (hub-wide opt-out / per-product opt-in-or-out).
+function makeHub({ mailTools, productMailTools } = {}) {
   hub = fs.mkdtempSync(path.join(os.tmpdir(), "bizagent-mailtools-"));
   // Real send path: the hub's own scripts/ + control-plane/ (symlinks keep the
   // CLI's relative requires working while the hub root stays the temp dir).
@@ -34,13 +36,11 @@ function makeHub({ mailTools = true, productMailTools = false } = {}) {
   fs.mkdirSync(path.join(hub, "outbox"), { recursive: true });
   fs.mkdirSync(path.join(hub, "company"), { recursive: true });
   fs.mkdirSync(path.join(hub, ".bizagent", "uploads"), { recursive: true });
-  const registry = {
-    settings: { mail_v2: true, mail_filename_stamp: true, ...(mailTools ? { mail_tools: true } : {}) },
-    products: [
-      { slug: "alpha", name: "Alpha", projects: [], ...(productMailTools ? { mail_tools: true } : {}) },
-      { slug: "beta", name: "Beta", projects: [] },
-    ],
-  };
+  const settings = { mail_v2: true, mail_filename_stamp: true };
+  if (mailTools !== undefined) settings.mail_tools = mailTools;
+  const alpha = { slug: "alpha", name: "Alpha", projects: [] };
+  if (productMailTools !== undefined) alpha.mail_tools = productMailTools;
+  const registry = { settings, products: [alpha, { slug: "beta", name: "Beta", projects: [] }] };
   fs.writeFileSync(path.join(hub, "registry.json"), JSON.stringify(registry));
   process.env.BIZAGENT_HUB = hub;
   process.env.BIZAGENT_AGENT_SLUG = "alpha";
@@ -62,22 +62,37 @@ beforeEach(() => {
 });
 
 describe("mailToolsEnabled gate", () => {
-  it("is off by default (settings.mail_tools absent)", () => {
-    makeHub({ mailTools: false });
-    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "alpha" }), false);
+  it("is ON by default (settings.mail_tools absent) — operator decision 2026-12-27", () => {
+    makeHub();
+    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "alpha" }), true);
+    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "beta" }), true);
+    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "hub" }), true);
   });
 
-  it("turns on with settings.mail_tools (hub-wide)", () => {
+  it("hub-wide opt-out: settings.mail_tools false disables every agent (product true cannot override)", () => {
+    makeHub({ mailTools: false, productMailTools: true });
+    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "alpha" }), false);
+    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "beta" }), false);
+    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "hub" }), false);
+  });
+
+  it("per-product opt-out: product mail_tools false disables that agent only", () => {
+    makeHub({ productMailTools: false });
+    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "alpha" }), false);
+    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "beta" }), true);
+    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "hub" }), true);
+  });
+
+  it("explicit settings.mail_tools true still enables (legacy explicit-on registries)", () => {
     makeHub({ mailTools: true });
     assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "alpha" }), true);
     assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "hub" }), true);
   });
 
-  it("turns on per product via the product's own mail_tools flag", () => {
-    makeHub({ mailTools: false, productMailTools: true });
-    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "alpha" }), true);
-    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "beta" }), false);
-    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "hub" }), false);
+  it("unknown or empty slug stays off even with the default on", () => {
+    makeHub();
+    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "ghost" }), false);
+    assert.equal(mt.mailToolsEnabled({ hubRoot: hub, agentSlug: "" }), false);
   });
 });
 
@@ -285,7 +300,7 @@ describe("archive semantics (Option A, handled trigger)", () => {
 });
 
 describe("tool-layer wiring", () => {
-  it("executeToolCall refuses the mail tools while the rollout flag is off", async () => {
+  it("executeToolCall refuses the mail tools while the hub-wide opt-out is set", async () => {
     makeHub({ mailTools: false });
     const result = await executeToolCall({
       function: { name: "inbox_read", arguments: "{}" },

@@ -884,14 +884,15 @@ async function executeToolCall(toolCall) {
     case 'mail_get':
     case 'send_message': {
       // Messaging tool contract (docs/2026-12-11-messaging-tool-contract.md):
-      // shipped behind registry.settings.mail_tools (default off) / the
-      // product's own mail_tools flag. While disabled the tools are not
+      // ON by default (operator decision 2026-12-27); opt out via
+      // registry.settings.mail_tools: false (hub-wide) or the product's own
+      // mail_tools: false. While disabled the tools are not
       // offered (activeTools filters them) and refuse to execute.
       if (!mailToolsEnabled()) {
         result = {
           success: false,
           error:
-            'mail tools are disabled on this hub — they need registry.settings.mail_tools: true (or the agent product\'s mail_tools flag)',
+            'mail tools are disabled on this hub — opt-out is registry.settings.mail_tools: false (or the agent product\'s mail_tools: false flag)',
         };
         break;
       }

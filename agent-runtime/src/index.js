@@ -364,7 +364,8 @@ async function listToolsAndExit() {
   for (const t of TOOLS) {
     console.log(`${t.function.name}\t${t.function.description.slice(0, 80)}`);
   }
-  // Messaging tool contract: listed only when the rollout flag is on.
+  // Messaging tool contract: listed only when the gate is enabled (default
+  // ON; opt out via mail_tools: false).
   if (!helperMode() && mailToolsEnabled()) {
     for (const t of MAIL_TOOLS) {
       console.log(`${t.function.name}\t${t.function.description.slice(0, 80)}`);
@@ -429,8 +430,9 @@ function activeTools() {
   const session = getMcpSession();
   const mcpTools = session ? session.getOpenAiTools() : [];
   // Messaging tool contract (docs/2026-12-11-messaging-tool-contract.md):
-  // inbox_read / mail_get / send_message ship behind the mail_tools rollout
-  // flag (default off) — offered only when enabled, never to helpers.
+  // inbox_read / mail_get / send_message are ON by default (operator
+  // decision 2026-12-27; opt out via mail_tools: false) — offered only when
+  // enabled, never to helpers.
   const mailTools = mailToolsEnabled() ? MAIL_TOOLS : [];
   const base = TOOLS.concat(mailTools);
   return mcpTools.length ? base.concat(mcpTools) : base;

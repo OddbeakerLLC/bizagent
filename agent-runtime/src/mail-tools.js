@@ -28,10 +28,10 @@
  *  - Body truncation at 8,000 chars with a `…[truncated, use mail_get]`
  *    marker; default limit/clamp questions are moot under one-message-per-call.
  *
- * Rollout: behind `registry.settings.mail_tools` (default OFF), or the
- * calling product's own `mail_tools: true` flag (per-agent enable via the
- * small-model profile first). While the flag is off the tools are not
- * offered to the model and refuse to execute.
+ * Rollout: ON by default (operator decision 2026-12-27 — rolled out to
+ * everybody), with opt-outs: `registry.settings.mail_tools: false` disables
+ * hub-wide, a product's own `mail_tools: false` disables per agent. While
+ * disabled the tools are not offered to the model and refuse to execute.
  *
  * Security posture (unchanged from the contract):
  *  - Recipient slugs validated against registry.json exactly like the router
@@ -153,21 +153,25 @@ function isValidSlug(registry, slug) {
 }
 
 /**
- * Rollout gate: `registry.settings.mail_tools` (hub-wide, default off) or the
- * calling product's own `mail_tools: true` (per-agent enable).
+ * Rollout gate: ON unless opted out — `registry.settings.mail_tools: false`
+ * disables hub-wide, a product's own `mail_tools: false` disables per agent
+ * (operator decision 2026-12-27: default ON for everybody, opt-out preserved;
+ * the old explicit-enable flags `mail_tools: true` remain valid no-ops).
  */
 function mailToolsEnabled(opts = {}) {
   const hubRoot = resolveHubRoot(opts.hubRoot);
   const registry = loadRegistry(hubRoot);
   const settings = (registry && registry.settings) || {};
-  if (settings.mail_tools === true) return true;
+  if (settings.mail_tools === false) return false;
   const slug = String(
     opts.agentSlug != null ? opts.agentSlug : process.env.BIZAGENT_AGENT_SLUG || '',
   ).trim();
-  if (!slug || slug === 'hub') return false;
+  if (!slug) return false;
+  if (slug === 'hub') return true;
   const product = (Array.isArray(registry.products) ? registry.products : [])
     .find((p) => p && p.slug === slug);
-  return Boolean(product && product.mail_tools === true);
+  if (!product) return false;
+  return product.mail_tools !== false;
 }
 
 function agentSlug(opts = {}) {
