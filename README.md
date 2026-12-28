@@ -250,7 +250,9 @@ on **127.0.0.1:9203** (loopback-only; the control plane proxies
 speak path (2026-11-30):** summary bubbles are hub-written again — a ` ```tts `
 fence, a labeled TLDR block, or the first two complete lead sentences — and
 that text is normalized through `/api/tts/normalize` (AI spoken form, same as
-Library Listen) before synthesis; the sidecar is no longer called from the
+Library Listen) before synthesis — a plausibility guard rejects runaway or
+markdown-growing rewrites and falls back to the raw summary (2026-12-27
+hallucination fix); the sidecar is no longer called from the
 reply path. The sidecar itself remains a standalone product, the proxy route
 stays available, and the installer/upgrade wiring is unchanged. The sidecar
 runs in **hub credential mode** — it reuses the hub's own API key from

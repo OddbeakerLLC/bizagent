@@ -87,7 +87,7 @@ oddbeaker-tts itself also honors `ODDBEAKER_TTS_HOST`, `ODDBEAKER_TTS_PORT`, `OD
 |--------|------|--------|
 | `GET` | `/api/tts/health` | `{ available, url, engine_loaded, ... }` — never 5xx solely because upstream is down |
 | `POST` | `/api/tts/synthesize` | Body `{ text, voice?, speed?, raw? }` → `{ audio_url, duration_ms, text_spoken, ... }` |
-| `POST` | `/api/tts/normalize` | Body `{ text, provider?, model? }` → `{ text }` — AI spoken-form rewrite (Library Listen); LLM-backed, 20 s timeout, FIFO cache; failure → caller falls back to raw text |
+| `POST` | `/api/tts/normalize` | Body `{ text, provider?, model? }` → `{ text }` — AI spoken-form rewrite (Library Listen); LLM-backed, 20 s timeout, FIFO cache; a plausibility guard rejects empty, runaway-length (cap `input×2+120`, floor 400), or markdown-structure-growing rewrites (2026-12-27); failure → caller falls back to raw text |
 | `POST` | `/api/tts/summarize` | Body `{ text }` → `{ summary }` — tts-summarizer sidecar proxy (35 s timeout); any failure → `{ summary: null }`. Retired from the console reply path (2026-11-30); kept for the standalone sidecar |
 | `GET` | `/api/tts/audio/<file>.wav` | Proxied WAV from oddbeaker-tts cache |
 
@@ -112,7 +112,7 @@ oddbeaker-tts itself also honors `ODDBEAKER_TTS_HOST`, `ODDBEAKER_TTS_PORT`, `OD
   - Sentence boundary = real `.` `!` `?` end (no em-dash / word-count / char-budget cuts for the spoken unit).
 - No usable summary → minimal fallback *“Reply ready — see the console.”* (never dumps full text, never a partial sentence). Toggle confirmation still uses `raw: true` (“Text to speech on.”).
 - **TTS summary lock (2026-12-25, `c702d54`).** The hub runtime prompt now requires a two-sentence spoken TL;DR in a ` ```tts ` fence at the top of EVERY operator reply — short replies may be just the bubble, never skipped — so the fence path above is the norm and the TLDR/lead-sentence/fallback paths below remain only for legacy replies or non-hub callers.
-- **AI spoken-form normalization (2026-11-30).** Summary-bubble text (fence body, TLDR block, or inline lead sentences) goes through the same normalization layer as Library Listen (`POST /api/tts/normalize`) before synthesis — decimals, numbers-with-units, slash pairs, paths, clock times are read as spoken form. Plain prose with no digits/symbols skips the LLM (zero added latency); any failure speaks the un-normalized summary — normalization never blocks or degrades speech. The tts-summarizer sidecar is no longer called from this path (its proxy route remains for the standalone sidecar).
+- **AI spoken-form normalization (2026-11-30).** Summary-bubble text (fence body, TLDR block, or inline lead sentences) goes through the same normalization layer as Library Listen (`POST /api/tts/normalize`) before synthesis — decimals, numbers-with-units, slash pairs, paths, clock times are read as spoken form. Plain prose with no digits/symbols skips the LLM (zero added latency); any failure speaks the un-normalized summary — normalization never blocks or degrades speech. **Hallucination guard (2026-12-27, `e610304`):** a rewrite is discarded when it is far longer than the summary it was asked to translate (server cap `input×2+120`, floor 400; client mirror guard `>input×2+80`) or grows markdown structure the prose input lacks (``` fences, `**` bold) — the un-normalized summary is spoken instead, which always matches the on-screen bubble. The tts-summarizer sidecar is no longer called from this path (its proxy route remains for the standalone sidecar).
 - Client helpers: `extractTtsSummaryTag` (```tts fence + legacy tag) + `extractLabeledTldr` + `buildSpokenSummary` + `ensureSpokenSentence` (hub replies) + retained `buildSpokenText` / `cleanLineForSpeech` (lighter Jobe-style path kept for non-summary callers). `clipSpokenHeadline` removed.
 - **Tilde approximations (speak string only):** `~280` / `~ 280` → “about 280”; `10~20` → “10 to 20”. Applied in `scrubDenseSpeechTokens` (before path/punct wipe) and again in `pronounceForSpeech`. Home paths still require `~/…`. On-screen markdown still shows `~`.
 - **Slash-separated alternatives (speak string only):** `keep/delete` → “keep or delete” (also `and/or` → “and or”). Applied in `scrubDenseSpeechTokens` (before path/punct wipe) and again in `pronounceForSpeech`. Guarded so multi-segment paths (`/a/b`, `a/b/c`, `~/x`) still hit the path wipe. On-screen markdown still shows the slash.
@@ -166,7 +166,9 @@ The Library tab's document viewer has a **Listen/Stop** toggle (`library.html` +
   durations (context decides), and common abbreviations — never summarized,
   never omitted. Plain prose with no digits/symbols skips the LLM (zero added
   latency). Any failure falls back to the raw text with a visible warning that
-  auto-clears after ~6 s — never garbled silence.
+  auto-clears after ~6 s — never garbled silence. The server-side plausibility
+  guard (2026-12-27: length cap + markdown-structure rejection) also protects
+  Listen chunks; the client mirror guard is console-summary-only.
 - **Stop conditions:** the Listen/Stop toggle, opening another document, and
   page unload (`pagehide`/`beforeunload`) all stop playback instantly.
 
