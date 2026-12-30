@@ -25,6 +25,10 @@ check "publish-check excludes its own pattern-text files" \
   "grep -q 'publish-check.patterns.example' scripts/publish-check.sh && grep -q 'test-publish-guardrails.sh' scripts/publish-check.sh"
 check "publish-check has credential markers" \
   "grep -q 'BEGIN \[A-Z \]\*PRIVATE KEY' scripts/publish-check.sh"
+check "publish-check scans for conflict-marker lines (unresolved-merge guard)" \
+  "grep -q \"CONFLICT_PATTERN='\\^(<<<<<<<|>>>>>>>)'\" scripts/publish-check.sh"
+check "publish-check fails on unmerged index state (git ls-files -u)" \
+  "grep -q 'ls-files -u' scripts/publish-check.sh && grep -q 'fail_conflict' scripts/publish-check.sh"
 check "nightly wires the drift check non-fatally" \
   "grep -q 'check-drift.sh' scripts/nightly.sh && grep -q 'non-fatal' scripts/nightly.sh"
 check ".gitignore ignores operator patterns file" \
@@ -125,6 +129,42 @@ TIP=$(git rev-parse HEAD)
 printf '%s %s refs/heads/main %s\n' "$BASE" "$TIP" "$BASE" | bash scripts/publish-check.sh --pre-push origin >/dev/null 2>&1 \
   && ok "pre-push range scan passes when range is clean" || bad "pre-push range scan passes when range is clean"
 git reset -q --hard "$BASE"
+
+# 5b. unresolved-merge guard: conflict markers in the tree are caught
+cat > conflict.md <<'EOF'
+start
+<<<<<<< HEAD
+ours
+=======
+theirs
+>>>>>>> branch
+end
+EOF
+git add conflict.md && git commit -qm markers
+bash scripts/publish-check.sh >/dev/null 2>&1 && bad "conflict markers caught (tree)" || ok "conflict markers caught (tree)"
+# pre-push range mode catches a marker commit too (the ship path)
+ZERO=0000000000000000000000000000000000000000
+MTIP=$(git rev-parse HEAD)
+printf '%s %s refs/heads/main %s\n' "$ZERO" "$MTIP" "$ZERO" | bash scripts/publish-check.sh --pre-push origin >/dev/null 2>&1 \
+  && bad "conflict markers caught (pre-push range)" || ok "conflict markers caught (pre-push range)"
+git reset -q --hard HEAD~1
+# mid-line marker text (test files grepping for '<<<<<<<') must NOT trip the guard
+echo "grep -q '<<<<<<<' \"\$file\" && echo conflicted" > marker-grep.sh
+git add marker-grep.sh && git commit -qm midline
+bash scripts/publish-check.sh >/dev/null 2>&1 && ok "mid-line marker text passes (no false positive)" || bad "mid-line marker text passes (no false positive)"
+git reset -q --hard HEAD~1
+
+# 5c. unresolved-merge guard: unmerged index state is caught, resolved state passes
+git checkout -qb side
+echo side > conflict.txt && git add conflict.txt && git commit -qm side
+git checkout -q main 2>/dev/null || git checkout -q master
+echo main > conflict.txt && git add conflict.txt && git commit -qm main
+git merge side >/dev/null 2>&1   # leaves unmerged index entries
+u=$(git ls-files -u | head -n 1)
+[ -n "$u" ] || bad "sandbox merge actually conflicted (test setup)"
+bash scripts/publish-check.sh >/dev/null 2>&1 && bad "unmerged index state caught" || ok "unmerged index state caught"
+echo resolved > conflict.txt && git add conflict.txt && git commit -qm merged
+bash scripts/publish-check.sh >/dev/null 2>&1 && ok "resolved merge passes publish-check" || bad "resolved merge passes publish-check"
 
 # 6. check-drift.sh: non-hub tree skips cleanly
 bash scripts/check-drift.sh --hub "$TMP/repo" >/dev/null 2>&1 && ok "check-drift skips non-hub tree (exit 0)" || bad "check-drift skips non-hub tree (exit 0)"
