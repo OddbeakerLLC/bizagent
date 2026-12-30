@@ -1345,6 +1345,7 @@ function agentTurnProcesses(hub) {
       const resolved = path.resolve(turnFile);
       if (resolved !== turnsDir && !resolved.startsWith(turnsPrefix)) continue;
     }
+    // basename-only extraction; no resolve needed (regexes match the base name)
     const slug = turnFileSlug(turnFile);
     if (!slug) continue;
     if (!bySlug[slug]) bySlug[slug] = entry;
