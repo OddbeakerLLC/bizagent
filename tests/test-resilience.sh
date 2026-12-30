@@ -275,7 +275,7 @@ fs.rmSync(lockDir, { recursive: true, force: true });
 // means a live bizagent-agent CLI process (PID-derived lights) — the fake hung
 // turn below carries the real `-f <turnfile>` CLI shape, not just a live pid.
 const { spawn, spawnSync } = require("child_process");
-const hungTurnFile = path.join(hub, "turns", `agent-ba-${Date.now()}-feed01.md`);
+const hungTurnFile = path.join(hub, ".bizagent", "prompts", "turns", `agent-ba-${Date.now()}-feed01.md`);
 const hung = spawn(process.execPath, ["-e", "setTimeout(()=>{},60000)", "src/index.js", "-f", hungTurnFile], { detached: true, stdio: "ignore" });
 // /proc cmdline visibility can lag the spawn by a few ms — wait for it, then
 // wait out the ~1s /proc-scan cache so the sweep reads a fresh snapshot.

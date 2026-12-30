@@ -1297,24 +1297,35 @@ function turnFileSlug(file) {
 /**
  * One /proc pass over live bizagent-agent CLI processes, keyed by slug
  * (node <hub>/agent-runtime/src/index.js -f …/turns/<turn file> …).
- * Cached ~1s: the tick loop, board pushes and API handlers ask several slugs
- * per tick, and a full /proc scan per query would be wasteful.
+ * Hub-scoped: only processes whose `-f` turn file lives under THIS hub's
+ * `.bizagent/prompts/turns/` count — another hub's turns on the same host
+ * (or this very dispatch scanning itself) must not look like a live turn
+ * here (2026-12-30: host-global scan made the queued-retry drain test see
+ * the dispatch running it as a live hub turn).
+ * Cached ~1s per hub: the tick loop, board pushes and API handlers ask
+ * several slugs per tick, and a full /proc scan per query would be wasteful.
  * Returns { slug: pid } (first pid wins; a slug runs at most one turn).
  */
-let turnProcCache = { at: 0, bySlug: null };
+let turnProcCache = { at: 0, hub: '', bySlug: null };
 const TURN_PROC_CACHE_MS = 1000;
 
-function agentTurnProcesses() {
+function agentTurnProcesses(hub) {
   const now = Date.now();
-  if (turnProcCache.bySlug && now - turnProcCache.at < TURN_PROC_CACHE_MS) {
+  const hubRoot = hub ? path.resolve(String(hub)) : '';
+  if (turnProcCache.bySlug && turnProcCache.hub === hubRoot
+    && now - turnProcCache.at < TURN_PROC_CACHE_MS) {
     return turnProcCache.bySlug;
   }
   const bySlug = Object.create(null);
+  // Turn files live at <hub>/.bizagent/prompts/turns/<turn file>; a process
+  // only belongs to this hub when its turn file resolves under that dir.
+  const turnsDir = hubRoot ? path.join(hubRoot, '.bizagent', 'prompts', 'turns') : '';
+  const turnsPrefix = turnsDir ? turnsDir + path.sep : '';
   let entries;
   try {
     entries = fs.readdirSync('/proc');
   } catch (_err) {
-    turnProcCache = { at: now, bySlug };
+    turnProcCache = { at: now, hub: hubRoot, bySlug };
     return bySlug;
   }
   for (const entry of entries) {
@@ -1329,11 +1340,16 @@ function agentTurnProcesses() {
     const args = cmd.split('\0');
     const fAt = args.indexOf('-f');
     if (fAt === -1 || fAt + 1 >= args.length) continue;
-    const slug = turnFileSlug(args[fAt + 1]);
+    const turnFile = args[fAt + 1];
+    if (turnsPrefix) {
+      const resolved = path.resolve(turnFile);
+      if (resolved !== turnsDir && !resolved.startsWith(turnsPrefix)) continue;
+    }
+    const slug = turnFileSlug(turnFile);
     if (!slug) continue;
     if (!bySlug[slug]) bySlug[slug] = entry;
   }
-  turnProcCache = { at: now, bySlug };
+  turnProcCache = { at: now, hub: hubRoot, bySlug };
   return bySlug;
 }
 
@@ -1342,7 +1358,7 @@ function agentTurnProcesses() {
  * Purely process-derived — no lock/pid file, no agent cooperation.
  */
 function findAgentCliPid(hub, slug) {
-  return agentTurnProcesses()[slug] || '';
+  return agentTurnProcesses(hub)[slug] || '';
 }
 
 function lockDir(hub, slug) {

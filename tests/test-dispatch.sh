@@ -179,9 +179,12 @@ fs.writeFileSync(path.join(hub, 'registry.json'), JSON.stringify({
 }));
 
 const lock = path.join(hub, 'agents', 'alpha', '.lock');
+fs.mkdirSync(path.join(hub, '.bizagent', 'prompts', 'turns'), { recursive: true });
 const fail = (code, msg) => { console.error(msg); process.exit(code); };
-// Real turn-file shape: agent-<slug>-<epoch-ms>-<hex>.md (the `-f` argument).
-const turnFile = (slug, id) => path.join(tmp, 'turns', `agent-${slug}-${id}-feed01.md`);
+// Real turn-file shape: agent-<slug>-<epoch-ms>-<hex>.md (the `-f` argument),
+// under this hub's .bizagent/prompts/turns/ — the /proc scan is hub-scoped to
+// that dir (2026-12-30), so fake CLI turn files must live at the real path.
+const turnFile = (slug, id) => path.join(hub, '.bizagent', 'prompts', 'turns', `agent-${slug}-${id}-feed01.md`);
 const fakeCliArgs = (slug, id) => [
   '-e', 'setTimeout(()=>{},60000)', 'src/index.js', '-f', turnFile(slug, id),
 ];

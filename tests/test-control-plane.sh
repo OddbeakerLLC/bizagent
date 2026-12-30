@@ -610,9 +610,12 @@ const { findAgentCliPid, isAgentActive } = require(path.join(root, 'control-plan
 // Unique-per-run slugs so neither a concurrent real hub turn on this host nor
 // a leaked child from a previous run can flake the /proc scan; the pair keeps
 // the prefix collision ('zzfixa<N>' is a prefix of 'zzfixa<N>-b').
+// The /proc scan is hub-scoped to <hub>/.bizagent/prompts/turns (2026-12-30),
+// so the fake turn files live under a dedicated per-run fake hub root.
 const run = process.pid;
+const lightsHub = `/tmp/ba-lights-${run}`;
 const markerArgs = (slug, id) => [
-  'src/index.js', '-f', `/tmp/turns/agent-${slug}-${id}-feed01.md`,
+  'src/index.js', '-f', `${lightsHub}/.bizagent/prompts/turns/agent-${slug}-${id}-feed01.md`,
 ];
 // Spawn the COLLIDING slug first: /proc scans return the lowest pid first, so
 // a loose-substring match would deterministically return childB for slug
@@ -637,22 +640,22 @@ function finish(err) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // The scan caches ~1s; poll past the first cache window.
   for (;;) {
-    const a = findAgentCliPid('/tmp', `zzfixa${run}`);
-    const b = findAgentCliPid('/tmp', `zzfixa${run}-b`);
+    const a = findAgentCliPid(lightsHub, `zzfixa${run}`);
+    const b = findAgentCliPid(lightsHub, `zzfixa${run}-b`);
     if (a === String(childA.pid) && b === String(childB.pid)) break;
     if (Date.now() > deadline || childA.exitCode !== null || childB.exitCode !== null) {
       finish(new Error(`own turns not found: zzfixa${run}=${a} want ${childA.pid}; zzfixa${run}-b=${b} want ${childB.pid}`));
     }
     await sleep(100);
   }
-  if (!isAgentActive('/tmp', `zzfixa${run}`)) finish(new Error('isAgentActive false while the CLI process is alive'));
+  if (!isAgentActive(lightsHub, `zzfixa${run}`)) finish(new Error('isAgentActive false while the CLI process is alive'));
   // Abnormal ending: SIGKILL both children — the lights must go off (the
   // scan cache expires within ~1s) with no lock cleanup of any kind.
   childA.kill('SIGKILL');
   childB.kill('SIGKILL');
   const offDeadline = Date.now() + 5000;
   for (;;) {
-    if (!findAgentCliPid('/tmp', `zzfixa${run}`) && !findAgentCliPid('/tmp', `zzfixa${run}-b`)) break;
+    if (!findAgentCliPid(lightsHub, `zzfixa${run}`) && !findAgentCliPid(lightsHub, `zzfixa${run}-b`)) break;
     if (Date.now() > offDeadline) finish(new Error('light stayed on after process death (SIGKILL)'));
     await sleep(100);
   }
@@ -1944,10 +1947,17 @@ if (soClean) {
   process.exit(2);
 }
 
-// --- runtime prompt bans free-form outbox / mandates write path ---
+// --- runtime prompt bans free-form outbox / mandates send path ---
+// 2026-12-30: write-message.sh was retired from agent-facing prompts
+// (0c28688) — the mandate is now the native send_message tool, and the
+// retired script must NOT be instructed anymore.
 const runtimePrompt = deriveHubRuntimePrompt(hub);
-if (!/write-message\.sh/.test(runtimePrompt)) {
-  console.error('runtime prompt missing write-message mandate');
+if (!/send_message/.test(runtimePrompt)) {
+  console.error('runtime prompt missing send_message mandate');
+  process.exit(25);
+}
+if (/write-message\.sh/.test(runtimePrompt)) {
+  console.error('runtime prompt still instructs the retired write-message.sh script');
   process.exit(25);
 }
 if (!/Stdout is debug only/i.test(runtimePrompt) && !/stdout is \*\*not\*\*/i.test(runtimePrompt) && !/Stdout is \*\*debug only\*\*/i.test(runtimePrompt)) {
@@ -2071,8 +2081,12 @@ if (fs.existsSync(turnsDir)) {
       console.error('turn prompt missing reserved body path');
       process.exit(29);
     }
-    if (!/write-message\.sh/.test(turnText)) {
-      console.error('turn prompt missing write-message');
+    if (!/send_message/.test(turnText)) {
+      console.error('turn prompt missing send_message mandate');
+      process.exit(30);
+    }
+    if (/write-message\.sh/.test(turnText)) {
+      console.error('turn prompt still instructs the retired write-message.sh script');
       process.exit(30);
     }
   }
