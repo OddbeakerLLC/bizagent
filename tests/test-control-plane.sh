@@ -3744,235 +3744,19 @@ NODE
     fail "tts-normalize spoken-form rules / pre-filter checks failed"
   fi
 
-  # tts-summarizer sidecar (hub dispatch 2026-11-28, retired from the reply
-  # path 2026-11-30): the /api/tts/summarize proxy route + lib remain for the
-  # standalone sidecar, but the console speak path must NOT call it — summary
-  # bubbles are hub-written (```tts fence / TLDR / inline lead) and go through
-  # the AI spoken-form normalizer (/api/tts/normalize) instead.
-  grep -q '/api/tts/summarize' "$ROOT/control-plane/server.js" \
-    || fail "server missing /api/tts/summarize route"
-  [ -f "$ROOT/control-plane/lib/tts-summarize.js" ] \
-    || fail "missing control-plane/lib/tts-summarize.js"
-  grep -q 'ttsSummarizeForSpeech' "$ROOT/control-plane/server.js" \
-    || fail "server route not wired to ttsSummarizeForSpeech"
-  grep -q 'BIZAGENT_TTS_SUMMARIZER_URL' "$ROOT/control-plane/lib/tts-summarize.js" \
-    || fail "tts-summarize lib ignores BIZAGENT_TTS_SUMMARIZER_URL"
-  grep -q 'BIZAGENT_TTS_SUMMARIZER_TIMEOUT_MS' "$ROOT/control-plane/lib/tts-summarize.js" \
-    || fail "tts-summarize lib ignores BIZAGENT_TTS_SUMMARIZER_TIMEOUT_MS"
-  grep -q 'AbortSignal.timeout' "$ROOT/control-plane/lib/tts-summarize.js" \
-    || fail "tts-summarize lib has no hard timeout (speak path could hang)"
-  if grep -q '/api/tts/summarize' "$ROOT/control-plane/public/app.js" \
-    || grep -q 'fetchHubTtsSummary' "$ROOT/control-plane/public/app.js"; then
-    fail "client speak path still references the summarizer sidecar"
-  fi
+  # TTS spoken-form normalization (2026-11-30): the client summary path calls
+  # /api/tts/normalize and the normalize lib keeps its BIZAGENT_TTS_DEBUG switch.
+  # The tts-summarizer sidecar was removed entirely (operator order 2026-12-30):
+  # no control-plane file may reference it anymore.
   grep -q '/api/tts/normalize' "$ROOT/control-plane/public/app.js" \
     || fail "client summary path never calls /api/tts/normalize"
   grep -q 'normalizeSummarySpeech' "$ROOT/control-plane/public/app.js" \
     || fail "client summary path missing normalizeSummarySpeech"
-  if ! node - "$ROOT" <<'NODE'
-const root = process.argv[2];
-const http = require('http');
-const lib = require(`${root}/control-plane/lib/tts-summarize`);
-const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-
-// Defaults: sidecar URL + 35 s speak-path timeout (configurable via env).
-delete process.env.BIZAGENT_TTS_SUMMARIZER_URL;
-delete process.env.BIZAGENT_TTS_SUMMARIZER_TIMEOUT_MS;
-if (lib.summarizerUrl() !== 'http://127.0.0.1:9203') throw new Error(`bad default URL: ${lib.summarizerUrl()}`);
-if (lib.summarizerTimeoutMs() !== 35000) throw new Error(`bad default timeout: ${lib.summarizerTimeoutMs()}`);
-
-function startMock(handler) {
-  return new Promise((resolve) => {
-    const server = http.createServer(handler);
-    server.listen(0, '127.0.0.1', () => resolve(server));
-  });
-}
-
-(async () => {
-  // 200 → passthrough: the sidecar's validated two-sentence summary is used.
-  let server = await startMock((req, res) => {
-    let body = '';
-    req.on('data', (c) => { body += c; });
-    req.on('end', () => {
-      const parsed = JSON.parse(body || '{}');
-      if (!parsed.text) { res.writeHead(400); res.end('{}'); return; }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ summary: 'Sidecar sentence one. Sidecar sentence two.', backend: 'mock', attempts: 1 }));
-    });
-  });
-  process.env.BIZAGENT_TTS_SUMMARIZER_URL = `http://127.0.0.1:${server.address().port}`;
-  let r = await lib.ttsSummarizeForSpeech('Full reply body.');
-  if (r.summary !== 'Sidecar sentence one. Sidecar sentence two.') throw new Error(`200 passthrough failed: ${JSON.stringify(r)}`);
-  server.close();
-
-  // 503 → fallback signal (sidecar validation failed after retry).
-  server = await startMock((req, res) => {
-    res.writeHead(503, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ summary: null, error: 'garbage output', attempts: 2 }));
-  });
-  process.env.BIZAGENT_TTS_SUMMARIZER_URL = `http://127.0.0.1:${server.address().port}`;
-  r = await lib.ttsSummarizeForSpeech('Full reply body.');
-  if (r.summary !== null) throw new Error(`503 must fall back, got ${JSON.stringify(r)}`);
-  server.close();
-
-  // Hanging sidecar → AbortSignal.timeout fires at ~35 s (default). The speak
-  // path must fall back well under the sidecar's own ~60 s worst case.
-  server = await startMock(() => { /* never respond */ });
-  process.env.BIZAGENT_TTS_SUMMARIZER_URL = `http://127.0.0.1:${server.address().port}`;
-  delete process.env.BIZAGENT_TTS_SUMMARIZER_TIMEOUT_MS;
-  const t0 = Date.now();
-  r = await lib.ttsSummarizeForSpeech('Full reply body.');
-  const elapsed = Date.now() - t0;
-  if (r.summary !== null) throw new Error(`hanging sidecar must fall back, got ${JSON.stringify(r)}`);
-  if (elapsed >= 60000) throw new Error(`hanging sidecar fallback too slow: ${elapsed}ms`);
-  if (elapsed < 30000) throw new Error(`fallback fired before the 35 s default timeout: ${elapsed}ms`);
-  server.close();
-
-  // Connection refused → fallback signal, never a throw.
-  process.env.BIZAGENT_TTS_SUMMARIZER_URL = 'http://127.0.0.1:1';
-  r = await lib.ttsSummarizeForSpeech('Full reply body.');
-  if (r.summary !== null) throw new Error(`unreachable sidecar must fall back, got ${JSON.stringify(r)}`);
-
-  // Empty text → fallback signal without a network call.
-  r = await lib.ttsSummarizeForSpeech('   ');
-  if (r.summary !== null) throw new Error('empty text must fall back');
-
-  console.log('ok');
-  delete process.env.BIZAGENT_TTS_SUMMARIZER_URL;
-  process.exit(0);
-})().catch((err) => { console.error(err); process.exit(176); });
-NODE
-  then
-    fail "tts-summarize lib checks failed"
-  fi
-
-  # TTS summarizer observability (hub dispatch 2026-11-28): detection and
-  # successful invocations log info lines; any failure logs a warn line that
-  # is visible WITHOUT debug mode; BIZAGENT_TTS_DEBUG=1 adds extra detail
-  # (timeout, sizes) and can be turned back off. No secrets are logged.
-  grep -q 'BIZAGENT_TTS_DEBUG' "$ROOT/control-plane/lib/tts-summarize.js" \
-    || fail "tts-summarize lib has no BIZAGENT_TTS_DEBUG debug switch"
   grep -q 'BIZAGENT_TTS_DEBUG' "$ROOT/control-plane/lib/tts-normalize.js" \
     || fail "tts-normalize lib has no BIZAGENT_TTS_DEBUG debug switch"
-  grep -q 'tts_summarizer_failed' "$ROOT/control-plane/server.js" \
-    || fail "server route does not warn-log summarizer failures"
-  if ! node - "$ROOT" <<'NODE'
-const root = process.argv[2];
-const http = require('http');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const lib = require(`${root}/control-plane/lib/tts-summarize`);
-
-delete process.env.BIZAGENT_TTS_DEBUG;
-const hub = fs.mkdtempSync(path.join(os.tmpdir(), 'tts-log-hub-'));
-const logPath = () => {
-  try { return fs.readFileSync(path.join(hub, 'logs', 'structured.log'), 'utf8'); }
-  catch (_err) { return ''; }
-};
-const events = () => logPath().split('\n').filter(Boolean).map((l) => JSON.parse(l));
-const count = (name) => events().filter((e) => e.event === name).length;
-
-function startMock(handler) {
-  return new Promise((resolve) => {
-    const server = http.createServer(handler);
-    server.listen(0, '127.0.0.1', () => resolve(server));
-  });
-}
-
-(async () => {
-  // Success (debug off): one detect line + one used line, backend recorded,
-  // no debug-only detail.
-  let server = await startMock((req, res) => {
-    let body = '';
-    req.on('data', (c) => { body += c; });
-    req.on('end', () => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ summary: 'Sentence one. Sentence two.' }));
-    });
-  });
-  process.env.BIZAGENT_TTS_SUMMARIZER_URL = `http://127.0.0.1:${server.address().port}`;
-  let r = await lib.ttsSummarizeForSpeech('Full reply body.', { hub });
-  if (r.summary !== 'Sentence one. Sentence two.') throw new Error(`200 passthrough failed: ${JSON.stringify(r)}`);
-  server.close();
-  let detect = events().filter((e) => e.event === 'tts_summarizer_detect');
-  let used = events().filter((e) => e.event === 'tts_summarizer_used');
-  if (detect.length !== 1 || used.length !== 1) throw new Error(`expected 1 detect + 1 used, got ${detect.length}/${used.length}`);
-  if (detect[0].backend !== process.env.BIZAGENT_TTS_SUMMARIZER_URL) throw new Error('detect line missing backend URL');
-  if (used[0].status !== 'ok' || used[0].chars_out !== 'Sentence one. Sentence two.'.length) throw new Error('used line missing success detail');
-  if ('timeout_ms' in detect[0]) throw new Error('debug detail leaked with the switch off');
-  if (count('tts_summarizer_failed') !== 0) throw new Error('spurious failure line on success');
-
-  // 503 → warn failure line, visible without debug mode.
-  server = await startMock((req, res) => {
-    res.writeHead(503, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ summary: null }));
-  });
-  process.env.BIZAGENT_TTS_SUMMARIZER_URL = `http://127.0.0.1:${server.address().port}`;
-  r = await lib.ttsSummarizeForSpeech('Full reply body.', { hub });
-  if (r.summary !== null) throw new Error('503 must fall back');
-  server.close();
-  let failed = events().filter((e) => e.event === 'tts_summarizer_failed');
-  if (failed.length !== 1) throw new Error(`expected 1 failure line after 503, got ${failed.length}`);
-  if (failed[0].status !== 'warn') throw new Error('failure line must be warn-level');
-  if (!/HTTP 503/.test(failed[0].reason || '')) throw new Error('failure line missing reason');
-  if (failed[0].fallback !== 'inline_summary') throw new Error('failure line missing fallback behavior');
-
-  // Connection refused → warn failure line too.
-  process.env.BIZAGENT_TTS_SUMMARIZER_URL = 'http://127.0.0.1:1';
-  r = await lib.ttsSummarizeForSpeech('Full reply body.', { hub });
-  if (r.summary !== null) throw new Error('unreachable must fall back');
-  failed = events().filter((e) => e.event === 'tts_summarizer_failed');
-  if (failed.length !== 2 || !/unreachable/.test(failed[1].reason || '')) {
-    throw new Error(`expected unreachable failure line, got ${JSON.stringify(failed.map((f) => f.reason))}`);
-  }
-
-  // Debug ON: detect gains timeout detail; empty text logs a debug skip.
-  process.env.BIZAGENT_TTS_DEBUG = '1';
-  server = await startMock((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ summary: 'Sentence one. Sentence two.' }));
-  });
-  process.env.BIZAGENT_TTS_SUMMARIZER_URL = `http://127.0.0.1:${server.address().port}`;
-  r = await lib.ttsSummarizeForSpeech('Full reply body.', { hub });
-  if (r.summary === null) throw new Error('debug-on 200 must still pass through');
-  server.close();
-  detect = events().filter((e) => e.event === 'tts_summarizer_detect');
-  const debugDetect = detect[detect.length - 1];
-  if (typeof debugDetect.timeout_ms !== 'number') {
-    throw new Error('debug switch on did not add timeout detail to detect line');
-  }
-  if (detect.slice(0, -1).some((e) => 'timeout_ms' in e)) {
-    throw new Error('debug detail leaked with the switch off');
-  }
-  r = await lib.ttsSummarizeForSpeech('   ', { hub });
-  if (r.summary !== null) throw new Error('empty text must fall back');
-  if (count('tts_summarizer_debug') !== 1) throw new Error('debug switch on did not log the empty-text skip');
-
-  // Debug OFF again: no further debug events.
-  delete process.env.BIZAGENT_TTS_DEBUG;
-  await lib.ttsSummarizeForSpeech('   ', { hub });
-  if (count('tts_summarizer_debug') !== 1) throw new Error('debug switch off still logged debug events');
-
-  // No hub supplied → no logging, no throw (lib stays usable bare).
-  server = await startMock((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ summary: 'Sentence one. Sentence two.' }));
-  });
-  process.env.BIZAGENT_TTS_SUMMARIZER_URL = `http://127.0.0.1:${server.address().port}`;
-  r = await lib.ttsSummarizeForSpeech('Full reply body.');
-  if (r.summary === null) throw new Error('bare call must still work');
-  server.close();
-  if (count('tts_summarizer_used') !== 2) throw new Error('bare call must not log');
-
-  delete process.env.BIZAGENT_TTS_SUMMARIZER_URL;
-  delete process.env.BIZAGENT_TTS_DEBUG;
-  console.log('ok');
-  process.exit(0);
-})().catch((err) => { console.error(err); process.exit(177); });
-NODE
-  then
-    fail "tts-summarizer logging checks failed"
+  if grep -rqiE 'tts.summarizer|tts_summarize' "$ROOT/control-plane/server.js" \
+    "$ROOT/control-plane/public/app.js" "$ROOT/control-plane/lib/" "$ROOT/scripts/"; then
+    fail "tts-summarizer sidecar references remain in the repo"
   fi
 
   # BeakerNet model-catalog proxy (hub dispatch 2026-11-30): the console
@@ -4174,9 +3958,9 @@ NODE
 
   # Client speak path (hub dispatch 2026-11-30): summary bubbles are
   # hub-written — ```tts fence / labeled TLDR / inline two-sentence lead — and
-  # the summarizer sidecar route is never called; summary text is normalized
-  # through /api/tts/normalize (pre-filtered: plain prose skips the LLM) with
-  # the raw summary spoken unchanged on any normalize failure.
+  # summary text is normalized through /api/tts/normalize (pre-filtered: plain
+  # prose skips the LLM) with the raw summary spoken unchanged on any
+  # normalize failure.
   if ! node - "$ROOT" <<'NODE'
 const root = process.argv[2];
 const fs = require('fs');
@@ -4214,14 +3998,10 @@ vm.runInContext(src, sandbox);
 // play generation mid-test and cancel the speak under test. Neutralize it.
 sandbox.setAuthenticated = noop;
 
-const state = { normalizeStatus: 200, normalizeBody: { normalized: '' }, normalizeCalls: 0, normalizeLastText: '', summarizeCalls: 0, spoken: [] };
+const state = { normalizeStatus: 200, normalizeBody: { normalized: '' }, normalizeCalls: 0, normalizeLastText: '', spoken: [] };
 sandbox.probeTtsServer = async () => {};
 sandbox.speakViaServerTts = async (spoken) => { state.spoken.push(spoken); return true; };
 sandbox.fetch = async (url, opts) => {
-  if (url === '/api/tts/summarize') {
-    state.summarizeCalls += 1;
-    throw new Error('sidecar route must not be called');
-  }
   if (url === '/api/tts/normalize') {
     state.normalizeCalls += 1;
     state.normalizeLastText = JSON.parse((opts && opts.body) || '{}').text;
@@ -4245,42 +4025,38 @@ const numeric = 'The archive is 1.75 GB total. It restores into a new hub root a
 (async () => {
   sandbox.setTtsEnabled(true);
 
-  // Fence present: hub-written text normalized, then spoken; zero sidecar calls.
+  // Fence present: hub-written text normalized, then spoken.
   state.normalizeStatus = 200;
   state.normalizeBody = { normalized: 'Fenced summary covers one point seven five gigabytes total.' };
-  state.normalizeCalls = 0; state.summarizeCalls = 0; state.spoken = [];
+  state.normalizeCalls = 0; state.spoken = [];
   if (sandbox.__speak(fenced) !== true) throw new Error('fenced speak not started');
   await tick();
-  if (state.summarizeCalls !== 0) throw new Error('fenced reply must not call the sidecar route');
   if (state.normalizeCalls !== 1) throw new Error(`fenced reply must normalize once, got ${state.normalizeCalls}`);
   if (!/1\.75 GB/.test(state.normalizeLastText || '')) throw new Error(`fence body not normalized: ${state.normalizeLastText}`);
   const fencedSpoken = sandbox.pronounceForSpeech(state.normalizeBody.normalized);
   if (state.spoken[0] !== fencedSpoken) throw new Error(`normalized fence not spoken:\n got: ${state.spoken[0]}\nwant: ${fencedSpoken}`);
 
-  // Labeled TLDR present: primary, normalized, zero sidecar calls.
-  state.normalizeCalls = 0; state.summarizeCalls = 0; state.spoken = [];
+  // Labeled TLDR present: primary, normalized.
+  state.normalizeCalls = 0; state.spoken = [];
   sandbox.__speak(tldr);
   await tick();
-  if (state.summarizeCalls !== 0) throw new Error('TLDR reply must not call the sidecar route');
   if (state.normalizeCalls !== 1) throw new Error(`TLDR reply must normalize once, got ${state.normalizeCalls}`);
   if (!/Labeled summary covers/.test(state.normalizeLastText || '')) throw new Error(`TLDR not normalized: ${state.normalizeLastText}`);
 
   // Fence-less, plain prose: inline two-sentence summary; the pre-filter skips
-  // the normalizer (zero LLM calls) — the pre-sidecar behavior byte-for-byte.
-  state.normalizeCalls = 0; state.summarizeCalls = 0; state.spoken = [];
+  // the normalizer (zero LLM calls) — spoken byte-for-byte as written.
+  state.normalizeCalls = 0; state.spoken = [];
   sandbox.__speak(plain);
   await tick();
-  if (state.summarizeCalls !== 0) throw new Error('fence-less reply must not call the sidecar route');
   if (state.normalizeCalls !== 0) throw new Error('plain-prose summary must skip the normalizer');
   const inline = sandbox.pronounceForSpeech(sandbox.buildSpokenSummary(plain));
   if (!inline || state.spoken[0] !== inline) throw new Error(`inline summary differs:\n got: ${state.spoken[0]}\nwant: ${inline}`);
 
   // Fence-less with numeric tokens: the inline summary goes through the normalizer.
   state.normalizeBody = { normalized: 'The archive is one point seven five gigabytes total. It restores into a new hub root.' };
-  state.normalizeCalls = 0; state.summarizeCalls = 0; state.spoken = [];
+  state.normalizeCalls = 0; state.spoken = [];
   sandbox.__speak(numeric);
   await tick();
-  if (state.summarizeCalls !== 0) throw new Error('numeric reply must not call the sidecar route');
   if (state.normalizeCalls !== 1) throw new Error(`numeric summary must normalize once, got ${state.normalizeCalls}`);
   const numericSpoken = sandbox.pronounceForSpeech(state.normalizeBody.normalized);
   if (state.spoken[0] !== numericSpoken) throw new Error(`normalized summary not spoken:\n got: ${state.spoken[0]}\nwant: ${numericSpoken}`);
@@ -4294,20 +4070,19 @@ const numeric = 'The archive is 1.75 GB total. It restores into a new hub root a
   const rawNumeric = sandbox.pronounceForSpeech(sandbox.buildSpokenSummary(numeric));
   if (!rawNumeric || state.spoken[0] !== rawNumeric) throw new Error(`503 fallback differs from raw summary:\n got: ${state.spoken[0]}\nwant: ${rawNumeric}`);
 
-  // Normalizer network failure: same raw fallback; sidecar never called.
+  // Normalizer network failure: same raw fallback.
   state.normalizeStatus = 'throw';
   state.spoken = [];
   sandbox.__speak(numeric);
   await tick();
   if (state.spoken[0] !== rawNumeric) throw new Error(`network-failure fallback differs from raw summary: ${state.spoken[0]}`);
-  if (state.summarizeCalls !== 0) throw new Error('sidecar route must never be called');
 
   console.log('ok');
   process.exit(0);
 })().catch((err) => { console.error(err); process.exit(177); });
 NODE
   then
-    fail "tts-summarizer client speak-path checks failed"
+    fail "tts client speak-path checks failed"
   fi
 
   # Regression (hub dispatch 2026-11-19): speak-only slash/colon pronunciation —

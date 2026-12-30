@@ -2553,10 +2553,9 @@ function speakTtsText(text, opts) {
   if (opts && opts.raw) {
     spokenText = String(text || '').trim();
   } else if (opts && opts.summary) {
-    // Hub-written summary bubbles only (hub dispatch 2026-11-30 retired the
-    // tts-summarizer sidecar from this path): agent-authored ```tts fence /
-    // labeled TLDR stay primary; fence-less replies use the inline
-    // two-sentence lead summary — no sidecar round-trip anywhere.
+    // Hub-written summary bubbles only (2026-11-30): agent-authored ```tts
+    // fence / labeled TLDR stay primary; fence-less replies use the inline
+    // two-sentence lead summary.
     let summaryText = null;
     try {
       summaryText = extractTtsSummaryTag(text) || extractLabeledTldr(text);
@@ -2705,8 +2704,7 @@ function speakHubReply(text) {
  * pre-filter: text with no digits and no symbol-prone tokens skips the LLM
  * entirely (zero added latency for plain prose). Any failure returns the
  * un-normalized text — normalization can never block or degrade the speak
- * path. (The tts-summarizer sidecar is no longer called from this path; its
- * sidecar proxy route remains for the standalone sidecar.)
+ * path. Normalization can never block or degrade the speak path.
  */
 const TTS_NORMALIZE_TOKEN_RE = /[\d\/&%@#+=<>|\\*~^$[\]{}]/;
 

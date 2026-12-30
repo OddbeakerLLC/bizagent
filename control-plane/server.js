@@ -172,7 +172,6 @@ const {
 const { sttHealth, sttTranscribe } = require("./lib/stt-proxy");
 const sttDictionary = require("./lib/stt-dictionary");
 const { ttsNormalizeSpeechText } = require("./lib/tts-normalize");
-const { ttsSummarizeForSpeech, summarizerUrl } = require("./lib/tts-summarize");
 const { agentMailStatus, routeOutboxes, writeOutboxMessage } = require("./lib/mail");
 const enterpriseClient = require("./lib/enterprise-server-client");
 const { getProfile, setProfile } = require("./lib/profile");
@@ -1643,34 +1642,6 @@ async function handleApi(config, req, res) {
       return send(res, 502, {
         error: err.message || "TTS normalization unavailable",
         available: false,
-      });
-    }
-  }
-
-  // POST /api/tts/summarize — two-sentence spoken summary via the local
-  // tts-summarizer sidecar (hub dispatch 2026-11-28, default 127.0.0.1:9203).
-  // ttsSummarizeForSpeech never throws: any non-200/timeout/network condition
-  // comes back as { summary: null } so a caller falls back to its inline
-  // summary — the speak path is never blocked or degraded by the sidecar.
-  // Retired from the console reply path (hub dispatch 2026-11-30): summary
-  // bubbles are hub-written again and the route remains only as the generic
-  // sidecar proxy (the sidecar itself is untouched).
-  if (url.pathname === "/api/tts/summarize" && req.method === "POST") {
-    try {
-      const body = await parseBody(req);
-      const result = await ttsSummarizeForSpeech(body.text, { hub: config.hub });
-      return send(res, 200, result);
-    } catch (err) {
-      logEvent(config.hub, {
-        event: "tts_summarizer_failed",
-        status: "warn",
-        backend: summarizerUrl(),
-        reason: err.message || "TTS summarizer unavailable",
-        fallback: "inline_summary",
-      });
-      return send(res, 502, {
-        error: err.message || "TTS summarizer unavailable",
-        summary: null,
       });
     }
   }

@@ -243,41 +243,17 @@ Soft failure leaves dictation disabled.
 Upgrade: `scripts/upgrade.sh` offers STT when `:9202` is unhealthy
 (`--with-stt` / `--no-stt`). Manual: `scripts/install-oddbeaker-stt.sh --hub "$PWD"`.
 
-**Optional — spoken summaries (tts-summarizer sidecar).** The installer runs
-`scripts/install-tts-summarizer.sh` after cloning: installs the shared sidecar
-on **127.0.0.1:9203** (loopback-only; the control plane proxies
-`/api/tts/summarize` to it) when the host allows. **Retired from the console
-speak path (2026-11-30):** summary bubbles are hub-written again — a ` ```tts `
-fence, a labeled TLDR block, or the first two complete lead sentences — and
-that text is normalized through `/api/tts/normalize` (AI spoken form, same as
-Library Listen) before synthesis — a plausibility guard rejects runaway or
+**Spoken summaries.** Summary bubbles are hub-written: a ` ```tts ` fence, a
+labeled TLDR block, or the first two complete lead sentences. That text is
+normalized through `/api/tts/normalize` (AI spoken form, same as Library
+Listen) before synthesis — a plausibility guard rejects runaway or
 markdown-growing rewrites and falls back to the raw summary (2026-12-27
-hallucination fix); the sidecar is no longer called from the
-reply path. The sidecar itself remains a standalone product, the proxy route
-stays available, and the installer/upgrade wiring is unchanged. The sidecar
-runs in **hub credential mode** — it reuses the hub's own API key from
-`.bizagent/env` (no separate key to configure) with the remote target derived
-from the hub's provider config.
+hallucination fix).
 
-| Install env | Purpose |
-|-------------|---------|
-| `BIZAGENT_TTS_SUMMARIZER_SOURCE` | Local checkout or git URL for tts-summarizer |
-| `BIZAGENT_TTS_SUMMARIZER_URL` | Service base URL (default `http://127.0.0.1:9203`; existing value never overwritten) |
-| `BIZAGENT_SKIP_TTS_SUMMARIZER=1` | Skip the sidecar install entirely |
-| `BIZAGENT_NONINTERACTIVE=1` | No prompts |
-
-Logging: every sidecar invocation logs `tts_summarizer_detect` (info) and
-`tts_summarizer_used` (info, with the backend URL and timing) to
-`logs/structured.log`; any failure (unreachable, HTTP error, bad body, empty
-summary) logs `tts_summarizer_failed` at warn level — visible without any
-debug switch. Set `BIZAGENT_TTS_DEBUG=1` for additional detail (timeouts,
+Logging: set `BIZAGENT_TTS_DEBUG=1` for additional TTS log detail (timeouts,
 sizes, normalize cache hits/timing). The browser console has its own TTS
 debug flag (`localStorage['bizagent.tts.debug'] = '1'`) for chunking and
 sentence-splitting detail. No secrets or API keys are logged.
-
-Upgrade: `scripts/upgrade.sh` offers the sidecar when `:9203` is unhealthy
-(`--with-tts-summarizer` / `--no-tts-summarizer`). Manual:
-`scripts/install-tts-summarizer.sh --hub "$PWD"`.
 
 **Step 3.** Open the URL shown in your terminal (or `http://localhost:8787`
 if it doesn't appear). Create a login, then chat with PTL to finish onboarding
