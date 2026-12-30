@@ -703,7 +703,7 @@ bizagent/
 │   ├── form-answer.sh         claim a DGen form response (prints + deletes)
 │   ├── prune-archives.sh      archive retention (15-day default, registry-driven)
 │   ├── viewlog.sh             tail -F control-plane / hub / cron / structured logs
-│   ├── write-message.sh       canonical outbox helper (conversation stamping)
+│   ├── write-message.sh       legacy outbox writer (CP-internal; agents send via send_message)
 │   ├── defer.sh               one-shot deferred wake mail (poll-after)
 │   ├── nightly.sh             route + prune + optional auto-upgrade + housekeeping
 │   ├── weekly-refresh.sh      Knowledge Stack weekly refresh (mechanical orchestration)

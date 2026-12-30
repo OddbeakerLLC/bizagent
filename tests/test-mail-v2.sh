@@ -381,9 +381,11 @@ const check = (hub, expectOutbox, label) => {
   fs.mkdirSync(path.join(hub, 'agents', 'alpha'), { recursive: true });
   ensureDispatchPrompt(hub, 'alpha', JSON.parse(fs.readFileSync(path.join(hub, 'registry.json'), 'utf8')));
   const disp = fs.readFileSync(path.join(hub, 'agents', 'alpha', '.dispatch.md'), 'utf8');
-  const m = disp.match(/write replies to (\S+) \(prefer/);
-  const tplOutbox = m ? m[1] : '(missing)';
-  if (tplOutbox !== path.relative(hub, expectOutbox)) throw new Error(label + ': dispatch template outbox = ' + tplOutbox);
+  // 2026-12-30: agents send with the send_message tool — the router owns the
+  // outbox (hub-wide under v2, per-agent under legacy); the prompt must not
+  // point agents at an outbox path or at the retired mail scripts.
+  if (!disp.includes('send_message')) throw new Error(label + ': dispatch prompt missing send_message');
+  if (/bx\.sh|write-message\.sh/.test(disp)) throw new Error(label + ': dispatch prompt still instructs a retired mail script');
 };
 check(V2, path.join(V2, 'outbox'), 'v2');
 check(LEG, path.join(LEG, 'agents', 'alpha', 'outbox'), 'legacy');

@@ -30,7 +30,7 @@ Hub -> Hub: Analyze Request
 alt Direct Answer (Hub can handle)
     Hub -> CP: Write to RESERVED_REPLY_BODY
 else Delegation Required
-    Hub -> PAMail: write-message.sh --to <slug>
+    Hub -> PAMail: send_message --to <slug>
     Hub -> CP: Signal delegation / Wait
     
     CP -> PA: Wake up Product Agent\n(Runtime Prompt + Inbox)
@@ -38,7 +38,7 @@ else Delegation Required
     
     PA -> PAMail: Read Request
     PA -> Project: Perform Work\n(Read/Write Files, Execute Shell)
-    PA -> HubMail: write-message.sh --to hub
+    PA -> HubMail: send_message --to hub
     
     PA -> CP: Terminate / Idle
     deactivate PA

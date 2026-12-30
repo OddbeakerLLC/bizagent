@@ -121,15 +121,27 @@ out="$(env PATH="$FAKEBIN" bash "$TMP/scripts/bx.sh" inbox alpha 2>/dev/null || 
 [ "$out" = "(no pending mail)" ] || fail "no-node fallback should accept existing agent dir"
 env PATH="$FAKEBIN" bash "$TMP/scripts/bx.sh" inbox nosuch 2>/dev/null && fail "no-node fallback should reject unknown slug" || [ $? -eq 2 ] || fail "no-node unknown slug exit code"
 
-# prompt wiring: templates + AGENT.md + hub runtime prompt instruct bx.sh use
-# (2026-12-06: hard rule — soft "prefer" wording regressed; assert the NEVER/ALWAYS phrasing)
-grep -q 'scripts/bx.sh' "$ROOT/templates/agent.md.template" || fail "agent.md.template missing bx.sh rule"
-grep -q 'scripts/bx.sh' "$ROOT/templates/dispatch.md.template" || fail "dispatch.md.template missing bx.sh rule"
-grep -q 'scripts/bx.sh' "$ROOT/AGENT.md" || fail "AGENT.md missing bx.sh rule"
-grep -q 'scripts/bx.sh' "$ROOT/control-plane/lib/hub-memory.js" || fail "deriveHubRuntimePrompt missing bx.sh rule"
+# prompt wiring: templates + AGENT.md + hub runtime prompt use the NATIVE mail
+# tools (2026-12-30: bx.sh / write-message.sh retired from the agent surface —
+# the scripts remain as infrastructure, but no prompt may instruct agents to
+# call them). Hard rule kept: NEVER hand-build paths / ALWAYS use the tool.
+grep -q 'scripts/bx.sh' "$ROOT/templates/agent.md.template" && fail "agent.md.template still instructs bx.sh"
+grep -q 'scripts/bx.sh' "$ROOT/templates/dispatch.md.template" && fail "dispatch.md.template still instructs bx.sh"
+grep -q 'scripts/bx.sh' "$ROOT/templates/dispatch.small-model.md.template" && fail "dispatch.small-model.md.template still instructs bx.sh"
+grep -q 'scripts/bx.sh' "$ROOT/AGENT.md" && fail "AGENT.md still instructs bx.sh"
+grep -q 'scripts/bx.sh' "$ROOT/control-plane/lib/hub-memory.js" && fail "deriveHubRuntimePrompt still instructs bx.sh"
+for f in "$ROOT/templates/dispatch.md.template" "$ROOT/templates/dispatch.small-model.md.template"; do
+  grep -q 'write-message.sh' "$f" && fail "$f still instructs write-message.sh"
+  grep -q 'send_message' "$f" || fail "$f missing send_message rule"
+done
+grep -q 'inbox_read' "$ROOT/templates/agent.md.template" || fail "agent.md.template missing inbox_read rule"
+grep -q 'send_message' "$ROOT/templates/agent.md.template" || fail "agent.md.template missing send_message rule"
+grep -q 'directory_path' "$ROOT/AGENT.md" || fail "AGENT.md missing directory_path rule"
+grep -q 'send_message' "$ROOT/control-plane/lib/hub-memory.js" || fail "deriveHubRuntimePrompt missing send_message rule"
+grep -q 'directory_path' "$ROOT/control-plane/lib/hub-memory.js" || fail "deriveHubRuntimePrompt missing directory_path rule"
 for f in "$ROOT/templates/agent.md.template" "$ROOT/templates/dispatch.md.template" "$ROOT/AGENT.md" "$ROOT/control-plane/lib/hub-memory.js"; do
-  grep -q 'NEVER hand-build' "$f" || fail "$f missing hard NEVER-hand-build bx.sh rule"
-  grep -q 'ALWAYS' "$f" || fail "$f missing hard ALWAYS-use-bx.sh rule"
+  grep -q 'NEVER hand-build' "$f" || fail "$f missing hard NEVER-hand-build path rule"
+  grep -q 'ALWAYS' "$f" || fail "$f missing hard ALWAYS-use-the-tool rule"
 done
 
 echo "ok: bx"

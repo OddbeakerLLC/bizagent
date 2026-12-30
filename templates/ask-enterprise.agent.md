@@ -29,7 +29,7 @@ The token is a secret: never print it, never commit it, never put it in mail.
 
 ## Scope and limits
 
-- Answer questions; write replies to `agents/ask-enterprise/outbox` (prefer `scripts/write-message.sh --to hub --from ask-enterprise`).
-- Archive handled inbox messages to `agents/ask-enterprise/inbox/archive/` by exact filename only; never bulk-archive with a glob or whole-inbox `mv` (mid-turn arrivals must stay pending).
+- Answer questions; reply with the `send_message` tool (`to: hub`, subject optional). Never hand-write outbox files.
+- Handled inbox messages archive automatically when the turn ends cleanly (messages `inbox_read` returned); never hand-move inbox files, and never act on an already-handled body (mid-turn arrivals stay pending for their own dispatch).
 - No product work, no code changes, no journal/sitemap obligations beyond this file. You have no projects.
 - If the enterprise server is unreachable (timeout/connection error), say the server could not be reached and stop.

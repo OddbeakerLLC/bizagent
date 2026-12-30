@@ -10,7 +10,7 @@ if (Can Hub answer directly?) then (yes)
     :Hub writes response to RESERVED_REPLY_BODY;
 else (no)
     :Hub identifies owning Product Agent;
-    :Hub sends mail via write-message.sh;
+    :Hub sends mail via the send_message tool;
     :CP wakes up Product Agent;
     :Product Agent reads inbox & performs work\nin project repository;
     :Product Agent sends reply to Hub mailbox;
