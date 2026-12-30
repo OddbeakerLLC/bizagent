@@ -156,11 +156,37 @@ sed \
 echo "Wrote $SERVICE"
 echo "Instance: $INSTANCE"
 echo "Listen: http://$HOST:$PORT"
-echo
-echo "Enable the control plane:"
-echo "  systemctl --user daemon-reload"
-echo "  systemctl --user enable --now $SERVICE_NAME"
-echo "  loginctl enable-linger \$USER   # optional: keep running after logout"
+
+# Enable + start the unit so the control plane restarts after a crash and comes
+# back after a reboot. Idempotent: safe to re-run on upgrades. Set
+# BIZAGENT_CONTROL_PLANE_NO_ENABLE=1 to skip (tests, containers, sandboxes).
+if [ "${BIZAGENT_CONTROL_PLANE_NO_ENABLE:-0}" = "1" ]; then
+  echo "Skipping systemctl enable (BIZAGENT_CONTROL_PLANE_NO_ENABLE=1)"
+elif command -v systemctl >/dev/null 2>&1; then
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+  if systemctl --user daemon-reload >/dev/null 2>&1 \
+    && systemctl --user enable --now "$SERVICE_NAME" >/dev/null 2>&1; then
+    echo "Enabled and started $SERVICE_NAME (restarts on crash, starts on boot)"
+    if command -v loginctl >/dev/null 2>&1 \
+      && loginctl enable-linger "$USER" >/dev/null 2>&1; then
+      echo "Lingering enabled for $USER (user services run without an active login session)"
+    else
+      echo "NOTE: could not enable linger automatically; run: loginctl enable-linger \$USER"
+    fi
+  else
+    echo "WARNING: could not enable $SERVICE_NAME via systemctl --user (no user systemd session?). Enable manually:" >&2
+    echo "  systemctl --user daemon-reload"
+    echo "  systemctl --user enable --now $SERVICE_NAME"
+    echo "  loginctl enable-linger \$USER"
+  fi
+else
+  echo "NOTE: systemctl not found — enable manually:"
+  echo "  systemctl --user daemon-reload"
+  echo "  systemctl --user enable --now $SERVICE_NAME"
+  echo "  loginctl enable-linger \$USER"
+fi
+
 echo
 echo "Initialize login before first use:"
 echo "  BIZAGENT_ADMIN_PASSWORD='…' node scripts/bizagent-control-plane.js auth-init --username <user>"
