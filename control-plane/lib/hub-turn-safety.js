@@ -628,6 +628,67 @@ function hardFailMessage(turn, opts = {}) {
 }
 
 /**
+ * CP-guaranteed archive of a hub turn's inlined pending mail (2026-12-30
+ * hub-inbox-drain regression). The turn prompt lists the exact pending inbox
+ * files it inlined (`turn.pendingInboxFiles`, read from the prompt's
+ * `<!-- bizagent:pending-inbox … -->` marker by the launchers). Once THIS
+ * turn's reply is delivered, those files are handled — archive them here so
+ * the inbox drains even when the model never runs its (best-effort) archive
+ * step. Without this, unarchived mail re-dispatches the hub forever and the
+ * PTL light never goes dark.
+ *
+ * Safety properties:
+ *  - exact basename list captured at prompt-build time — mail that arrived
+ *    mid-turn is never swept (the 2026-12-24 archived-unanswered race class);
+ *  - only files still sitting in the hub inbox are moved (idempotent —
+ *    shell EXIT + tick drain may both fire);
+ *  - best-effort: an archive failure must never break reply delivery.
+ * Returns the number of messages archived.
+ */
+function archiveTurnPendingInboxMail(hub, turn) {
+  const files = Array.isArray(turn && turn.pendingInboxFiles)
+    ? turn.pendingInboxFiles : [];
+  if (!files.length) return 0;
+  const inboxDir = path.join(hub, 'inbox');
+  const archiveDir = path.join(inboxDir, 'archive');
+  let moved = 0;
+  for (const raw of files) {
+    const base = path.basename(String(raw || ''));
+    // Basename .md only — never resolve anything outside the hub inbox.
+    if (!/^[^/\\]+\.md$/.test(base)) continue;
+    const src = path.join(inboxDir, base);
+    if (!fs.existsSync(src)) continue; // already archived / routed elsewhere
+    try {
+      fs.mkdirSync(archiveDir, { recursive: true });
+      let dest = path.join(archiveDir, base);
+      if (fs.existsSync(dest)) {
+        // Same collision-bump rule as the runtime mail tools.
+        const stem = base.slice(0, -3);
+        let bump = 2;
+        while (fs.existsSync(path.join(archiveDir, `${stem}-${bump}.md`))) bump += 1;
+        dest = path.join(archiveDir, `${stem}-${bump}.md`);
+      }
+      fs.renameSync(src, dest);
+      moved += 1;
+    } catch (err) {
+      logEvent(hub, {
+        event: 'hub_turn_mail_archive_error',
+        file: base,
+        error: err && err.message,
+      });
+    }
+  }
+  if (moved) {
+    logEvent(hub, {
+      event: 'hub_turn_mail_archived',
+      count: moved,
+      conversation_id: (turn && turn.conversationId) || '',
+    });
+  }
+  return moved;
+}
+
+/**
  * After hub CLI exit (or tick drain): ensure the operator sees a reply or a hard failure.
  * Idempotent — safe if real outbox mail already routed.
  *
@@ -660,6 +721,8 @@ function ensureHubUserReply(hub, turn) {
     // forever with no hub message to replace the ack.
     supersedeLaunchAcks(hub, conversationId);
     clearHubTurnRetry(hub, conversationId);
+    // Reply delivered this turn → its inlined pending mail is handled.
+    archiveTurnPendingInboxMail(hub, turn);
     // Relay (here or prior EXIT hook) may have just written the hub message — push.
     notifyConversationMutated(hub, conversationId);
     return { action: 'ok-existing', conversationId, mutated: true };
@@ -682,6 +745,7 @@ function ensureHubUserReply(hub, turn) {
         conversation_id: conversationId,
         chars: reservedBody.length,
       });
+      archiveTurnPendingInboxMail(hub, turn);
       return { action: 'ok-existing', conversationId, mutated: true, skippedDuplicate: true };
     }
     const result = finalizeViaOutbox(
@@ -695,6 +759,7 @@ function ensureHubUserReply(hub, turn) {
     clearReservedReplyBody(hub, conversationId);
     // finalizeViaOutbox → appendMessage(role hub) already strips launch-acks.
     clearHubTurnRetry(hub, conversationId);
+    if (result.action === 'reserved-body') archiveTurnPendingInboxMail(hub, turn);
     return result;
   }
   // Idempotent: shell EXIT + Node exit + tick drain may all fire.
@@ -714,14 +779,23 @@ function ensureHubUserReply(hub, turn) {
       clearReservedReplyBody(hub, conversationId);
       supersedeLaunchAcks(hub, conversationId);
       clearHubTurnRetry(hub, conversationId);
+      archiveTurnPendingInboxMail(hub, turn);
       notifyConversationMutated(hub, conversationId);
       return { action: 'ok-existing', conversationId, mutated: true };
     }
   }
 
   // ALWAYS-WARM: No blob promotion fallback. If reserved body is empty, that's a failure.
-  if (hubReplySince(hub, conversationId, turn.startedAt)
-    || hubFailureSince(hub, conversationId, turn.startedAt)) {
+  if (hubReplySince(hub, conversationId, turn.startedAt)) {
+    clearPendingHubTurn(hub, turn);
+    clearReservedReplyBody(hub, conversationId);
+    supersedeLaunchAcks(hub, conversationId);
+    clearHubTurnRetry(hub, conversationId);
+    archiveTurnPendingInboxMail(hub, turn);
+    notifyConversationMutated(hub, conversationId);
+    return { action: 'ok-existing', conversationId, mutated: true };
+  }
+  if (hubFailureSince(hub, conversationId, turn.startedAt)) {
     clearPendingHubTurn(hub, turn);
     clearReservedReplyBody(hub, conversationId);
     supersedeLaunchAcks(hub, conversationId);
@@ -899,6 +973,7 @@ function onHubCliExit(hub, turn) {
 module.exports = {
   DEFAULT_MAX_BLOB_CHARS,
   MAX_SILENT_RETRIES,
+  archiveTurnPendingInboxMail,
   clearHubTurnRetry,
   clearPendingHubTurn,
   clearReservedReplyBody,

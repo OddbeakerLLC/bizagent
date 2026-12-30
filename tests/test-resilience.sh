@@ -300,6 +300,13 @@ assert.ok(liveStop && liveStop.killed, "watchdog stops a live hung turn");
 assert.equal(liveStop.requeued, true, "watchdog requeues the hung turn's mail");
 let hungState = "gone";
 try { hungState = fs.readFileSync(`/proc/${hung.pid}/stat`, "utf8").split(" ")[2] || ""; } catch (_err) { /* gone */ }
+// SIGKILL is asynchronous: the process can still read state R for a few ms
+// after the sweep returns. Settle before asserting (up to ~2s), else this
+// assertion flakes on load (observed 2026-12-30).
+for (let i = 0; i < 40 && hungState !== "gone" && hungState !== "Z"; i++) {
+  spawnSync("sleep", ["0.05"]);
+  try { hungState = fs.readFileSync(`/proc/${hung.pid}/stat`, "utf8").split(" ")[2] || ""; } catch (_err) { hungState = "gone"; break; }
+}
 assert.ok(hungState === "gone" || hungState === "Z", `hung turn process was killed (state ${hungState})`);
 assert.ok(!fs.existsSync(lockDir), "watchdog dropped the stopped turn's lock");
 

@@ -174,6 +174,25 @@ grep -q "hub-turn-safety" "$ROOT/control-plane/lib/dispatcher.js" \
   || fail "dispatcher does not wire hub-turn safety net"
 grep -q "drainHubTurnSafety" "$ROOT/control-plane/server.js" \
   || fail "server tick does not drain hub-turn safety net"
+# CP-guaranteed hub inbox drain (2026-12-30): the turn prompt stamps the exact
+# inlined pending files, launchers thread them through the exit object, and the
+# safety net archives them on reply delivery — the model-executed mv is only a
+# backstop, so a silent archive failure can no longer pin the PTL light on.
+grep -q "bizagent:pending-inbox" "$ROOT/control-plane/lib/hub-memory.js" \
+  || fail "hub turn prompt does not stamp the pending-inbox marker"
+grep -q "readHubTurnPendingFiles" "$ROOT/control-plane/lib/dispatcher.js" \
+  || fail "cold hub launch does not read the pending-inbox marker"
+grep -q "readHubTurnPendingFiles" "$ROOT/scripts/hub-daemon.js" \
+  || fail "warm hub daemon does not read the pending-inbox marker"
+grep -q "pendingInboxFiles" "$ROOT/control-plane/lib/dispatcher.js" \
+  || fail "cold hub launch does not pass pendingInboxFiles to the exit hook"
+grep -q "pendingInboxFiles" "$ROOT/scripts/hub-daemon.js" \
+  || fail "warm hub daemon does not pass pendingInboxFiles to the exit hook"
+grep -q "archiveTurnPendingInboxMail" "$ROOT/control-plane/lib/hub-turn-safety.js" \
+  || fail "hub safety net does not archive the turn's inlined pending mail"
+if grep -q 'e\.g\. `mv inbox/' "$ROOT/control-plane/lib/hub-memory.js"; then
+  fail "hub turn prompt still instructs a hand mv archive (CP owns the archive now)"
+fi
 # Local overlay module boot hook (private installs; see docs/NEVER-PUBLIC.md):
 # server.js starts modules listed in .bizagent/overlay-modules.json at boot,
 # failures logged as overlay_module_error and never fatal.
@@ -1860,6 +1879,7 @@ const {
   supersedeLaunchAcks,
 } = require(`${root}/control-plane/lib/conversations`);
 const {
+  clearHubTurnRetry,
   conversationIdsFromSafetyResults,
   drainPendingHubTurns,
   ensureHubUserReply,
@@ -1875,7 +1895,7 @@ const {
   turnErrorSnippet,
 } = require(`${root}/control-plane/lib/hub-turn-safety`);
 const { getHubConversationId, launchHub, launchHubCold, dispatchPendingAgents } = require(`${root}/control-plane/lib/dispatcher`);
-const { buildHubTurnPrompt, deriveHubRuntimePrompt, recoverPendingConversationIds, pickPendingConversationId } = require(`${root}/control-plane/lib/hub-memory`);
+const { buildHubTurnPrompt, deriveHubRuntimePrompt, recoverPendingConversationIds, pickPendingConversationId, readHubTurnPendingFiles } = require(`${root}/control-plane/lib/hub-memory`);
 const { routeOutboxes, writeOutboxMessage } = require(`${root}/control-plane/lib/mail`);
 
 fs.mkdirSync(path.join(hub, 'outbox'), { recursive: true });
@@ -2655,6 +2675,117 @@ if (!fs.existsSync(expectedPath)) {
   process.exit(41);
 }
 
+// --- CP-guaranteed hub inbox drain (2026-12-30 regression) -------------------
+// The retired bx.sh archive was replaced by a model-executed `mv` in the turn
+// prompt. That mv is best-effort (cwd-, CLI- and model-dependent); when it
+// silently fails, agent→hub mail stays pending forever, the dispatcher
+// re-dispatches the hub every retry window and the PTL light never goes dark.
+// Fix: buildHubTurnPrompt stamps the exact inlined pending files into the turn
+// prompt (`<!-- bizagent:pending-inbox … -->`), launchers pass them through the
+// turn record/exit object, and ensureHubUserReply archives exactly that set
+// once the reply is delivered. The model no longer archives hub inbox mail.
+const drainConv = createConversation(hub, 'Drain');
+const drainMail = path.join(hub, 'inbox', '2026-12-30-alpha-build-done.md');
+fs.writeFileSync(drainMail, `---
+from: alpha
+to: hub
+date: 2026-12-30
+subject: build done
+conversation_id: ${drainConv.id}
+---
+
+shipped it
+`);
+const drainTurn = buildHubTurnPrompt(hub, { conversationId: drainConv.id });
+const drainPending = readHubTurnPendingFiles(hub, drainTurn);
+if (drainPending.length !== 1 || drainPending[0] !== '2026-12-30-alpha-build-done.md') {
+  console.error('turn prompt marker must list the exact inlined pending files', drainPending);
+  process.exit(42);
+}
+if (!fs.readFileSync(drainTurn, 'utf8').includes('bizagent:pending-inbox')) {
+  console.error('turn prompt missing the pending-inbox marker');
+  process.exit(43);
+}
+const drainReserved = prepareReservedReplyBody(hub, drainConv.id);
+fs.writeFileSync(drainReserved, '```tts\nAlpha shipped it. All green.\n```\nDone.\n');
+const drainStartedAt = new Date(Date.now() - 60000).toISOString();
+const drainResult = ensureHubUserReply(hub, {
+  conversationId: drainConv.id,
+  logByteOffset: 0,
+  stderrByteOffset: 0,
+  startedAt: drainStartedAt,
+  agentLog: path.join(hub, 'logs', 'dispatch-hub.log'),
+  agentStderr: path.join(hub, 'logs', 'dispatch-hub.stderr'),
+  replyBodyFile: drainReserved,
+  pendingInboxFiles: drainPending,
+  exitCode: 0,
+});
+if (drainResult.action !== 'reserved-body') {
+  console.error('expected reserved-body delivery, got', drainResult);
+  process.exit(44);
+}
+if (fs.existsSync(drainMail)) {
+  console.error('CP must archive the turn\'s inlined pending mail on reply delivery');
+  process.exit(45);
+}
+if (!fs.existsSync(path.join(hub, 'inbox', 'archive', '2026-12-30-alpha-build-done.md'))) {
+  console.error('archived mail must land in inbox/archive/');
+  process.exit(46);
+}
+// Idempotent: a second exit drain (tick) must not move anything else.
+const drainAgain = ensureHubUserReply(hub, {
+  conversationId: drainConv.id,
+  logByteOffset: 0,
+  stderrByteOffset: 0,
+  startedAt: drainStartedAt,
+  agentLog: path.join(hub, 'logs', 'dispatch-hub.log'),
+  agentStderr: path.join(hub, 'logs', 'dispatch-hub.stderr'),
+  replyBodyFile: drainReserved,
+  pendingInboxFiles: drainPending,
+  exitCode: 0,
+});
+if (!String(drainAgain.action || '').startsWith('ok')) {
+  console.error('second drain should be an idempotent ok, got', drainAgain);
+  process.exit(47);
+}
+// Failure path: no reply delivered → mail stays pending (at-least-once).
+const failConv = createConversation(hub, 'DrainFail');
+const failMail = path.join(hub, 'inbox', '2026-12-30-alpha-needs-reply.md');
+fs.writeFileSync(failMail, `---
+from: alpha
+to: hub
+date: 2026-12-30
+subject: needs reply
+conversation_id: ${failConv.id}
+---
+
+answer me
+`);
+const failTurn = buildHubTurnPrompt(hub, { conversationId: failConv.id });
+const failPending = readHubTurnPendingFiles(hub, failTurn);
+if (failPending.length !== 1 || failPending[0] !== '2026-12-30-alpha-needs-reply.md') {
+  console.error('failure-case marker must list the inlined mail', failPending);
+  process.exit(48);
+}
+const failReserved = prepareReservedReplyBody(hub, failConv.id);
+fs.writeFileSync(failReserved, ''); // model never wrote a reply
+ensureHubUserReply(hub, {
+  conversationId: failConv.id,
+  logByteOffset: 0,
+  stderrByteOffset: 0,
+  startedAt: new Date(Date.now() - 60000).toISOString(),
+  agentLog: path.join(hub, 'logs', 'dispatch-hub.log'),
+  agentStderr: path.join(hub, 'logs', 'dispatch-hub.stderr'),
+  replyBodyFile: failReserved,
+  pendingInboxFiles: failPending,
+  exitCode: 0,
+});
+if (!fs.existsSync(failMail)) {
+  console.error('failed turn must leave its pending mail for the retry');
+  process.exit(49);
+}
+clearHubTurnRetry(hub, failConv.id);
+
 // --- turn prompt always inlines the latest conversation turns (2026-12-15 amnesia bug) ---
 // The session file runs ~10-30 KB with Recent Turns at the END; the old head
 // clip of the raw file inlined only Rolling Summary bullets and cut off the
@@ -2864,9 +2995,11 @@ if (!batchTurnBText.includes('2026-09-17-home-control-batch-b.md')
   console.error('per-conversation batching not symmetric', batchTurnBText.slice(0, 600));
   process.exit(57);
 }
-// The archive instruction must be scoped: only listed files, only after the reply.
-if (!batchTurnAText.includes('Never archive any other inbox file')) {
-  console.error('turn prompt archive step is not scoped to the listed pending mail');
+// The archive step must be CP-owned: the control plane archives the listed
+// pending mail on reply delivery; the model never hand-archives (a hand mv can
+// swallow mid-turn arrivals, a failed one pins the PTL light on forever).
+if (!batchTurnAText.includes('The control plane archives the pending inbox files')) {
+  console.error('turn prompt archive step is not CP-owned (hand-archive instruction regression)');
   process.exit(58);
 }
 for (const name of fs.readdirSync(path.join(hub, 'inbox'))) {

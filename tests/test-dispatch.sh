@@ -976,9 +976,15 @@ for (const [needle, why] of [
 }
 // The upstream hub turn prompt carries the same discipline (static check —
 // building a full hub turn prompt needs a conversations/session sandbox).
+// 2026-12-30: the hub archive is CP-owned (ensureHubUserReply archives the
+// turn's inlined pending mail on reply delivery) — the prompt must say so and
+// must not send the model hand-archiving inbox files.
 const hubMemorySrc = fs.readFileSync(path.join(root, 'control-plane/lib/hub-memory.js'), 'utf8');
-if (!hubMemorySrc.includes('Never bulk-archive with a glob or a whole-inbox `mv`')) {
-  fail(5, 'hub turn prompt builder missing no-bulk-archive guidance');
+if (!hubMemorySrc.includes('The control plane archives the pending inbox files')) {
+  fail(5, 'hub turn prompt builder missing the CP-archive instruction');
+}
+if (hubMemorySrc.includes('e.g. `mv inbox/')) {
+  fail(5, 'hub turn prompt builder still instructs a hand mv archive');
 }
 if (!hubMemorySrc.includes('by its exact filename')) {
   fail(6, 'hub turn prompt builder missing by-filename guidance');

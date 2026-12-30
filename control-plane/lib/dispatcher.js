@@ -12,6 +12,7 @@ const {
   ensureHubRuntimePrompt,
   compactHubSession,
   pickPendingConversationId,
+  readHubTurnPendingFiles,
 } = require('./hub-memory');
 const { pendingMail, quarantineInboxMail, writeOutboxMessage } = require('./mail');
 const { mailSubjectFrom, parseMailBody, parseMailFilename, mailV2Enabled } = require('./mail-format');
@@ -2351,8 +2352,12 @@ function launchHubCold(config, ctx) {
 
   // Build turn prompt first (creates reserved body file when conversation_id present).
   let promptFile;
+  let hubTurnPendingFiles = [];
   try {
     promptFile = buildHubTurnPrompt(hub, { conversationId });
+    // Exact pending inbox files the prompt inlined — the exit hook archives
+    // them once the reply is delivered (CP-guaranteed inbox drain).
+    hubTurnPendingFiles = readHubTurnPendingFiles(hub, promptFile);
   } catch (err) {
     try { fs.rmSync(lock, { recursive: true, force: true }); } catch (_e) { /* ignore */ }
     logEvent(hub, {
@@ -2376,6 +2381,7 @@ function launchHubCold(config, ctx) {
       agentLog,
       agentStderr,
       replyBodyFile,
+      pendingInboxFiles: hubTurnPendingFiles,
     });
   }
 
@@ -2406,6 +2412,7 @@ function launchHubCold(config, ctx) {
           agentLog,
           agentStderr,
           replyBodyFile,
+          pendingInboxFiles: hubTurnPendingFiles,
           exitCode: 1,
         });
       } catch (_e) { /* ignore */ }
@@ -2546,6 +2553,7 @@ function launchHubCold(config, ctx) {
             agentLog,
             agentStderr,
             replyBodyFile,
+            pendingInboxFiles: hubTurnPendingFiles,
             exitCode: code,
           });
           action = (result && result.action) || '';

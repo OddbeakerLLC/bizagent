@@ -49,6 +49,7 @@ const {
   ensureHubRuntimeCwd,
   ensureHubRuntimePrompt,
   mailMeta,
+  readHubTurnPendingFiles,
 } = require(path.join(libRoot, 'hub-memory'));
 const { logEvent } = require(path.join(libRoot, 'log'));
 const ollamaFallback = require(path.join(libRoot, 'ollama-fallback'));
@@ -156,8 +157,12 @@ function runTurn(requestedConversationId) {
     }
 
     let promptFile;
+    let hubTurnPendingFiles = [];
     try {
       promptFile = buildHubTurnPrompt(HUB);
+      // Exact pending inbox files the prompt inlined — the exit hook archives
+      // them once the reply is delivered (CP-guaranteed inbox drain).
+      hubTurnPendingFiles = readHubTurnPendingFiles(HUB, promptFile);
     } catch (err) {
       logEvent(HUB, { event: 'hub_daemon_turn_error', status: 'error', message: err.message });
       resolve({
@@ -183,6 +188,7 @@ function runTurn(requestedConversationId) {
         agentLog,
         agentStderr,
         replyBodyFile,
+        pendingInboxFiles: hubTurnPendingFiles,
       });
     }
 
@@ -294,6 +300,7 @@ function runTurn(requestedConversationId) {
               agentLog,
               agentStderr,
               replyBodyFile,
+              pendingInboxFiles: hubTurnPendingFiles,
               exitCode,
             });
             action = (result && result.action) || 'ok';

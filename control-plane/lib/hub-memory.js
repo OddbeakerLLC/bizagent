@@ -179,7 +179,7 @@ function deriveHubRuntimePrompt(hub) {
     '## This-turn order (outbox-first)',
     '',
     '1. **Answer first** via the reserved body file. Success = reserved body non-empty.',
-    '2. **Then housekeep:** archive only handled mail — never unread or mid-turn arrivals. Agent→hub: one summary per mail id; already summarized → just archive.',
+    '2. **Then housekeep:** the CP archives the turn\'s pending mail on reply delivery — never hand-archive (mid-turn arrivals stay pending). Agent→hub: one summary per mail id.',
     '3. Session memory is **CP-owned** — do not rewrite. Optional journal only after.',
     '',
     '## Message delivery (mandatory write path)',
@@ -734,8 +734,17 @@ function buildHubTurnPrompt(hub, opts) {
   // over-eager archive step would swallow it unread. Fallback to all pending
   // mail only if the filter somehow empties the set (race: mail archived
   // between choice and build).
-  let pending = pendingByCidAfterRestore.get(convId) || [];
-  if (!pending.length) pending = listPendingInboxFiles(hub);
+  const cidPending = pendingByCidAfterRestore.get(convId) || [];
+  let pending = cidPending;
+  // True when the cid filter was empty and we fell back to ALL pending mail.
+  // That set is not trustworthy for the CP-side archive (mail bound to other
+  // conversations was inlined but not answered), so no archive marker is
+  // written for such turns — mail stays pending and gets its own turn.
+  let pendingFallbackAll = false;
+  if (!pending.length) {
+    pending = listPendingInboxFiles(hub);
+    pendingFallbackAll = true;
+  }
   const mailBlocks = pending.map((file) => {
     let body = '';
     try {
@@ -808,7 +817,7 @@ function buildHubTurnPrompt(hub, opts) {
     '',
   ].filter((line) => line !== undefined).join('\n');
 
-  const content = [
+  let content = [
     '# Hub turn prompt (ephemeral)',
     '',
     'Control plane injected this file at launch. Prefer it over rediscovering context with tools.',
@@ -833,7 +842,7 @@ function buildHubTurnPrompt(hub, opts) {
     '### Order',
     '1. Read **Pending mail** and **Session excerpt** below (already inlined — avoid tool-reads unless needed).',
     '2. Deliver operator-visible text via the reserved body file (never free-form outbox; never stdout-only).',
-    '3. AFTER the reply is successfully written, archive ONLY the pending inbox files listed under **Pending mail** above (by exact filename, e.g. `mv inbox/<file>.md inbox/archive/`). Never archive any other inbox file — mail that arrived while this turn was running is not in **Pending mail** above; leave it pending so it gets its own dispatch and reply. Never bulk-archive with a glob or a whole-inbox `mv`. If the reply write failed or you are unsure, archive nothing.',
+    '3. Archive nothing by hand. The control plane archives the pending inbox files listed under **Pending mail** above automatically once your reply is delivered — never `mv` inbox files yourself (a hand archive can swallow mail that arrived mid-turn, and a failed one leaves mail pending forever with the PTL light stuck lit).',
     '4. Do not implement product work; do not edit hub machinery unless the operator explicitly asked; do not rewrite session memory.',
     '5. Setup/interview only when registry is **minimal/UNBUILT** or pending mail is first-run seed — never full §1 rebuild on a configured hub.',
     '',
@@ -850,8 +859,40 @@ function buildHubTurnPrompt(hub, opts) {
     '',
   ].join('\n');
 
+  // CP-guaranteed archive marker (2026-12-30 hub-inbox-drain regression): the
+  // exact pending files this turn inlined, machine-readable for the exit hook.
+  // ensureHubUserReply archives exactly these once the reply is delivered —
+  // the model-executed `mv` archive step is best-effort only (cwd-, CLI- and
+  // model-dependent); when it silently fails the hub inbox accumulates and
+  // the PTL light never goes dark (re-dispatch loop over never-archived mail).
+  // Not written for the fallback-all race path (untrustworthy set, see above).
+  if (!pendingFallbackAll) {
+    content += `\n<!-- bizagent:pending-inbox ${JSON.stringify(pending.map((f) => path.basename(f)))} -->\n`;
+  }
+
   fs.writeFileSync(turnFile, content);
   return turnFile;
+}
+
+/**
+ * Pending hub-inbox basenames a turn prompt inlined (the
+ * `<!-- bizagent:pending-inbox … -->` marker buildHubTurnPrompt appends).
+ * Launchers pass this list through the turn record / exit object so
+ * ensureHubUserReply can archive exactly the handled mail after a successful
+ * reply — never mid-turn arrivals, never other conversations' mail.
+ * Returns [] for absent/older prompts (no marker) — archive then no-ops.
+ */
+function readHubTurnPendingFiles(hub, turnFile) {
+  try {
+    const body = fs.readFileSync(turnFile, 'utf8');
+    const m = body.match(/<!-- bizagent:pending-inbox (\[[^\n]*\]) -->/);
+    if (!m) return [];
+    const files = JSON.parse(m[1]);
+    if (!Array.isArray(files)) return [];
+    return files.filter((f) => typeof f === 'string' && /^[^/\\]+\.md$/.test(f));
+  } catch (_err) {
+    return [];
+  }
 }
 
 function listAgentPendingInboxFiles(hub, slug) {
@@ -1030,7 +1071,7 @@ function buildAgentTurnPrompt(hub, slug) {
     `- Pending inbox files: ${pending.length}`,
     '',
     '### Order',
-    '1. Act on **Pending mail** (bodies inlined below). Archive each handled message by its exact filename (e.g. `mv agents/' + slug + '/inbox/<file>.md agents/' + slug + '/inbox/archive/`); mail read via the `inbox_read` tool archives automatically when the turn ends cleanly. Never bulk-archive — no globs (`mv inbox/*.md`), no whole-inbox `mv`: mail that arrived while this turn was running is NOT in Pending mail above; leave it pending so the dispatcher gives it its own turn and reply.',
+    '1. Act on **Pending mail** (bodies inlined below). Archive each handled message by its exact filename (e.g. `mkdir -p agents/' + slug + '/inbox/archive && mv agents/' + slug + '/inbox/<file>.md agents/' + slug + '/inbox/archive/` — your shell cwd is the hub root); mail read via the `inbox_read` tool archives automatically when the turn ends cleanly. Never bulk-archive — no globs (`mv inbox/*.md`), no whole-inbox `mv`: mail that arrived while this turn was running is NOT in Pending mail above; leave it pending so the dispatcher gives it its own turn and reply.',
     '2. Reply with the `send_message` tool (`to: hub` unless directed otherwise); never hand-write outbox files.',
     '3. Before changing project code: read that project\'s `sitemap.md` (Active Work / Known Issues) and recent `.agent/journal/` — skip deep project reads for pure status/ack subjects when mail alone answers.',
     '4. Do not create a worktree unless the dispatch asks or the checkout is unsafe.',
@@ -1167,6 +1208,7 @@ module.exports = {
   lookupArchivedConversationId,
   mailMeta,
   pickPendingConversationId,
+  readHubTurnPendingFiles,
   recoverPendingConversationIds,
   resolvePendingMailConversations,
   restoreUnansweredOperatorMail,
