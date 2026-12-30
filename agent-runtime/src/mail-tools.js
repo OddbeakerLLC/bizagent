@@ -99,13 +99,14 @@ const MAIL_TOOLS = [
     function: {
       name: 'send_message',
       description:
-        'Send a message to an agent or the hub. `to` is a slug, `body` the message. Subject optional (defaults to the first body line). Attach hub-relative image paths if needed.',
+        'Send a message to an agent, the hub, or (hub/PTL only) the operator. `to` is a slug, or "user" for the operator (hub agent only). `body` the message. Subject optional (defaults to the first body line). Attach hub-relative image paths if needed.',
       parameters: {
         type: 'object',
         properties: {
           to: {
             type: 'string',
-            description: 'Recipient slug (hub or a product slug from the registry)',
+            description:
+              'Recipient slug (hub or a product slug from the registry), or "user" for the operator (hub/PTL agent only)',
           },
           body: {
             type: 'string',
@@ -149,6 +150,19 @@ function productSlugs(registry) {
 /** Same check as scripts/bx.sh valid_slug / directory-path: product slug or "hub". */
 function isValidSlug(registry, slug) {
   return slug === 'hub' || productSlugs(registry).includes(slug);
+}
+
+/**
+ * Recipient validation for send_message. `user` (the operator) is a valid
+ * recipient ONLY for the hub agent (PTL) — the router enforces the same rule
+ * (mail.js: only `from: hub` may address the user inbox). This is the native
+ * operator-reply path: no script knowledge, conversation id threaded from the
+ * dispatch environment, delivery through the existing v2 send path (which
+ * funnels hub→user mail into the turn's reserved reply body when one exists).
+ */
+function isValidRecipient(registry, slug, to) {
+  if (to === 'user') return slug === 'hub';
+  return isValidSlug(registry, to);
 }
 
 function agentSlug(opts = {}) {
@@ -324,9 +338,12 @@ function attachmentsBlock(rels) {
 }
 
 /**
- * send_message — subject + body to one slug, written through the existing v2
- * send path (scripts/send-message.sh → writeOutboxMessage → writeMailFile),
+ * send_message — subject + body to one recipient, written through the existing
+ * v2 send path (scripts/send-message.sh → writeOutboxMessage → writeMailFile),
  * so dedupe, validation, and the conversation-id sidecar all still apply.
+ * `to: "user"` (hub/PTL only) is the NATIVE operator-reply path: the same v2
+ * send path funnels hub→user mail into the turn's reserved reply body when one
+ * exists (mail.js), so no script knowledge is needed on the agent side.
  * The 15-minute body-staleness guard is a body-FILE rule; this tool passes
  * the body inline, so it does not apply here. The conversation id (when the
  * dispatcher set one) is threaded from the environment — never a model
@@ -339,9 +356,10 @@ function sendMessage(opts = {}) {
 
   const to = String(opts.to || '').trim();
   if (!to) throw new Error("send_message requires 'to' (a recipient slug)");
-  if (!/^[A-Za-z0-9_-]+$/.test(to) || !isValidSlug(registry, to)) {
+  if (!/^[A-Za-z0-9_-]+$/.test(to) || !isValidRecipient(registry, slug, to)) {
     throw new Error(
-      `unknown recipient '${to.slice(0, 80)}' — valid: hub, ${productSlugs(registry).join(', ')}`,
+      `unknown recipient '${to.slice(0, 80)}' — valid: hub, ${productSlugs(registry).join(', ')}` +
+        (slug === 'hub' ? ', user' : ''),
     );
   }
 
@@ -463,6 +481,7 @@ module.exports = {
   resetTurnState,
   sendMessage,
   // exported for tests
+  isValidRecipient,
   isValidSlug,
   validateAttachmentPath,
 };

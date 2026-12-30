@@ -238,6 +238,38 @@ describe("send_message", () => {
       delete process.env.BIZAGENT_CONVERSATION_ID;
     }
   });
+
+  it("hub agent may send to 'user' — the native operator-reply path (no script)", () => {
+    makeHub();
+    const r = mt.sendMessage({ to: "user", subject: "Console reply", body: "Operator-visible body.", hubRoot: hub, agentSlug: "hub" });
+    assert.equal(r.ok, true);
+    const parsed = mf.parseMailFilename(`${r.id}.md`);
+    assert.equal(parsed.from, "hub");
+    assert.equal(parsed.to, "user");
+    const written = mf.readMailFile(path.join(hub, "outbox", `${r.id}.md`));
+    assert.equal(written.subject, "Console reply");
+    assert.equal(written.body, "Operator-visible body.");
+  });
+
+  it("product agents may NOT send to 'user' (router enforces the same rule)", () => {
+    makeHub();
+    assert.throws(
+      () => mt.sendMessage({ to: "user", body: "x", hubRoot: hub, agentSlug: "alpha" }),
+      /unknown recipient 'user' — valid: hub, alpha, beta/,
+    );
+  });
+
+  it("the 'user' recipient is advertised in the error only for the hub agent", () => {
+    makeHub();
+    assert.throws(
+      () => mt.sendMessage({ to: "nope", body: "x", hubRoot: hub, agentSlug: "hub" }),
+      /valid: hub, alpha, beta, user/,
+    );
+    assert.throws(
+      () => mt.sendMessage({ to: "nope", body: "x", hubRoot: hub, agentSlug: "alpha" }),
+      /valid: hub, alpha, beta$/,
+    );
+  });
 });
 
 describe("archive semantics (Option A, handled trigger)", () => {

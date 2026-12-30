@@ -5,6 +5,7 @@ const fsSync = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const { MAIL_TOOLS, isMailTool } = require('./mail-tools');
+const { REGISTRY_TOOL } = require('./registry-tool');
 
 const MAX_READ_CHARS = 120000;
 const MAX_SHELL_CHARS = 80000;
@@ -306,6 +307,10 @@ const HELPER_READONLY = [
   'read_file',
   'fetch_url',
 ];
+
+// Registry tool (operator directive 2026-12-30): one read-only registry_query
+// for every non-helper agent — replaces hand-reading registry.json.
+TOOLS.push(REGISTRY_TOOL);
 
 const HELPER_TOOLS = TOOLS.filter((t) => HELPER_READONLY.includes(t.function.name));
 
@@ -899,6 +904,11 @@ async function executeToolCall(toolCall) {
     case 'journal_search': {
       const { journalSearchTool } = require('./journal-search');
       result = await journalSearchTool(args);
+      break;
+    }
+    case 'registry_query': {
+      const { registryQuery } = require('./registry-tool');
+      result = await Promise.resolve().then(() => registryQuery(args));
       break;
     }
     case 'hire_helper': {

@@ -1097,8 +1097,14 @@ grep -q "mail_v2_flag" "$ROOT/scripts/bx.sh" \
   || fail "bx.sh path <slug> outbox must resolve the hub-wide outbox under v2"
 grep -q "mail_v2 === true" "$ROOT/agent-runtime/src/directory-path.js" \
   || fail "directory_path outbox kind must resolve the hub-wide outbox under v2"
-grep -q "{{outbox}}" "$ROOT/templates/agent.md.template" \
-  || fail "agent.md.template must use the {{outbox}} placeholder (no hardcoded per-agent outbox)"
+# Mail is native tools now (operator decision 2026-12-27; 0c28688): agent.md
+# must NOT tell agents to hand-write outbox files at all — send_message is the
+# send surface, so no {{outbox}} placeholder (and no hardcoded outbox path)
+# belongs in the template.
+! grep -q "{{outbox}}" "$ROOT/templates/agent.md.template" \
+  || fail "agent.md.template must not hand agents an outbox path (mail is send_message)"
+grep -q "send_message" "$ROOT/templates/agent.md.template" \
+  || fail "agent.md.template must teach the send_message tool as the mail surface"
 ! grep -q "agents/{{slug}}/outbox" "$ROOT/templates/dispatch.small-model.md.template" \
   || fail "small-model dispatch template must use {{outbox}} (format-aware render)"
 grep -q '"\*--\$slug--hub\.md"' "$ROOT/scripts/weekly-refresh.sh" \
