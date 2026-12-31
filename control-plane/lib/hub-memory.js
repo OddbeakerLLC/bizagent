@@ -885,7 +885,7 @@ function buildHubTurnPrompt(hub, opts) {
 function readHubTurnPendingFiles(hub, turnFile) {
   try {
     const body = fs.readFileSync(turnFile, 'utf8');
-    const m = body.match(/<!-- bizagent:pending-inbox (\[[^\n]*\]) -->/);
+    const m = body.match(/<!-- bizagent:pending-inbox ([\s\S]*?) -->/);
     if (!m) return [];
     const files = JSON.parse(m[1]);
     if (!Array.isArray(files)) return [];

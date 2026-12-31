@@ -223,6 +223,10 @@ function recordPendingHubTurn(hub, turn) {
     agentLog: turn.agentLog || path.join(hub, 'logs', 'dispatch-hub.log'),
     agentStderr: turn.agentStderr || path.join(hub, 'logs', 'dispatch-hub.stderr'),
     replyBodyFile: turn.replyBodyFile || reservedReplyBodyPath(hub, turn.conversationId),
+    // Persist the CP-captured pending-inbox list: the tick-drain crash path
+    // re-reads this record after CLI exit, and archiveTurnPendingInboxMail
+    // needs the exact file set to drain the hub inbox (2026-12-30 regression).
+    pendingInboxFiles: Array.isArray(turn.pendingInboxFiles) ? turn.pendingInboxFiles : [],
     exitCode: turn.exitCode != null ? turn.exitCode : null,
   });
   writePendingHubTurns(hub, turns);
@@ -653,7 +657,7 @@ function archiveTurnPendingInboxMail(hub, turn) {
   const archiveDir = path.join(inboxDir, 'archive');
   let moved = 0;
   for (const raw of files) {
-    const base = path.basename(String(raw || ''));
+    const base = path.basename(raw || '');
     // Basename .md only — never resolve anything outside the hub inbox.
     if (!/^[^/\\]+\.md$/.test(base)) continue;
     const src = path.join(inboxDir, base);
@@ -662,10 +666,20 @@ function archiveTurnPendingInboxMail(hub, turn) {
       fs.mkdirSync(archiveDir, { recursive: true });
       let dest = path.join(archiveDir, base);
       if (fs.existsSync(dest)) {
-        // Same collision-bump rule as the runtime mail tools.
+        // Same collision-bump rule as the runtime mail tools — bounded so a
+        // pathological archive dir can never spin this loop forever.
         const stem = base.slice(0, -3);
         let bump = 2;
-        while (fs.existsSync(path.join(archiveDir, `${stem}-${bump}.md`))) bump += 1;
+        const MAX_BUMP = 1000;
+        while (bump < MAX_BUMP && fs.existsSync(path.join(archiveDir, `${stem}-${bump}.md`))) bump += 1;
+        if (bump >= MAX_BUMP) {
+          logEvent(hub, {
+            event: 'hub_turn_mail_archive_error',
+            file: base,
+            error: `collision-bump cap (${MAX_BUMP}) exceeded; leaving mail in inbox`,
+          });
+          continue;
+        }
         dest = path.join(archiveDir, `${stem}-${bump}.md`);
       }
       fs.renameSync(src, dest);
@@ -786,6 +800,12 @@ function ensureHubUserReply(hub, turn) {
   }
 
   // ALWAYS-WARM: No blob promotion fallback. If reserved body is empty, that's a failure.
+  // Re-check hubReplySince: a reply may have landed between the earlier checks
+  // and now (routeOutboxes/readUserInboxMessages above can deliver mid-flight).
+  // archiveTurnPendingInboxMail is idempotent — files already moved by the EXIT
+  // hook are skipped via existsSync — so re-archiving here is safe, and needed:
+  // this is the last stop before the hard-fail ladder, and skipping it would
+  // leave handled mail pending forever (2026-12-30 hub-inbox-drain regression).
   if (hubReplySince(hub, conversationId, turn.startedAt)) {
     clearPendingHubTurn(hub, turn);
     clearReservedReplyBody(hub, conversationId);
