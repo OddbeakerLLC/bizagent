@@ -4363,6 +4363,134 @@ NODE
     fail "slash/colon speech pronunciation regression"
   fi
 
+  # Hub dispatch 2026-12-31: UTC/Zulu/GMT timestamps in agent-authored text
+  # convert to the operator's local timezone for both the chat display and the
+  # TTS speak path. TZ is pinned and the reference date injected so EST/EDT is
+  # deterministic; locale-sensitive expectations are computed with the same
+  # Intl calls the implementation uses.
+  if ! TZ=America/New_York node - "$ROOT" <<'NODE'
+const root = process.argv[2];
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(`${root}/control-plane/public/markdown.js`, 'utf8')
+  + '\n' + fs.readFileSync(`${root}/control-plane/public/app.js`, 'utf8');
+const noop = () => {};
+const el = () => ({
+  addEventListener: noop, textContent: '', innerHTML: '', dataset: {}, value: '',
+  style: {}, classList: { toggle: noop, add: noop, remove: noop, contains: () => false },
+  setAttribute: noop, getAttribute: () => null, appendChild: noop, removeChild: noop,
+  querySelector: () => null, querySelectorAll: () => [], title: '', disabled: false,
+  checked: false, focus: noop, click: noop,
+});
+const state = { normalizeStatus: 200, normalizeBody: { normalized: '' }, normalizeCalls: 0, normalizeLastText: '', spoken: [] };
+const sandbox = {
+  document: { getElementById: () => el(), querySelector: () => null, querySelectorAll: () => [], createElement: el, addEventListener: noop, body: el(), documentElement: el() },
+  setInterval: () => 0, setTimeout, clearInterval: noop, clearTimeout,
+  localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+  sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+  navigator: { userAgent: 'node-test' },
+  location: { hash: '', href: 'http://localhost/', pathname: '/', search: '' },
+  history: { replaceState: noop, pushState: noop },
+  speechSynthesis: undefined, SpeechSynthesisUtterance: function () {},
+  Audio: function () { this.play = () => Promise.resolve(); this.pause = noop; },
+  URL, Blob: function () {},
+  EventSource: function() { this.onmessage = null; this.onerror = null; this.close = noop; },
+  console, addEventListener: noop, removeEventListener: noop,
+};
+sandbox.window = sandbox; sandbox.self = sandbox; sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(src, sandbox);
+
+// Assigned AFTER load so they replace the app's own function declarations
+// (pre-load assignments would be overwritten by the declarations).
+sandbox.probeTtsServer = async () => {};
+sandbox.speakViaServerTts = async (spoken) => { state.spoken.push(spoken); return true; };
+sandbox.fetch = async (url, opts) => {
+  if (url === '/api/tts/normalize') {
+    state.normalizeCalls += 1;
+    state.normalizeLastText = JSON.parse((opts && opts.body) || '{}').text;
+    return { ok: true, status: 200, json: async () => state.normalizeBody };
+  }
+  throw new Error(`unexpected fetch ${url}`);
+};
+// The sandboxed startup auth probe fails asynchronously and calls
+// setAuthenticated(false) → stopTtsSpeech({hard:true}), which would bump the
+// play generation mid-test and cancel the speak under test. Neutralize it.
+sandbox.setAuthenticated = noop;
+
+// Fixed reference instant: 2026-01-15 12:00Z → Jan 15, 07:00 EST (UTC-5).
+const NOW = new Date(Date.UTC(2026, 0, 15, 12, 0, 0));
+const conv = (s) => sandbox.convertUtcTimesToLocal(s, NOW);
+// Locale-sensitive expectations computed with the same Intl calls.
+const localTime = (utcMs) => new Date(utcMs).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+const localDateTime = (utcMs) => new Date(utcMs).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+
+const eqCases = [
+  // Operator's example: Zulu suffix converts, prose preserved.
+  ['zulu prose', conv('timer set for 20:44Z'), `timer set for ${localTime(Date.UTC(2026, 0, 15, 20, 44))}`],
+  ['lowercase z', conv('09:34z'), localTime(Date.UTC(2026, 0, 15, 9, 34))],
+  ['spaced UTC', conv('at 09:34 UTC'), `at ${localTime(Date.UTC(2026, 0, 15, 9, 34))}`],
+  ['GMT marker', conv('20:44 GMT'), localTime(Date.UTC(2026, 0, 15, 20, 44))],
+  ['Zulu word', conv('20:44 Zulu'), localTime(Date.UTC(2026, 0, 15, 20, 44))],
+  ['hms Z', conv('12:34:56Z'), localTime(Date.UTC(2026, 0, 15, 12, 34, 56))],
+  ['double marker', conv('09:34Z UTC'), localTime(Date.UTC(2026, 0, 15, 9, 34))],
+  // Midnight rollover: 02:00Z on the 15th is 21:00 local on the 14th.
+  ['rollover back', conv('02:00Z'), localTime(Date.UTC(2026, 0, 15, 2, 0))],
+  // Full ISO stamps carry their own date (rollover forward: 02:00Z on Jan 1
+  // is 21:00 local on Dec 31).
+  ['iso Z', conv('2026-01-01T02:00:00Z'), localDateTime(Date.UTC(2026, 0, 1, 2, 0, 0))],
+  ['iso +00:00', conv('2026-01-01T02:00:00+00:00'), localDateTime(Date.UTC(2026, 0, 1, 2, 0, 0))],
+  ['iso no secs', conv('2026-01-01T02:00Z'), localDateTime(Date.UTC(2026, 0, 1, 2, 0, 0))],
+  ['iso space sep', conv('2026-01-01 02:00:00Z'), localDateTime(Date.UTC(2026, 0, 1, 2, 0, 0))],
+  // Left as written: no marker, non-UTC offset, invalid components.
+  ['plain time', conv('meet at 20:44'), 'meet at 20:44'],
+  ['other zone', conv('09:34 EST'), '09:34 EST'],
+  ['offset zone', conv('09:34 UTC+2'), '09:34 UTC+2'],
+  ['invalid hour', conv('25:00Z'), '25:00Z'],
+  ['invalid min', conv('09:60Z'), '09:60Z'],
+  // Code is literal data: plain fences and inline spans untouched…
+  ['fence skipped', conv('prose at 20:44Z\n```\nlog 20:44Z\n```\nafter 09:34Z'), `prose at ${localTime(Date.UTC(2026, 0, 15, 20, 44))}\n\`\`\`\nlog 20:44Z\n\`\`\`\nafter ${localTime(Date.UTC(2026, 0, 15, 9, 34))}`],
+  ['inline skipped', conv('at 20:44Z see `09:34Z`'), `at ${localTime(Date.UTC(2026, 0, 15, 20, 44))} see \`09:34Z\``],
+  // …but the agent-authored ```tts summary fence is spoken prose: converts.
+  ['tts fence converts', conv('```tts\nTimer set for 20:44Z.\n```'), `\`\`\`tts\nTimer set for ${localTime(Date.UTC(2026, 0, 15, 20, 44))}.\n\`\`\``],
+  // Idempotence: converted output has no UTC markers left to re-match.
+  ['idempotent', conv(conv('timer set for 20:44Z')), conv('timer set for 20:44Z')],
+];
+for (const [label, got, want] of eqCases) {
+  if (got !== want) {
+    console.error(`utc-local case failed ${label}: got "${got}" want "${want}"`);
+    process.exit(40);
+  }
+}
+
+// Speak-path integration: the summary spoken must carry the LOCAL time —
+// speakTtsText converts before summary extraction, so the Zulu original never
+// reaches speech. The summary pre-filter skips the LLM normalizer for
+// marker-free prose, so the spoken text is the scrubbed/pronounced local form.
+sandbox.setTtsEnabled(true);
+state.spoken = [];
+const fencedZulu = 'Before.\n\n```tts\nTimer set for 20:44Z.\n```\n\nAfter.';
+if (sandbox.speakTtsText(fencedZulu, { summary: true }) !== true) throw new Error('speak not started');
+setTimeout(() => {
+  const converted = sandbox.convertUtcTimesToLocal('Timer set for 20:44Z.');
+  const want = sandbox.pronounceForSpeech(sandbox.ensureSpokenSentence(sandbox.scrubDenseSpeechTokens(converted)));
+  if (!state.spoken.length) { console.error('nothing spoken for fenced summary'); process.exit(41); }
+  if (state.spoken[0] !== want) {
+    console.error(`speak path did not use the local time:\n got: ${state.spoken[0]}\nwant: ${want}`);
+    process.exit(42);
+  }
+  if (/UTC|GMT|Zulu|twenty hours/.test(state.spoken[0])) {
+    console.error(`spoken text still carries a UTC marker: "${state.spoken[0]}"`);
+    process.exit(43);
+  }
+  console.log('ok');
+  process.exit(0);
+}, 30);
+NODE
+  then
+    fail "utc/zulu local-time conversion"
+  fi
+
   # Regression (hub dispatch 2026-11-08): console TTS defaults ON for a fresh
   # profile, an explicit OFF persists and wins on reload, first paint reflects
   # the default-on state, and a no-gesture tab degrades gracefully.

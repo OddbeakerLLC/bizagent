@@ -2014,6 +2014,88 @@ function pronounceSlashColonTokens(t) {
   return t;
 }
 
+// --- UTC/Zulu/GMT timestamp → operator-local conversion (hub dispatch 2026-12-31) ---
+// Agent-authored time mentions ("timer set for 20:44Z", ISO stamps with a Z
+// or +00:00 offset) read as UTC while the operator thinks in local time — the
+// same reason chat bubble stamps render local. Both the chat display and the
+// TTS speak path run prose through convertUtcTimesToLocal; fenced code blocks
+// and inline code spans are left untouched (literal data). nowRef is
+// injectable so tests are deterministic across DST boundaries.
+
+// ISO 8601 with an explicit UTC designator: date + T/space + time + Z/z or a
+// zero offset (+00:00 / -00:00 / +0000 / -0000).
+const UTC_STAMP_ISO_RE = /(\d{4}-\d{2}-\d{2})[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|z|\+00:00|-00:00|\+0000|-0000)(?![\dA-Za-z])/g;
+
+// Time-of-day with a trailing UTC marker: "20:44Z", "09:34:05Z", "20:44 UTC",
+// "20:44 GMT", "20:44 Zulu" — including doubled markers ("09:34Z UTC"). An
+// offset sign after the marker ("UTC+2") means a non-UTC zone: no conversion.
+const UTC_STAMP_TIME_RE = /(^|[^\dA-Za-z:])(\d{1,2}):(\d{2})(?::(\d{2}))?(?:[ ]?(?:Zulu|UTC|GMT|[Zz]))(?:[ ]+(?:Zulu|UTC|GMT|[Zz]))*(?![A-Za-z0-9+-])/g;
+
+/** Local wall-clock time in the same style as the chat bubble stamps. */
+function formatUtcConvertedTime(d) {
+  try {
+    return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  } catch (_) {
+    const h = d.getHours();
+    const m = String(d.getMinutes()).padStart(2, '0');
+    const h12 = h % 12 || 12;
+    return `${h12}:${m} ${h < 12 ? 'AM' : 'PM'}`;
+  }
+}
+
+/** Local date + time for full ISO stamps ("Dec 31, 3:44 PM"). */
+function formatUtcConvertedDateTime(d) {
+  try {
+    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  } catch (_) {
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    return `${months[d.getMonth()]} ${d.getDate()}, ${formatUtcConvertedTime(d)}`;
+  }
+}
+
+/**
+ * Rewrite UTC/Zulu/GMT timestamps in prose to the browser's local timezone.
+ * Time-only stamps ("20:44Z") assume the current UTC date (the usual "timer
+ * set for 20:44Z" case); full ISO stamps carry their own date, so midnight
+ * rollovers resolve correctly. Out-of-range components (25:00Z) and non-UTC
+ * offsets ("09:34 UTC+2") are left as written. Idempotent: converted output
+ * carries no UTC markers, so re-running is a no-op.
+ */
+function convertUtcTimesToLocal(text, nowRef) {
+  const src = String(text || '');
+  if (!src) return src;
+  const convertChunk = (chunk) => {
+    let t = chunk.replace(UTC_STAMP_ISO_RE, (match, date, hh, mm, ss) => {
+      const h = +hh; const m = +mm; const s = ss == null ? 0 : +ss;
+      if (h > 23 || m > 59 || s > 59) return match;
+      const d = new Date(Date.UTC(+date.slice(0, 4), +date.slice(5, 7) - 1, +date.slice(8, 10), h, m, s));
+      if (Number.isNaN(d.getTime())) return match;
+      return formatUtcConvertedDateTime(d);
+    });
+    t = t.replace(UTC_STAMP_TIME_RE, (match, pre, hh, mm, ss) => {
+      const h = +hh; const m = +mm; const s = ss == null ? 0 : +ss;
+      if (h > 23 || m > 59 || s > 59) return match;
+      const ref = nowRef instanceof Date && !Number.isNaN(nowRef.getTime()) ? nowRef : new Date();
+      const d = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), ref.getUTCDate(), h, m, s));
+      return `${pre}${formatUtcConvertedTime(d)}`;
+    });
+    return t;
+  };
+  // Convert prose only. Fenced code blocks and inline `code` spans hold
+  // literal data — timestamps there stay exactly as written — EXCEPT the
+  // agent-authored ```tts summary fence, whose body is spoken prose and
+  // converts like the rest of the reply.
+  const parts = src.split(/(```[^\n]*\n[\s\S]*?(?:```|$)|`[^`\n]*`)/g);
+  return parts.map((part, i) => {
+    if (i % 2 === 0) return convertChunk(part);
+    const fence = part.match(/^```([^\n]*)\n([\s\S]*)$/);
+    if (fence && /(?:^|[\s.])tts\b/i.test(fence[1])) {
+      return '```' + fence[1] + '\n' + convertChunk(fence[2]);
+    }
+    return part;
+  }).join('');
+}
+
 /**
  * Speak-only pronunciation: numeric decimals → "point"; other no-space dotted
  * tokens (hostnames, file.tar.gz, v2.x labels after decimals handled) → "dot".
@@ -2547,24 +2629,28 @@ function speakViaBrowserTts(spokenText, gen) {
  */
 function speakTtsText(text, opts) {
   if (!ttsEnabled) return false;
+  // Agent-authored UTC/Zulu/GMT timestamps are converted to the operator's
+  // local time up front so every speak path (raw, summary extraction, full
+  // text) matches what the chat display shows (hub dispatch 2026-12-31).
+  const src = convertUtcTimesToLocal(String(text || ''));
   let spokenText = null;
   let pendingSummary = null;
   let preGen = null;
   if (opts && opts.raw) {
-    spokenText = String(text || '').trim();
+    spokenText = src.trim();
   } else if (opts && opts.summary) {
     // Hub-written summary bubbles only (2026-11-30): agent-authored ```tts
     // fence / labeled TLDR stay primary; fence-less replies use the inline
     // two-sentence lead summary.
     let summaryText = null;
     try {
-      summaryText = extractTtsSummaryTag(text) || extractLabeledTldr(text);
+      summaryText = extractTtsSummaryTag(src) || extractLabeledTldr(src);
     } catch (err) {
       logTtsDebug('summary failed', String(err && err.message || err));
     }
     if (!summaryText) {
       try {
-        summaryText = buildSpokenSummary(text);
+        summaryText = buildSpokenSummary(src);
       } catch (err) {
         logTtsDebug('summary failed', String(err && err.message || err));
       }
@@ -2576,7 +2662,7 @@ function speakTtsText(text, opts) {
     preGen = ttsPlayGen;
     pendingSummary = normalizeSummarySpeech(fallbackText);
   } else {
-    spokenText = buildSpokenText(text);
+    spokenText = buildSpokenText(src);
   }
   if (pendingSummary) {
     pendingSummary
@@ -3656,7 +3742,10 @@ function renderMessages(messages) {
     } else if (msg.role === 'status' && msg.kind === 'form-submitted') {
       body.innerHTML = renderMarkdown('✅ Form submitted — values were delivered to the requesting agent without entering the chat.');
     } else {
-      body.innerHTML = renderMarkdown(msg.content, key);
+      // Agent-authored UTC/Zulu/GMT timestamps read as local time (hub
+      // dispatch 2026-12-31); user text is shown exactly as written.
+      const shown = msg.role === 'user' ? msg.content : convertUtcTimesToLocal(msg.content);
+      body.innerHTML = renderMarkdown(shown, key);
     }
     el.appendChild(body);
     if (Array.isArray(msg.attachments) && msg.attachments.length) {
